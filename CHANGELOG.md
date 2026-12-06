@@ -2,6 +2,8 @@
 
 ## [unreleased]
 
+## 36.10.0
+
 ### Changed
 
 - EventSourcing: a handler that meets a type its build cannot load inside an `object` field throws the new
