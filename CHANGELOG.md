@@ -2,6 +2,8 @@
 
 ## [unreleased]
 
+## 36.8.0
+
 ### Added
 
 - ObjectDB: `InitializeRelations(relationTypes, generation, upgrade)` stores an application generation in the
