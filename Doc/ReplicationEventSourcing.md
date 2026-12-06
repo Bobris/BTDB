@@ -357,7 +357,13 @@ consume ends with a `TimeoutException` whose inner exception is `EventConsumptio
 their outcome is unknown here. Replication readiness already reports a detached node as not ready, so it receives no
 new requests. After `DrainTimeout`, `Completion` faults with `EventConsumptionStoppedException`; restart or replace the
 node then. An unreadable event on a database that does not detach in time still stops the publisher with its
-deserialization error. An older build reads new fields of known types without them, so keep event, action input and
+deserialization error.
+
+A newer build's type in a field declared as `object` does not fail deserialization: it loads as a dynamic stand-in.
+A handler that reads such a field calls `UnreadableEventDataException.ThrowIfUnknownType(value, "...")` in `Consume`.
+The publisher then rolls the event back and treats it as unreadable, with the same graceful stop on a detached node;
+otherwise the publisher stops with the exception instead of rejecting only that event. BackendActions does this for
+action inputs, results and progress. An older build reads new fields of known types without them, so keep event, action input and
 action result classes for at least one generation after the last build that uses them.
 
 Cancellation after publication dispatch can mean the event was stored and may still be consumed; cancellation is

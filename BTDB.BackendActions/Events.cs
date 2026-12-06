@@ -125,6 +125,7 @@ sealed class BackendActionsEventHandler(BackendActions actions) :
 
     public ActionEnqueuedResult Consume(ActionEnqueued ev)
     {
+        UnreadableEventDataException.ThrowIfUnknownType(ev.Input, "The action input");
         var id = actions.Enqueue((IActionInput)ev.Input!, ev.Priority, ev.StartAt);
         return new() { TenantId = id.TenantId, ActionId = id.ActionId };
     }
@@ -139,9 +140,17 @@ sealed class BackendActionsEventHandler(BackendActions actions) :
     public void Validate(ActionsStarted ev) { }
     public void Consume(ActionsStarted ev) => actions.Start(ev);
     public void Validate(ActionFinished ev) => BackendActions.CheckKind(ev);
-    public void Consume(ActionFinished ev) => actions.Finish(ev);
+    public void Consume(ActionFinished ev)
+    {
+        UnreadableEventDataException.ThrowIfUnknownType(ev.Result, "The action result");
+        actions.Finish(ev);
+    }
     public void Validate(ActionInterrupted ev) { }
-    public void Consume(ActionInterrupted ev) => actions.Interrupt(ev);
+    public void Consume(ActionInterrupted ev)
+    {
+        UnreadableEventDataException.ThrowIfUnknownType(ev.Progress, "The action progress");
+        actions.Interrupt(ev);
+    }
     public void Validate(DelayedActionsDue ev) { }
     public void Consume(DelayedActionsDue ev) => actions.QueueDue(ev);
     public void Validate(ScheduledActionStarted ev) { }
@@ -149,5 +158,9 @@ sealed class BackendActionsEventHandler(BackendActions actions) :
     public void Validate(ActionsSuspended ev) { }
     public void Consume(ActionsSuspended ev) => actions.Suspend(ev.Names, ev.TenantIds, ev.Suspended);
     public void Validate(ActionsImported ev) { }
-    public void Consume(ActionsImported ev) => actions.Import(ev);
+    public void Consume(ActionsImported ev)
+    {
+        foreach (var imported in ev.Actions) UnreadableEventDataException.ThrowIfUnknownType(imported.Input, "The imported action input");
+        actions.Import(ev);
+    }
 }

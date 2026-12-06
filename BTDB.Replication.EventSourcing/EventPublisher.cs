@@ -324,17 +324,21 @@ public sealed class EventPublisher : IEventPublisher, IAsyncDisposable
                                 ev.EventId = eventId;
                                 object? result = null;
                                 Exception? rejected = null;
+                                UnreadableEventDataException? unreadable = null;
                                 using (var transaction = await Database.StartWritingTransaction(eventId, inBatch: true).ConfigureAwait(false))
                                 {
                                     using var scope = Ambient.StartConsume(this, transaction, ev, offset < _replayEnd);
                                     try { result = _dispatcher.Consume(ev); }
+                                    catch (UnreadableEventDataException error) { unreadable = error; }
                                     catch (Exception error) when (!_options.IsFatalConsumeException(error)) { rejected = error; }
-                                    if (rejected == null)
+                                    if (rejected == null && unreadable == null)
                                     {
                                         transaction.Commit();
                                         postCommit.AddRange(scope.PostCommit);
                                     }
                                 }
+                                // Rolled back and not passed: the events before it are applied, as when reading fails.
+                                if (unreadable != null) throw new UnreadableEventException(offset, unreadable);
                                 if (rejected != null)
                                 {
                                     // Every node gets the same exception: discard the event's writes, keep its position.

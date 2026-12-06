@@ -2,6 +2,14 @@
 
 ## [unreleased]
 
+### Changed
+
+- EventSourcing: a handler that meets a type its build cannot load inside an `object` field throws the new
+  `UnreadableEventDataException` (`ThrowIfUnknownType`). The publisher rolls the event back and treats it like an event
+  it cannot deserialize: on a detached node with `EventPublisherOptions.Detachment` consumption stops gracefully,
+  otherwise the publisher stops. BackendActions throws it for action inputs, results and progress, so an older build
+  no longer skips an unknown input or calls `OnFinishedFailed` for an unknown result.
+
 ## 36.9.0
 
 ### Added

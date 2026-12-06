@@ -156,6 +156,12 @@ serving tenants with the least recent CPU use first. A worker takes an action wh
 of the worker's capacity (`RealTime` 100 %, `Normal` 80 %, `Low` and `Idle` 60 %); an idle worker takes any single
 action. A worker of an older `ApplicationGeneration` than the coordinator gets no new actions.
 
+A node of an older build may consume an action whose input, result or progress is of a type it cannot load. It treats
+that event as unreadable, as it does an event of an unknown type: with `EventPublisherOptions.Detachment` it stops
+consuming gracefully once its database detaches, otherwise its publisher stops (see
+[ReplicationEventSourcing](ReplicationEventSourcing.md#detached-nodes-of-an-older-build)). It never calls `OnFinished`
+with a stand-in for the result.
+
 A large action could starve while smaller ones keep taking every room a worker frees. When actions of the same or a
 less urgent priority start in place of one that fits no worker, it is bypassed; after `Planner.ReserveAfter` (30 s)
 of that, it reserves the least used eligible worker. A reserved worker starts nothing else until the action fits it,

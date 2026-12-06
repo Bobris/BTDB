@@ -83,7 +83,7 @@ internal sealed class Node : IAsyncDisposable
 
     internal static async Task<Node> StartAsync(MemoryTopic data, IVersionedBlob metadata, TimeProvider time,
         int batch = 32, InMemoryReplicationFileStorage? files = null, int? maximumEventSize = null,
-        Action<BackendActions, Recorder>? register = null)
+        Action<BackendActions, Recorder>? register = null, BTDB.EventStoreLayer.ITypeNameMapper? typeNames = null)
     {
         files ??= new();
         var capture = new TransactionLogCapture();
@@ -107,7 +107,7 @@ internal sealed class Node : IAsyncDisposable
         node.Publisher = new(node.Objects, data, metadata, dispatcher,
             new()
             {
-                TimeProvider = time, MaximumBatchSize = batch,
+                TimeProvider = time, MaximumBatchSize = batch, TypeNameMapper = typeNames,
                 MaximumEventSize = maximumEventSize ?? new EventPublisherOptions().MaximumEventSize
             }, capture);
         await node.Publisher.StartAsync();

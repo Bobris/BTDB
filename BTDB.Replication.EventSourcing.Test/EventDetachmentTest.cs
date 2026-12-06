@@ -87,6 +87,62 @@ public class EventDetachmentTest
         await DisposeFaulted(old);
     }
 
+    // A handler meets data it cannot load, such as a newer build's type in a field declared as object.
+    static EventPublisher UnknownDataAt(int amount, TestDatabase db, Topics fixture, EventDetachmentOptions? detachment) =>
+        new(db.Objects, fixture.Data, fixture.Metadata,
+            new Handler
+            {
+                Consuming = ev =>
+                {
+                    if (ev is AddPure added && added.Amount == amount)
+                        throw new UnreadableEventDataException("The result holds a type this build cannot load.");
+                }
+            }.Dispatcher(),
+            new() { TimeProvider = new FixedTime(), Detachment = detachment }, db.Capture);
+
+    [Fact]
+    public async Task UnknownDataStopsConsumptionOfADetachedNodeLikeAnUnreadableEvent()
+    {
+        using var newer = await TestDatabase.OpenAsync();
+        using var canonical = newer.CopyCanonicalBase();
+        using var older = await TestDatabase.OpenAsync(canonical);
+        var fixture = new Topics(new MemoryTopic("data"), new InMemoryVersionedBlob());
+        var detached = new TaskCompletionSource();
+        await using var leader = newer.Publisher(fixture.Data, fixture.Metadata, new Handler());
+        var old = UnknownDataAt(2, older, fixture,
+            new EventDetachmentOptions(cancellation => detached.Task.WaitAsync(cancellation)) { DrainTimeout = TimeSpan.FromSeconds(1) });
+        await Task.WhenAll(leader.StartAsync(), old.StartAsync());
+        await leader.PublishAsync(new AddPure { Amount = 1 });
+        await leader.PublishAsync(new AddPure { Amount = 2 });
+        detached.SetResult();
+        var applied = await Assert.ThrowsAsync<TimeoutException>(() => old.WaitForAppliedAsync(2)).WaitAsync(Wait);
+        var stopped = Assert.IsType<EventConsumptionStoppedException>(applied.InnerException);
+        Assert.Equal(2ul, stopped.EventId);
+        Assert.IsType<UnreadableEventDataException>(stopped.InnerException);
+        // The event before it is applied; the event's own writes are rolled back.
+        Assert.Equal(1ul, old.LastAppliedEventId);
+        Assert.Single(older.Read());
+        Assert.Same(stopped, await Assert.ThrowsAsync<EventConsumptionStoppedException>(() => old.Completion).WaitAsync(Wait));
+        await DisposeFaulted(old);
+    }
+
+    [Fact]
+    public async Task UnknownDataWithoutDetachmentStopsThePublisherInsteadOfRejectingTheEvent()
+    {
+        using var newer = await TestDatabase.OpenAsync();
+        using var canonical = newer.CopyCanonicalBase();
+        using var older = await TestDatabase.OpenAsync(canonical);
+        var fixture = new Topics(new MemoryTopic("data"), new InMemoryVersionedBlob());
+        await using var leader = newer.Publisher(fixture.Data, fixture.Metadata, new Handler());
+        var old = UnknownDataAt(1, older, fixture, null);
+        await Task.WhenAll(leader.StartAsync(), old.StartAsync());
+        await leader.PublishAsync(new AddPure { Amount = 1 });
+        await Assert.ThrowsAsync<UnreadableEventDataException>(() => old.Completion).WaitAsync(Wait);
+        Assert.Equal(0ul, old.LastAppliedEventId);
+        Assert.Empty(older.Read());
+        await DisposeFaulted(old);
+    }
+
     [Fact]
     public async Task DisposingWhileDrainingEndsWithoutAFault()
     {
