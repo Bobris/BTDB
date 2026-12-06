@@ -39,6 +39,9 @@ public sealed record EventPublisherOptions
     /// <summary>Detects events whose consumption never completes and skips them on every node.</summary>
     public EventPoisonOptions? Poison { get; init; }
 
+    /// <summary>Stops consumption gracefully on a detached node meeting an event it cannot read.</summary>
+    public EventDetachmentOptions? Detachment { get; init; }
+
     public static bool DefaultIsFatalConsumeException(Exception error) => error switch
     {
         OutOfMemoryException or InsufficientExecutionStackException or OperationCanceledException or IOException
@@ -95,6 +98,8 @@ public sealed class EventPublisher : IEventPublisher, IAsyncDisposable
     /// <summary>Completed and replaced each time a batch becomes visible; see <see cref="WaitForAppliedAsync"/>.</summary>
     TaskCompletionSource _applied = new(TaskCreationOptions.RunContinuationsAsynchronously);
     volatile bool _stopped;
+    // Set once a detached node stopped consuming; waits for a local consume then end with a TimeoutException.
+    EventConsumptionStoppedException? _consumptionStopped;
     ulong _replayEnd;
     int _started, _disposed;
 
@@ -114,6 +119,8 @@ public sealed class EventPublisher : IEventPublisher, IAsyncDisposable
         ArgumentNullException.ThrowIfNull(_options.TimeProvider);
         ArgumentNullException.ThrowIfNull(_options.NewPublicationId);
         ArgumentNullException.ThrowIfNull(_options.IsFatalConsumeException);
+        if (_options.Detachment is { DrainTimeout: var drain } && drain <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(options));
         if (_options.Poison is { } poison)
         {
             if (poison.Attempts <= 0 || poison.DecisionRetryInterval <= TimeSpan.Zero || poison.DecisionTimeout <= TimeSpan.Zero)
@@ -144,6 +151,7 @@ public sealed class EventPublisher : IEventPublisher, IAsyncDisposable
             var signal = Volatile.Read(ref _applied);
             if (LastAppliedEventId >= eventId) return;
             if (_stopped) throw _fault ?? new OperationCanceledException("Event publisher stopped.");
+            if (Volatile.Read(ref _consumptionStopped) is { } stopped) throw StoppedWait(stopped);
             await signal.Task.WaitAsync(cancellation).ConfigureAwait(false);
         }
     }
@@ -201,6 +209,8 @@ public sealed class EventPublisher : IEventPublisher, IAsyncDisposable
         var pending = new Pending(ev);
         if (stored.PublicationId == Guid.Empty || !_pending.TryAdd(stored.PublicationId, pending))
             throw new InvalidOperationException("Publication IDs must be nonempty and unique.");
+        // Still published for the leader to consume, but this node will never consume it.
+        if (Volatile.Read(ref _consumptionStopped) is { } stopped) pending.Completion.TrySetException(StoppedWait(stopped));
         return (null, PublishStoredAsync(stored, pending, cancellation));
     }
 
@@ -275,99 +285,109 @@ public sealed class EventPublisher : IEventPublisher, IAsyncDisposable
             var channel = Channel.CreateBounded<(ulong Offset, StoredEvent? Stored, int Size)>(new BoundedChannelOptions(_options.BufferedEvents)
                 { SingleReader = true, SingleWriter = true });
             reading = ReadAsync(channel.Writer, _lastApplied);
-            while (await channel.Reader.WaitToReadAsync(_lifetime).ConfigureAwait(false))
+            try
             {
-                var completed = new List<(Pending Pending, object? Result, Exception? Error)>();
-                var postCommit = new List<Action>();
-                var cursor = _lastApplied;
-                Exception? failure = null;
-                try
+                while (await channel.Reader.WaitToReadAsync(_lifetime).ConfigureAwait(false))
                 {
-                    for (var count = 0; count < _options.MaximumBatchSize && !AtWindowEnd(cursor) &&
-                                        channel.Reader.TryRead(out var record); count++)
-                    {
-                        _lifetime.ThrowIfCancellationRequested();
-                        var (offset, stored, size) = record;
-                        if (offset != cursor) throw new InvalidDataException("Nonconsecutive event input.");
-                        var eventId = checked(offset + 1);
-                        var skip = stored == null ? _skips[eventId] : null;
-                        if (skip == null && _attempts != null && offset < _windowEnd &&
-                            await _attempts.BeforeAttemptAsync(offset, _lifetime).ConfigureAwait(false))
-                        {
-                            var options = _options.Poison!;
-                            skip = await DecideSkipAsync(eventId,
-                                $"Consumption on node '{options.NodeId}' did not complete in {options.Attempts} attempts.")
-                                .ConfigureAwait(false);
-                        }
-                        if (skip != null)
-                        {
-                            await CommitCursorAsync(eventId).ConfigureAwait(false);
-                            if (stored != null && _pending.TryGetValue(stored.PublicationId, out var skipped))
-                                completed.Add((skipped, null, new EventSkippedException(eventId, skip)));
-                            _options.OnEventSkipped?.Invoke(eventId, skip);
-                        }
-                        else
-                        {
-                            var ev = stored!.Event;
-                            ev.EventId = eventId;
-                            object? result = null;
-                            Exception? rejected = null;
-                            using (var transaction = await Database.StartWritingTransaction(eventId, inBatch: true).ConfigureAwait(false))
-                            {
-                                using var scope = Ambient.StartConsume(this, transaction, ev, offset < _replayEnd);
-                                try { result = _dispatcher.Consume(ev); }
-                                catch (Exception error) when (!_options.IsFatalConsumeException(error)) { rejected = error; }
-                                if (rejected == null)
-                                {
-                                    transaction.Commit();
-                                    postCommit.AddRange(scope.PostCommit);
-                                }
-                            }
-                            if (rejected != null)
-                            {
-                                // Every node gets the same exception: discard the event's writes, keep its position.
-                                await CommitCursorAsync(eventId).ConfigureAwait(false);
-                                _options.OnConsumeFailed?.Invoke(ev, rejected);
-                            }
-                            if (_pending.TryGetValue(stored.PublicationId, out var pending))
-                                completed.Add((pending, result, rejected));
-                        }
-                        cursor = eventId;
-                        ReleaseBuffer(size);
-                    }
-                }
-                catch (Exception error) { failure = error; }
-                Database.FinishTransactionBatchAfterCurrentTransaction();
-                Volatile.Write(ref _lastApplied, cursor);
-                Applied();
-                UpdateProgress();
-                if (failure == null && cursor >= _replayEnd && !_ready.Task.IsCompleted)
-                    await ReadyAsync().ConfigureAwait(false);
-                foreach (var action in postCommit)
-                {
+                    var completed = new List<(Pending Pending, object? Result, Exception? Error)>();
+                    var postCommit = new List<Action>();
+                    var cursor = _lastApplied;
+                    Exception? failure = null;
                     try
                     {
-                        using var scope = StartQuery();
-                        action();
+                        for (var count = 0; count < _options.MaximumBatchSize && !AtWindowEnd(cursor) &&
+                                            channel.Reader.TryRead(out var record); count++)
+                        {
+                            _lifetime.ThrowIfCancellationRequested();
+                            var (offset, stored, size) = record;
+                            if (offset != cursor) throw new InvalidDataException("Nonconsecutive event input.");
+                            var eventId = checked(offset + 1);
+                            var skip = stored == null ? _skips[eventId] : null;
+                            if (skip == null && _attempts != null && offset < _windowEnd &&
+                                await _attempts.BeforeAttemptAsync(offset, _lifetime).ConfigureAwait(false))
+                            {
+                                var options = _options.Poison!;
+                                skip = await DecideSkipAsync(eventId,
+                                    $"Consumption on node '{options.NodeId}' did not complete in {options.Attempts} attempts.")
+                                    .ConfigureAwait(false);
+                            }
+                            if (skip != null)
+                            {
+                                await CommitCursorAsync(eventId).ConfigureAwait(false);
+                                if (stored != null && _pending.TryGetValue(stored.PublicationId, out var skipped))
+                                    completed.Add((skipped, null, new EventSkippedException(eventId, skip)));
+                                _options.OnEventSkipped?.Invoke(eventId, skip);
+                            }
+                            else
+                            {
+                                var ev = stored!.Event;
+                                ev.EventId = eventId;
+                                object? result = null;
+                                Exception? rejected = null;
+                                using (var transaction = await Database.StartWritingTransaction(eventId, inBatch: true).ConfigureAwait(false))
+                                {
+                                    using var scope = Ambient.StartConsume(this, transaction, ev, offset < _replayEnd);
+                                    try { result = _dispatcher.Consume(ev); }
+                                    catch (Exception error) when (!_options.IsFatalConsumeException(error)) { rejected = error; }
+                                    if (rejected == null)
+                                    {
+                                        transaction.Commit();
+                                        postCommit.AddRange(scope.PostCommit);
+                                    }
+                                }
+                                if (rejected != null)
+                                {
+                                    // Every node gets the same exception: discard the event's writes, keep its position.
+                                    await CommitCursorAsync(eventId).ConfigureAwait(false);
+                                    _options.OnConsumeFailed?.Invoke(ev, rejected);
+                                }
+                                if (_pending.TryGetValue(stored.PublicationId, out var pending))
+                                    completed.Add((pending, result, rejected));
+                            }
+                            cursor = eventId;
+                            ReleaseBuffer(size);
+                        }
                     }
-                    catch (Exception error)
+                    catch (Exception error) { failure = error; }
+                    Database.FinishTransactionBatchAfterCurrentTransaction();
+                    Volatile.Write(ref _lastApplied, cursor);
+                    Applied();
+                    UpdateProgress();
+                    if (failure == null && cursor >= _replayEnd && !_ready.Task.IsCompleted)
+                        await ReadyAsync().ConfigureAwait(false);
+                    foreach (var action in postCommit)
                     {
-                        failure = failure == null ? error : new AggregateException(failure, error);
+                        try
+                        {
+                            using var scope = StartQuery();
+                            action();
+                        }
+                        catch (Exception error)
+                        {
+                            failure = failure == null ? error : new AggregateException(failure, error);
+                        }
+                    }
+                    foreach (var (pending, result, error) in completed)
+                        if (error != null) pending.Completion.TrySetException(error);
+                        else pending.Completion.TrySetResult(result);
+                    if (failure != null) ExceptionDispatchInfo.Throw(failure);
+                    if (AtWindowEnd(cursor))
+                    {
+                        // Leave the attempt window only once a restart would restore beyond it.
+                        var window = _options.Poison!;
+                        await window.WaitForCanonicalAsync(Progress!.Value, _lifetime).ConfigureAwait(false);
+                        _windowDurable = true;
+                        _canonicalEventId = cursor;
+                        await PruneSkipsAsync(window).ConfigureAwait(false);
                     }
                 }
-                foreach (var (pending, result, error) in completed)
-                    if (error != null) pending.Completion.TrySetException(error);
-                    else pending.Completion.TrySetResult(result);
-                if (failure != null) ExceptionDispatchInfo.Throw(failure);
-                if (AtWindowEnd(cursor))
-                {
-                    // Leave the attempt window only once a restart would restore beyond it.
-                    var window = _options.Poison!;
-                    await window.WaitForCanonicalAsync(Progress!.Value, _lifetime).ConfigureAwait(false);
-                    _windowDurable = true;
-                    _canonicalEventId = cursor;
-                    await PruneSkipsAsync(window).ConfigureAwait(false);
-                }
+            }
+            catch (UnreadableEventException unreadable) when (_options.Detachment is { } detachment &&
+                                                               !_lifetime.IsCancellationRequested)
+            {
+                // The events before it were consumed: the reader fails only after the records it delivered.
+                await StopDetachedAsync(detachment, checked(unreadable.Offset + 1), unreadable.InnerException!)
+                    .ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (_lifetime.IsCancellationRequested && Volatile.Read(ref _fault) == null)
@@ -376,6 +396,7 @@ public sealed class EventPublisher : IEventPublisher, IAsyncDisposable
         }
         catch (Exception error)
         {
+            if (error is UnreadableEventException unreadable) error = unreadable.InnerException!;
             // Cancellation caused by an earlier fault (input reader) reports that root cause.
             Fail(error);
             ExceptionDispatchInfo.Throw(Volatile.Read(ref _fault)!);
@@ -402,6 +423,32 @@ public sealed class EventPublisher : IEventPublisher, IAsyncDisposable
         }
     }
 
+    // Ends only by throwing: the deserialization error when the database does not detach in time (unreadable data
+    // stops the publisher as before), EventConsumptionStoppedException once running requests had the drain timeout
+    // to finish, or OperationCanceledException when disposed.
+    async Task StopDetachedAsync(EventDetachmentOptions detachment, ulong eventId, Exception error)
+    {
+        using (var timeout = new CancellationTokenSource(detachment.DrainTimeout, _options.TimeProvider))
+        using (var linked = CancellationTokenSource.CreateLinkedTokenSource(_lifetime, timeout.Token))
+        {
+            try { await detachment.WaitForDetachedAsync(linked.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (timeout.IsCancellationRequested && !_lifetime.IsCancellationRequested)
+            {
+                ExceptionDispatchInfo.Throw(error);
+            }
+        }
+        var stopped = new EventConsumptionStoppedException(eventId, error);
+        Volatile.Write(ref _consumptionStopped, stopped);
+        Applied(); // WaitForAppliedAsync waiters see the stop
+        foreach (var pending in _pending.Values) pending.Completion.TrySetException(StoppedWait(stopped));
+        await Task.Delay(detachment.DrainTimeout, _options.TimeProvider, _lifetime).ConfigureAwait(false);
+        throw stopped;
+    }
+
+    static TimeoutException StoppedWait(EventConsumptionStoppedException stopped) =>
+        new($"This node stopped consuming events at event {stopped.EventId} after its database detached; the leader " +
+            "consumes the event, and its outcome is not known here.", stopped);
+
     // The first fault wins; later failures are usually consequences of the cancellation it triggers.
     void Fail(Exception error)
     {
@@ -423,8 +470,16 @@ public sealed class EventPublisher : IEventPublisher, IAsyncDisposable
                 var size = record.Payload.Length;
                 await ReserveBufferAsync(size).ConfigureAwait(false);
                 // A skipped event is never deserialized: its record may be what crashes the process.
-                var stored = _skips.ContainsKey(record.Offset + 1) ? null
-                    : await _codec.DeserializeAsync(record.Payload, _lifetime).ConfigureAwait(false);
+                StoredEvent? stored;
+                try
+                {
+                    stored = _skips.ContainsKey(record.Offset + 1) ? null
+                        : await _codec.DeserializeAsync(record.Payload, _lifetime).ConfigureAwait(false);
+                }
+                catch (Exception error) when (!_lifetime.IsCancellationRequested)
+                {
+                    throw new UnreadableEventException(record.Offset, error);
+                }
                 await writer.WriteAsync((record.Offset, stored, size), _lifetime).ConfigureAwait(false);
             }
             writer.TryComplete(new EndOfStreamException("The data topic stopped following live records."));

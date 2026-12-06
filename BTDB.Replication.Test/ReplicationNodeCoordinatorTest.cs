@@ -704,28 +704,100 @@ public partial class ReplicationNodeCoordinatorTest
     }
 
     [Fact]
-    public async Task PreparedHighestGenerationDrainsAndReceivesLeaseWithoutWaitingForExpiry()
+    public async Task HighestGenerationAsksForTheLeaseByItselfAndReceivesItWithoutWaitingForExpiry()
     {
         await using var cluster = await Cluster.Create();
         var old = cluster.Start("old");
+        cluster.Advance(20);
+        Assert.Equal(ReplicationNodeRole.Leader, old.Coordinator.Role);
         var next = cluster.Start("next", generation: 2);
         var newest = cluster.Start("newest", generation: 3);
-        next.PreparedUpgrade = new(2, "10000000-0000-0000-0000-000000000002");
         newest.SchemaOnActivation = true;
-        newest.PreparedUpgrade = new(3, "10000000-0000-0000-0000-000000000003");
-        cluster.Advance(10);
-        Assert.Equal(0, old.Storage.Transfers);
-        Assert.Null(old.Coordinator.ApplicationDataLeadership()); // Writes stop as soon as handoff drain begins.
-        cluster.Advance(50);
+        cluster.Advance(60); // no PreparedUpgrade and no local schema: a higher generation offers a handoff itself
+        Assert.Null(old.Coordinator.ApplicationDataLeadership());
         Assert.Equal(1, old.Storage.Transfers);
         Assert.Equal(ReplicationNodeRole.Leader, newest.Coordinator.Role);
         Assert.Equal(3ul, JsonNode.Parse(cluster.Record.Json)!["applicationGeneration"]!.GetValue<ulong>());
         Assert.NotEqual(ReplicationNodeRole.Leader, old.Coordinator.Role);
+        Assert.NotEqual(ReplicationNodeRole.Leader, next.Coordinator.Role);
         Assert.Equal(new[] { "main" }, old.Detached);
+        Assert.Equal(new[] { "main" }, next.Detached);
         Assert.Equal(1ul, await cluster.RestoreEvent());
         await old.Write(2, 2);
         Assert.Equal(1, old.Applied);
-        Assert.Equal(0, old.Restarts);
+        Assert.All(cluster.Nodes, n => Assert.Equal(0, n.Restarts));
+    }
+
+    [Fact]
+    public async Task HostPreparedUpgradeIsOfferedWhenSetBeforeTheNodeConnects()
+    {
+        await using var cluster = await Cluster.Create();
+        var old = cluster.Start("old");
+        cluster.Advance(20);
+        cluster.Isolated.Add("next");
+        var next = cluster.Start("next", generation: 2);
+        next.PreparedUpgrade = new(2, "10000000-0000-0000-0000-000000000002");
+        next.SchemaOnActivation = true;
+        cluster.Advance(20);
+        Assert.Equal(0, old.Storage.Transfers);
+        cluster.Isolated.Clear();
+        cluster.Advance(60);
+        Assert.Equal(1, old.Storage.Transfers);
+        Assert.Equal(ReplicationNodeRole.Leader, next.Coordinator.Role);
+        Assert.Equal(0, next.Restarts);
+    }
+
+    [Fact]
+    public async Task WaitingHigherGenerationTakesOverAndRestoresThePublishedHistoryItLags()
+    {
+        await using var cluster = await Cluster.Create();
+        var old = cluster.Start("old");
+        cluster.Advance(20);
+        await old.Write(2, 2);
+        cluster.Advance(20);
+        cluster.Isolated.Add("next");
+        var next = cluster.Start("next", generation: 2); // restored at 2; its application cannot execute without its schema
+        await old.Write(3, 3);
+        cluster.Advance(20);
+        Assert.Equal(3ul, await cluster.RestoreEvent());
+        Assert.Equal(0, old.Storage.Transfers);
+        cluster.Isolated.Clear();
+        cluster.Advance(60);
+        Assert.Equal(1, old.Storage.Transfers);
+        Assert.Equal(2ul, JsonNode.Parse(cluster.Record.Json)!["applicationGeneration"]!.GetValue<ulong>());
+        Assert.Equal(1, next.Restarts); // no activation deadline needed: it restores instead of waiting to execute
+        Assert.Contains("took over from an older generation", Assert.Single(next.RestartReasons));
+        Assert.Equal(0, next.FatalRestarts);
+        Assert.NotEqual(ReplicationNodeRole.Leader, old.Coordinator.Role);
+
+        // The restarted process restores the frozen history, leads after the lease expires and publishes its schema.
+        var restarted = cluster.Start("restarted", generation: 2);
+        restarted.SchemaOnActivation = true;
+        for (var i = 0; i < 40 && restarted.Coordinator.Role != ReplicationNodeRole.Leader; i++) cluster.Advance(5);
+        Assert.Equal(ReplicationNodeRole.Leader, restarted.Coordinator.Role);
+        Assert.Equal(0, restarted.Restarts);
+        Assert.Equal(0, restarted.Applied);
+        cluster.Advance(40);
+        Assert.Equal(new[] { "main" }, old.Detached);
+        Assert.Equal(3ul, await cluster.RestoreEvent());
+        await restarted.Write(4, 4);
+        cluster.Advance(20);
+        Assert.Equal(4ul, await cluster.RestoreEvent());
+    }
+
+    [Fact]
+    public async Task OlderGenerationNeverAsksForTheLeaseOfANewerLeader()
+    {
+        await using var cluster = await Cluster.Create();
+        var current = cluster.Start("current", generation: 2);
+        cluster.Advance(20);
+        Assert.Equal(ReplicationNodeRole.Leader, current.Coordinator.Role);
+        var old = cluster.Start("old");
+        var peer = cluster.Start("peer", generation: 2);
+        cluster.Advance(60);
+        Assert.Equal(0, current.Storage.Transfers);
+        Assert.Equal(ReplicationNodeRole.Leader, current.Coordinator.Role);
+        Assert.All(cluster.Nodes, n => Assert.Equal(0, n.Restarts));
     }
 
     [Fact]
@@ -925,21 +997,17 @@ public partial class ReplicationNodeCoordinatorTest
         cluster.Advance(20);
         await old.Write(2, 2);
         cluster.Advance(20);
-        var next = cluster.Start("next", generation: 2);
-        var waiting = cluster.Start("waiting", generation: 2);
-        cluster.Advance(20);
-
-        await next.Schema(); // no PreparedUpgrade: the local schema write itself asks for the lease
+        // The schema is written before it knows the leader, as an application initializing at startup does.
+        var next = cluster.Start("next", generation: 2, schemaAfterRestore: true);
         cluster.Advance(60);
         Assert.Equal(1, old.Storage.Transfers);
         Assert.NotEqual(ReplicationNodeRole.Leader, old.Coordinator.Role);
         Assert.Equal(1, next.Restarts);
+        Assert.Contains("leads its generation", Assert.Single(next.RestartReasons));
         Assert.Equal(2ul, JsonNode.Parse(cluster.Record.Json)!["applicationGeneration"]!.GetValue<ulong>());
-        Assert.Equal(0, waiting.Restarts);
 
         // The restarted process restores the frozen history; nobody answers, so its schema write stays eligible.
         var restarted = cluster.Start("restarted", generation: 2, schemaAfterRestore: true);
-        waiting.Paused = true;
         for (var i = 0; i < 40 && restarted.Coordinator.Role != ReplicationNodeRole.Leader; i++) cluster.Advance(5);
         Assert.Equal(ReplicationNodeRole.Leader, restarted.Coordinator.Role);
         Assert.Empty(restarted.Detached);

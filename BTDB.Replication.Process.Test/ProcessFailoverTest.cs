@@ -239,21 +239,19 @@ public class ProcessFailoverTest(BlobStorageFixture fixture) : IClassFixture<Blo
     }
 
     [Fact]
-    public async Task PreparedHigherGenerationTakesOverWithoutWaitingForLeaseExpiryAndTheOldLeaderFollows()
+    public async Task HigherGenerationTakesOverByItselfWithoutWaitingForLeaseExpiryAndTheOldLeaderFollows()
     {
         var container = await fixture.ContainerAsync();
         await using var leader = await Node.Start(container);
         await leader.Wait(s => s.Role == "Leader", "initial leader");
         await leader.Apply(1, 11);
-        await WaitPublished(container, 1);
-        await using var upgraded = await Node.Start(container, generation: 2);
-        await upgraded.Wait(s => s.Role == "Follower" && s.EventId == 1, "restored higher generation");
         await leader.Apply(2, 22);
-        await upgraded.Apply(2, 22);
-        await upgraded.Wait(s => Compared(s, 2), "comparison before handoff");
+        await WaitPublished(container, 2);
+        // Without PreparedUpgrade: a higher generation asks for the lease as soon as it follows the older leader.
+        await using var upgraded = await Node.Start(container, generation: 2);
+        await upgraded.Wait(s => s.EventId == 2, "restored higher generation");
         var handoff = Stopwatch.StartNew();
-        await upgraded.PrepareUpgrade();
-        var promoted = await upgraded.Wait(s => s.Role == "Leader" && s.EventId == 2, "planned handoff");
+        var promoted = await upgraded.Wait(s => s.Role == "Leader" && s.EventId == 2, "handoff");
         handoff.Stop();
         Assert.Equal(22, promoted.Value);
         // The drain waits out issued grants (1 s here); lease expiry would take 15 s.
@@ -442,8 +440,7 @@ public class ProcessFailoverTest(BlobStorageFixture fixture) : IClassFixture<Blo
         await WaitPublished(container, 10);
         // The upgraded build restores the old schema and executes nothing until its own schema is published.
         await using var upgraded = await Node.Start(container, generation: 2, objects: true);
-        await upgraded.Wait(s => s.Role == "Follower" && s.EventId == 10, "restored upgraded node");
-        await upgraded.PrepareUpgrade();
+        // It asks for the lease by itself: only as leader can it publish its schema.
         await upgraded.Wait(s => s.Role == "Leader", "handoff to the upgraded build");
         await leader.Wait(s => s.Detached, "old leader detaches on the schema commit", 30);
         await old.Wait(s => s.Detached, "old follower detaches on the schema commit", 30);
@@ -476,22 +473,22 @@ public class ProcessFailoverTest(BlobStorageFixture fixture) : IClassFixture<Blo
         var directory = Path.Combine(Path.GetTempPath(), "btdb-process-node-" + Guid.NewGuid().ToString("N"));
         try
         {
-            await using (var upgraded = await Node.Start(container, generation: 2, objects: true, dataDirectory: directory,
-                             activationTimeoutMilliseconds: 3000))
+            // Until the partition heals the upgraded node cannot reach the leader to ask for the lease.
+            await leader.Partition("peers", true);
+            await using (var upgraded = await Node.Start(container, generation: 2, objects: true, dataDirectory: directory))
             {
                 await upgraded.Wait(s => s.Role == "Follower" && s.EventId == 10, "restored upgraded node");
                 // Input continues on the old build; the upgraded node cannot execute it before its schema exists.
                 await leader.Orders(11, 10);
                 await old.Orders(11, 10);
                 await WaitPublished(container, 20);
-                await upgraded.PrepareUpgrade();
-                // After the handoff it lags behind the now frozen published history and cannot catch up by executing:
-                // the activation deadline fences and restarts it.
-                await upgraded.ExpectFatalExit("Replication activation made no forward progress.", 40);
+                await leader.Partition("peers", false);
+                // After the handoff it lags behind the now frozen published history and cannot catch up by executing,
+                // so it restarts at once to restore it; no activation deadline is needed.
+                await upgraded.ExpectRestartExit("This node took over from an older generation");
             }
             // The restarted node restores the published history, and the selected generation keeps old nodes out.
-            await using var restarted = await Node.Start(container, generation: 2, objects: true, dataDirectory: directory,
-                activationTimeoutMilliseconds: 3000);
+            await using var restarted = await Node.Start(container, generation: 2, objects: true, dataDirectory: directory);
             await restarted.Wait(s => s.Role == "Leader" && s.EventId == 20, "upgraded leader on published history", 40);
             await leader.Wait(s => s.Detached, "old leader detaches", 30);
             await old.Wait(s => s.Detached, "old follower detaches", 30);
@@ -519,11 +516,14 @@ public class ProcessFailoverTest(BlobStorageFixture fixture) : IClassFixture<Blo
         await leader.Wait(s => s.Role == "Leader", "initial leader");
         await leader.Orders(1, 5);
         await WaitPublished(container, 5);
+        // Cut off from the leader, it executes before it could ask for the lease.
+        await leader.Partition("peers", true);
         await using var upgraded = await Node.Start(container, generation: 2, objects: true);
         await upgraded.Wait(s => s.Role == "Follower" && s.EventId == 5, "restored upgraded follower");
         // Executing with the new relation persists its index upgrade locally, which the old leader never writes.
         await leader.Orders(6, 5);
         await upgraded.Orders(6, 5);
+        await leader.Partition("peers", false);
         // It asks for the lease by itself, then restarts to drop the local history before publishing the schema.
         await upgraded.ExpectRestartExit("This node leads its generation");
         await using var replacement = await Node.Start(container, generation: 2, objects: true);

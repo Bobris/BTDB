@@ -336,6 +336,30 @@ new EventPublisherOptions { Poison = poison, OnEventSkipped = (id, reason) => lo
 A skipped event commits only its cursor. A local publication waiting for it fails with `EventSkippedException`, and
 `OnEventSkipped` reports it on every node.
 
+### Detached nodes of an older build
+
+During a rolling upgrade a node of the older build detaches when the newer generation publishes its schema, and then
+reads events of types its build does not have. Configure `EventPublisherOptions.Detachment` so it stops consuming
+gracefully instead of failing at once:
+
+```csharp
+new EventPublisherOptions
+{
+    Detachment = new EventDetachmentOptions(services.GetRequiredService<ReplicationStatus>(), "main")
+        { DrainTimeout = TimeSpan.FromSeconds(30) }
+};
+```
+
+When an event cannot be deserialized and the database is detached, or detaches within `DrainTimeout`, the publisher
+consumes nothing more. Queries keep reading the local database, which is no longer canonical. Every wait for a local
+consume ends with a `TimeoutException` whose inner exception is `EventConsumptionStoppedException`: the pending ones,
+`WaitForAppliedAsync` and later publications, which still reach the data topic and are consumed by the leader, so
+their outcome is unknown here. Replication readiness already reports a detached node as not ready, so it receives no
+new requests. After `DrainTimeout`, `Completion` faults with `EventConsumptionStoppedException`; restart or replace the
+node then. An unreadable event on a database that does not detach in time still stops the publisher with its
+deserialization error. An older build reads new fields of known types without them, so keep event, action input and
+action result classes for at least one generation after the last build that uses them.
+
 Cancellation after publication dispatch can mean the event was stored and may still be consumed; cancellation is
 not proof of absence. A new caller retry is a new publication unless the application event contains its own stable
 business deduplication key. Pure events and result events follow the same persistence path.

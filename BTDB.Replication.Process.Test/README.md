@@ -26,7 +26,7 @@ Scenarios:
   recovery, and a follower takes over and publishes its optimistic tail.
 - **Divergence.** A follower applying a different event value exits through the restart path; the leader and
   canonical history keep their state.
-- **Planned upgrade handoff.** A restored generation-2 follower reports its prepared upgrade; the generation-1 leader
+- **Upgrade handoff.** A restored generation-2 follower asks for the lease by itself; the generation-1 leader
   drains its grants and transfers the lease without waiting for expiry (about 1.2 s on Azurite and live Azure), and
   then follows the new leader without ever contending again.
 - **Isolated leader.** A leader cut off from Blob storage and from its peers, while the process and its local input
@@ -41,10 +41,10 @@ Scenarios:
   order inside a virtual batch, and a rejected order rolls back inside the batch before a second transaction with the
   same event ID records the rejection. Followers compare these batches byte for byte, a takeover and a cold restore
   reproduce the same state, and a generation-2 build adding a secondary index publishes its schema after a handoff:
-  old nodes detach, an upgraded replacement restores the schema commit and compares. Under continuous input the
-  upgraded node lags after the handoff; its activation deadline restarts it, it restores the frozen published history
-  and becomes leader while old nodes stay out. An upgraded follower that executes before its schema is published
-  asks for the lease by itself, restarts to restore the frozen history and publishes its schema as leader.
+  old nodes detach, an upgraded replacement restores the schema commit and compares. Under continuous input (the
+  upgraded node cut off from the leader until it lags) the upgraded node restarts at once after the handoff, restores
+  the frozen published history and becomes leader while old nodes stay out. An upgraded follower that executes before
+  its schema is published asks for the lease, restarts to restore the frozen history and publishes its schema as leader.
 - **Partial multi-database activation.** With two databases, a lease winner whose second database lags behind the
   published history stays `Activating` and adopts and publishes nothing, while local input continues; once the lagging
   input is applied both databases activate and publish.

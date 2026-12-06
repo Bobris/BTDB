@@ -121,7 +121,7 @@ internal sealed class ReplicationNodeCoordinator(ReplicationNodeOptions options,
     volatile bool _restart;
     TimeSpan _nextPresence;
     ulong _leaderGeneration;
-    PreparedHandoff? _localUpgrade;
+    PreparedHandoff? _offeredUpgrade;
 
     public ReplicationNodeRole Role { get; private set; } = ReplicationNodeRole.Restoring;
 
@@ -294,7 +294,14 @@ internal sealed class ReplicationNodeCoordinator(ReplicationNodeOptions options,
             var publishers = await _leadership!.ActivateAsync(cancellation).ConfigureAwait(false);
             cancellation.ThrowIfCancellationRequested();
             if (_restart) return;
-            if (publishers == null) return;
+            if (publishers == null)
+            {
+                // Taking over from an older generation froze the published history, which this node's application
+                // cannot execute before its own schema exists. Restore it instead of waiting for local execution.
+                if (_leadership.Selected?.UpgradedFrom != null)
+                    Restart("This node took over from an older generation and must restore the published history before publishing its schema.");
+                return;
+            }
             _publishers = publishers;
             if (!authority.IsValid) { DropLeadership(); return; }
             if (_serving == null)
@@ -434,12 +441,18 @@ internal sealed class ReplicationNodeCoordinator(ReplicationNodeOptions options,
         }
         if (!await PollLeaderAsync(databases, cancellation).ConfigureAwait(false)) return;
         await ExchangePresenceAsync(cancellation).ConfigureAwait(false);
-        // A local schema of a higher generation can be published only by this node, so it asks for the lease by itself.
-        var upgrading = UpgradingWithLocalSchema(databases);
-        if (upgrading) _localUpgrade ??= new(options.ApplicationGeneration, Guid.NewGuid().ToString());
-        if ((_detached.Count == 0 || upgrading) && (host.PreparedUpgrade ?? (upgrading ? _localUpgrade : null)) is { } offer &&
-            offer.ApplicationGeneration == options.ApplicationGeneration)
+        // A higher generation can publish its schema and run its upgrade only as leader, so it asks for the lease by
+        // itself: while it still follows without a schema of its own, or once a local schema detached it.
+        var upgrading = _leaderGeneration < options.ApplicationGeneration &&
+                        (_detached.Count == 0 || HasDetachedLocalSchema(databases));
+        // The lease accepts only the transfer ID proposed last, and the leader drains for the first offer it accepted,
+        // so an offer once made is repeated unchanged, even if the host prepares its own later.
+        var offer = _offeredUpgrade ?? (host.PreparedUpgrade is { } prepared &&
+                                        prepared.ApplicationGeneration == options.ApplicationGeneration ? prepared
+            : upgrading ? new(options.ApplicationGeneration, Guid.NewGuid().ToString()) : null);
+        if (offer != null && (_detached.Count == 0 || upgrading))
         {
+            _offeredUpgrade = offer;
             leases.ProposeTransfer(offer.TransferId);
             await _peer.OfferHandoffAsync(offer, cancellation).ConfigureAwait(false);
         }
@@ -550,9 +563,6 @@ internal sealed class ReplicationNodeCoordinator(ReplicationNodeOptions options,
     bool HasDetachedLocalSchema(IReadOnlyList<ActivationDatabase> databases) => databases.Any(database =>
         _detached.Contains(database.Name) && _canonicalBase.TryGetValue(database.Name, out var canonical) &&
         HasLocalSchema(database, canonical));
-
-    bool UpgradingWithLocalSchema(IReadOnlyList<ActivationDatabase> databases) =>
-        _leaderGeneration < options.ApplicationGeneration && HasDetachedLocalSchema(databases);
 
     /// <summary>This node won the lease for its generation, but its local history left the canonical one when it wrote
     /// the schema. It restarts, restores the frozen published history and leads from there.</summary>

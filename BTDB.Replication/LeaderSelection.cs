@@ -16,7 +16,10 @@ public sealed record LeaderCandidate(string ClusterId, string NodeId, string Ses
     public override string ToString() => $"{ClusterId}/{NodeId}/{SessionId} (generation {ApplicationGeneration})";
 }
 
-internal sealed record SelectedLeadership(LeaseAuthority Authority, ulong Term, string SessionId, IReadOnlyList<string> DatabaseNames);
+/// <summary>UpgradedFrom is the older application generation of the leader this selection replaced, null when the
+/// previous leader had the same generation or there was none.</summary>
+internal sealed record SelectedLeadership(LeaseAuthority Authority, ulong Term, string SessionId, IReadOnlyList<string> DatabaseNames,
+    ulong? UpgradedFrom = null);
 
 /// <summary>One selection attempt under a confirmed lease. Retains the exact JSON across uncertain responses.
 /// The supplied session identity and API key must be fresh for this attempt. Unknown fields and opaque application data survive
@@ -28,6 +31,7 @@ internal sealed class LeaderSelection(IReplicationLeaderStorage storage, LeaseSe
     JsonObject? _intent;
     string[]? _names;
     string? _json;
+    ulong? _upgradedFrom;
 
     public async ValueTask<SelectedLeadership?> SelectAsync(CancellationToken cancellation = default)
     {
@@ -66,6 +70,8 @@ internal sealed class LeaderSelection(IReplicationLeaderStorage storage, LeaseSe
             _intent["peerEndpoint"] = candidate.PeerEndpoint;
             _intent["apiKey"] = candidate.ApiKey;
             _names = selected;
+            _upgradedFrom = LeaderJson.OptionalUInt64(current, "term") != 0 && generation < candidate.ApplicationGeneration
+                ? generation : null;
             _previous = observed;
             _json = _intent.ToJsonString();
         }
@@ -92,7 +98,8 @@ internal sealed class LeaderSelection(IReplicationLeaderStorage storage, LeaseSe
         return [.. candidate.DatabaseNames];
     }
 
-    SelectedLeadership Selected() => new(authority, _intent!["term"]!.GetValue<ulong>(), candidate.SessionId, _names!);
+    SelectedLeadership Selected() =>
+        new(authority, _intent!["term"]!.GetValue<ulong>(), candidate.SessionId, _names!, _upgradedFrom);
     SelectedLeadership? Conflict() { authority.Fence(); return null; }
     void RequireAuthority()
     {

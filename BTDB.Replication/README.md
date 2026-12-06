@@ -38,8 +38,8 @@ and the [hosting guide](https://github.com/Bobris/BTDB/blob/master/Doc/Replicati
   with the leader's through a lightweight poll; a mismatch restarts and rebuilds the follower.
 - **Independent compaction.** Every node compacts locally without creating a KVI. Only the leader publishes checkpoints
   (native KVI written after all its files) and deletes superseded remote files after a delay.
-- **Rolling upgrades.** A monotonic application generation and database-name set are selected with the term. A prepared
-  newer node receives a planned lease handoff; older nodes never lead again. Added databases are initialized by the
+- **Rolling upgrades.** A monotonic application generation and database-name set are selected with the term. A newer node
+  asks for a planned lease handoff by itself, since only a leader can publish its schema; older nodes never lead again. Added databases are initialized by the
   leader; removed ones continue locally on old nodes. Schema transactions detach running followers.
 
 ## Projects

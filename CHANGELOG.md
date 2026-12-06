@@ -2,6 +2,31 @@
 
 ## [unreleased]
 
+### Added
+
+- EventSourcing: `EventPublisherOptions.Detachment` (`EventDetachmentOptions(status, database)`) stops consumption
+  gracefully on a detached node, such as an older build after the newer generation published its schema. At an event
+  it cannot deserialize, with the database detached (or detaching within `DrainTimeout`, default 30 s), the publisher
+  consumes nothing more: queries keep working, every wait for a local consume (pending and later publications,
+  `WaitForAppliedAsync`) ends with a `TimeoutException`, and after `DrainTimeout` `Completion` faults with the new
+  `EventConsumptionStoppedException`. Without detachment an unreadable event still stops the publisher with its error.
+
+### Changed
+
+- Replication: a node of a higher application generation than its leader's now asks for the lease by itself, without
+  `PreparedUpgrade` and without first writing a schema of its own. Only a leader can publish the new generation's
+  schema and run its `InitializeRelations` upgrade, so a follower that waits with
+  `TryInitializeRelationsWithoutWriting` and its event loop stopped no longer stays a follower forever. Starting a
+  newer build starts the upgrade, and older builds can never lead again.
+- Replication: a node that took the lease from an older generation and lags the published history restarts at once and
+  restores it, instead of waiting for an activation progress deadline; its application cannot execute that history
+  before its own schema exists.
+
+### Fixed
+
+- Replication: a handoff offer is repeated unchanged once made. A `PreparedUpgrade` reported after a node's own upgrade
+  offer proposed a different lease ID than the one the leader drained for, so the transfer could not complete.
+
 ## 36.8.0
 
 ### Added

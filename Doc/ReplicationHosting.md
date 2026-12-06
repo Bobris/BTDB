@@ -88,6 +88,8 @@ A node can win the lease while its local execution is still behind already publi
 keeps the lease and waits: the host must continue executing ordered inputs while the role is `Activating`, and each
 retry validates only newly completed local bytes. Only mismatching bytes or an incompatible local continuation require
 a restart and canonical restore. Enable the activation progress deadline to bound a candidate that stops catching up.
+A winner that took the lease from an older application generation does not wait: it restarts at once and restores the
+published history (see [Upgrades](#upgrades-schema-detachment-and-leak-events)).
 
 ## Local development on one node
 
@@ -318,8 +320,9 @@ genesis or schema-only work. The coordinator publishes genesis/schema before ser
 
 To change the database structure in a major way, pass the node's `ApplicationGeneration` and an upgrade method to
 `ObjectDB.InitializeRelations` there. The upgrade runs in the same schema writer and becomes part of the published
-schema commit; followers of the new generation call `TryInitializeRelationsWithoutWriting(relationTypes, generation)`
-and keep their event loop stopped until it returns true:
+schema commit. Only a leader can publish it, so a node of the new generation asks for the lease by itself. Followers of
+the new generation call `TryInitializeRelationsWithoutWriting(relationTypes, generation)` and keep their event loop
+stopped until it returns true:
 
 ```csharp
 public async ValueTask PrepareSchemaAsync(ActivationDatabase database, LeaseAuthority authority, CancellationToken ct)
@@ -389,7 +392,7 @@ Values qualified by the subprocess tests on live Azure; measure restore and expo
 | `ConfirmationDuration` | 1 s | Planned handoff waits this long; must be below half of the usable lease (validated). |
 | `CheckpointPolicy` (`ReplicationMaintenance`) | defaults: 5 min – 1 day, 64 MiB, ratio 1 | A checkpoint uploads the whole KVI, so it waits until the log appended since the last one is worth it: at least 64 MiB and the previous KVI's length, or a rotated TRL, or a day. Restore then replays about one KVI's worth of log at most. A checkpoint of 100 GiB uploads at 330–450 MiB/s, so its KVI (20–30 % of the data) takes 1–2 minutes. |
 | Deletion delay | 1 day or more | Above the longest restore; late predecessor marks can never become due. |
-| `ProgressTimeouts` | activation 15 min (seconds on an upgraded build, see below), publication 2 min, `RestartDelay` 90 s | A cold 100 GiB restore takes 4.4–9 minutes on E8 VMs; restart replication work that stops moving. |
+| `ProgressTimeouts` | activation 15 min, publication 2 min, `RestartDelay` 90 s | A cold 100 GiB restore takes 4.4–9 minutes on E8 VMs; restart replication work that stops moving. |
 
 A lease-dependent setting the lease cannot support (a margin consuming the whole lease, a `RequestTimeout` or
 `ConfirmationDuration` of half the usable lease or more) stops lease maintenance with `InvalidOperationException` when
@@ -397,11 +400,21 @@ the first lease is acquired, instead of silently never holding authority or neve
 
 ## Upgrades, schema detachment and leak events
 
-Set `PreparedUpgrade` only after the host has validated compatibility, bounded lag with retained replay input, and
-every added/removed database requirement. Use a fresh transfer UUID per prepared target and keep it across retries.
-Only an offer of a higher generation than the leader's starts a handoff; among equal offers the first observed wins.
-The leader drains grants and transfers through `IReplicationLeaderStorage.TransferAsync` (Azure native lease Change); the
-target proves ownership by renewal and then activates normally.
+A node of a higher application generation than its leader's asks for the lease by itself: it offers a handoff as soon
+as it follows that leader, unless a schema detached it for another reason (below). Only a leader can publish the new
+generation's schema and run its `InitializeRelations` upgrade, so the new generation always leads. Starting a newer
+build therefore starts the upgrade, and older builds can never lead again; rolling back across a generation needs a
+restore from backup. `PreparedUpgrade` is optional: a host that sets it before the node first follows its leader
+chooses the transfer UUID. The node repeats its first offer unchanged, because the lease accepts only the transfer ID
+proposed last and the leader drains for the first offer it accepted. Only an offer of a higher generation than the
+leader's starts a handoff; among equal offers the first observed wins. The leader drains grants and transfers through
+`IReplicationLeaderStorage.TransferAsync` (Azure native lease Change); the target proves ownership by renewal and then
+activates.
+
+A winner that took the lease from an older generation and lags the published history restarts at once instead of
+waiting to execute: its application cannot run the older generation's input before its own schema exists. The
+restarted process restores exactly the frozen published history, acquires the lease after expiry, publishes its schema
+in `PrepareSchemaAsync` and starts its event loop from the retained input after the published `CommitUlong`.
 
 A node may call `ObjectDB.InitializeRelations` in any role and then run its event loop. If that commits a schema change
 while a leader answers, the coordinator detaches the database: the node stops comparing it, reports `SchemaDetached` and
@@ -409,9 +422,9 @@ keeps serving locally. What happens next depends on the leader's generation:
 
 - **Same or newer generation:** the node can no longer lead in this session. Once the leader has published a schema
   newer than the node's canonical base, the coordinator requests a restart, and the node restores it.
-- **Older generation:** the node takes over by itself, without `PreparedUpgrade`. It offers a handoff; on receiving the
-  lease it selects its generation, which keeps older nodes from leading, and requests a restart, because its local
-  history left the canonical one. The restarted process restores the frozen history, acquires the lease after expiry
+- **Older generation:** the node takes over by itself, as any higher generation does. On receiving the lease it selects
+  its generation, which keeps older nodes from leading, and requests a restart, because its local history left the
+  canonical one. The restarted process restores the frozen history, acquires the lease after expiry
   and publishes its schema. Other nodes of the new generation wait for that schema and restart to restore it.
 
 A node that writes a schema
@@ -421,18 +434,21 @@ cluster the other nodes restart to restore it. A host that prefers not to diverg
 
 Rolling schema upgrade under continuous input:
 
-1. Start the upgraded build with an activation progress deadline (`ReplicationProgressTimeouts.Activation`, a few
-   seconds) and its event loop stopped; it restores and follows without executing.
-2. Report `PreparedUpgrade`. The old leader drains, stops publishing and transfers the lease; the upgraded node selects
-   its generation, which permanently keeps older builds from leading.
-3. It usually lags the now frozen published history and cannot catch up by executing, so its activation deadline
-   fences it and requests a fatal restart. Restarted on the same directory, it restores exactly the published history,
-   acquires the lease after expiry, publishes its schema in `PrepareSchemaAsync` and starts its event loop from the
-   retained input after the published `CommitUlong`.
-4. Old nodes detach on the schema commit and keep serving locally; replace them with upgraded nodes, which restore the
-   schema commit and follow.
+1. Start the upgraded build with its event loop stopped (`TryInitializeRelationsWithoutWriting` returns false); it
+   restores and follows without executing, and publishes nothing.
+2. It offers a handoff by itself. The old leader drains, stops publishing and transfers the lease; the upgraded node
+   selects its generation, which permanently keeps older builds from leading.
+3. If it lags the now frozen published history, it restarts at once on the same directory, restores exactly that
+   history and acquires the lease after expiry. As leader it publishes its schema in `PrepareSchemaAsync` and starts
+   its event loop from the retained input after the published `CommitUlong`.
+4. Old nodes detach on the schema commit, stop reporting ready and keep serving running requests locally; replace
+   them with upgraded nodes, which restore the schema commit and follow. With EventSourcing, `EventDetachmentOptions`
+   lets an old node stop consuming at the first event it cannot read and drain before it restarts (see
+   [ReplicationEventSourcing](ReplicationEventSourcing.md#detached-nodes-of-an-older-build)).
 
 Leadership pauses for about one lease duration plus the restore; input received meanwhile is replayed from retention.
+Old nodes may still publish input until they are replaced, and the new leader consumes it, so keep the input's types
+(event, action input and action result classes) for at least one generation after the last build that uses them.
 
 `SchemaDetached` is called when the leader announces a schema commit beyond the follower's canonical base, before
 comparison, or when the follower commits a schema of its own (above). Report that database as local-only and keep serving its ordinary reads/writes; the node can no longer

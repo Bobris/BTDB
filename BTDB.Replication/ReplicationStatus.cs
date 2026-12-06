@@ -84,6 +84,25 @@ public sealed class ReplicationStatus
         }
     }
 
+    /// <summary>Completes once the database is reported detached; otherwise only cancellation ends it.</summary>
+    internal async Task WaitForDetachedAsync(string database, CancellationToken cancellation)
+    {
+        ArgumentNullException.ThrowIfNull(database);
+        while (true)
+        {
+            Task changed;
+            ReplicationNodeStatus current;
+            lock (_changeLock)
+            {
+                changed = _changed.Task;
+                current = _current;
+            }
+            foreach (var candidate in current.Databases)
+                if (candidate.Name == database && candidate.Detached) return;
+            await changed.WaitAsync(cancellation).ConfigureAwait(false);
+        }
+    }
+
     internal void Update(ReplicationNodeStatus status)
     {
         TaskCompletionSource changed;

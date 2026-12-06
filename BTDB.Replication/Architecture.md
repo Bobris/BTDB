@@ -208,11 +208,14 @@ retrying, whereas an unresolved write still reconciles the same intent on later 
 
 ### Planned upgrade handoff
 
-A follower whose host reports a `PreparedHandoff` of its own, higher application generation offers it to the leader
-together with a proposed lease ID. The host reports it only after compatibility, retained input, continued database
-lag and added databases are prepared. The leader accepts the highest offered generation above its own, stops issuing
+A follower of a higher application generation than its leader's offers a `PreparedHandoff` to the leader together with
+a proposed lease ID: the host's own, if it reports one before the first offer, otherwise one the coordinator creates.
+Only a leader can publish the new generation's schema and upgrade, so the newer generation always asks for the lease;
+an offer once made is repeated unchanged. The leader accepts the highest offered generation above its own, stops issuing
 grants and publication, waits for the grant drain and transfers the lease with Azure `Change Lease`. The target proves
-ownership by renewing the proposed ID and then runs ordinary activation. A lost transfer response leaves the old leader
+ownership by renewing the proposed ID and then runs ordinary activation. When that activation finds local history
+behind the published history of the older generation, the node restarts to restore it instead of waiting for local
+execution, which cannot run before its schema is published. A lost transfer response leaves the old leader
 permanently disqualified; the target probes by renewal and otherwise the lease expires.
 
 Same-generation handoff on graceful shutdown is not implemented: shutdown fences authority and publication
@@ -408,7 +411,7 @@ production. The IDs are stable references used by other documents; closed entrie
 | ID | Area | Remaining work |
 | --- | --- | --- |
 | B1 | Authority qualification | Closed 2026-09-28: the production clock (`SystemReplicationScheduler`), its rate against NTP and the service, process pauses and lease margins are qualified on Azure ([M1Evidence.md](M1Evidence.md), [ObjectStorages.md](ObjectStorages.md)). Documented limits: hosts that suspend are unsupported; Azure lease break is never used. |
-| B3 | Application integration | A sample ObjectDB application qualifies rollbacks inside virtual batches, input replay across failover and cold restore, and a schema upgrade published by a handed-off upgraded leader that detaches old nodes (`BTDB.Replication.Process.Test`). A rolling schema upgrade under continuous input works through the handoff, the activation deadline and a restore of the frozen published history (`RollingSchemaUpgradeUnderInputRestoresTheLaggingUpgradedLeaderOntoPublishedHistory`); an upgraded node must not execute before its schema is published (`UpgradedFollowerExecutingBeforeItsSchemaIsPublishedRestartsWithoutAffectingHistory`). Open: qualification with the production application. |
+| B3 | Application integration | A sample ObjectDB application qualifies rollbacks inside virtual batches, input replay across failover and cold restore, and a schema upgrade published by a handed-off upgraded leader that detaches old nodes (`BTDB.Replication.Process.Test`). A rolling schema upgrade under continuous input works through the automatic handoff, an immediate restart of the lagging winner and a restore of the frozen published history (`RollingSchemaUpgradeUnderInputRestoresTheLaggingUpgradedLeaderOntoPublishedHistory`); an upgraded node must not execute before its schema is published (`UpgradedFollowerExecutingBeforeItsSchemaIsPublishedRestartsWithoutAffectingHistory`). Open: qualification with the production application. |
 | B5 | Publication and cleanup races | Closed 2026-09-28: stale predecessor appends, renewals, leader-record writes, PVL uploads, deletes and marks, and restores concurrent with publication and cleanup, are qualified on live Azure (`AzureQualificationTest`). A fenced predecessor's PVL/KVI commit landing first on a successor's identity makes the successor fence itself on the SHA conflict; that costs one takeover (a lease expiry plus activation, 15–20 s in the live subprocess tests) and needs a predecessor request delayed beyond its lease and the successor's activation, so no mechanism is added. |
 | B6 | Progress and operations | Closed 2026-09-28: recommended settings, recovery metrics, alerts and input-retention rules are documented in [ReplicationHosting.md](../Doc/ReplicationHosting.md), with checkpoint cadence and deadlines derived from the measured 100 GiB export and restore times ([Measurements.md](Measurements.md)). |
 
