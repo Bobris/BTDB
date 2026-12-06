@@ -352,6 +352,9 @@ follower's canonical base both advance acknowledgement.
 After opening ObjectDB, call `InitializeRelations` with the complete relation-type list before application processing.
 It checks schemas and indexes read-only and, when needed, persists all changes in one writing transaction, including
 schemas of new empty relations. Creation callbacks run in that same transaction. CommitUlong remains unchanged.
+The overload with an application generation and an upgrade method also runs that method in the same transaction for
+each generation step after the schema changes (see [Relations](Relations.md#application-generation-upgrades)), so a
+major data migration is part of the published schema commit.
 Startup orchestration supplies leader authority before invoking initialization that may write; follower startup must
 use compatible published schemas. The core API does not implement leader admission.
 

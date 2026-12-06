@@ -87,13 +87,33 @@ public interface IObjectDB : IFieldHandlerFactoryProvider, IDisposable
     ValueTask InitializeRelations(IEnumerable<Type> relationTypes);
 
     /// <summary>
-    /// Like <see cref="InitializeRelations"/>, but never writes: registers the relations and returns true when the
+    /// Like <see cref="InitializeRelations(IEnumerable{Type})"/>, and also brings the database to the application
+    /// <paramref name="generation"/>. In the same single writing transaction, after secondary keys are updated, new
+    /// relations are created and OnCreate callbacks have run, <paramref name="upgrade"/> is called once for each
+    /// generation from the stored one up to <paramref name="generation"/> - 1, with that generation; each call moves the
+    /// data to the next generation, which is stored after it returns. The transaction commits once, so a failed upgrade
+    /// leaves nothing written. A database without any ObjectDB schema is created at <paramref name="generation"/>
+    /// without upgrade calls; an existing database that never stored a generation is at generation 0. Throws when the
+    /// database already holds a newer generation. The commit does not change CommitUlong.
+    /// </summary>
+    ValueTask InitializeRelations(IEnumerable<Type> relationTypes, ulong generation,
+        Action<IObjectDBTransaction, ulong> upgrade);
+
+    /// <summary>
+    /// Like <see cref="InitializeRelations(IEnumerable{Type})"/>, but never writes: registers the relations and returns true when the
     /// database already holds their schemas and secondary indexes, otherwise registers nothing and returns false.
     /// For a replication follower, whose database may only change by applying the same events as its leader: it can
     /// start applying them once its restored history contains this build's schema (published by a leader running
-    /// <see cref="InitializeRelations"/>), and must wait or restore again while this returns false.
+    /// <see cref="InitializeRelations(IEnumerable{Type})"/>), and must wait or restore again while this returns false.
     /// </summary>
     ValueTask<bool> TryInitializeRelationsWithoutWriting(IEnumerable<Type> relationTypes);
+
+    /// <summary>
+    /// Like <see cref="TryInitializeRelationsWithoutWriting(IEnumerable{Type})"/>, and also returns false while the
+    /// database holds an older application generation than <paramref name="generation"/>, so a replication follower
+    /// waits for the upgrade published by its leader. Throws when the database holds a newer generation.
+    /// </summary>
+    ValueTask<bool> TryInitializeRelationsWithoutWriting(IEnumerable<Type> relationTypes, ulong generation);
 
     void RegisterCustomRelation(Type type, Func<IObjectDBTransaction, IRelation> factory);
 

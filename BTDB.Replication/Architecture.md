@@ -317,9 +317,10 @@ compatible databases but never lead again, even when every newer node is unavail
   for replication. Delayed old writes to its namespace are harmless.
 - **Schema transactions.** A newer application may write non-application transactions (for example secondary-index
   changes) with ordinary commands and an unchanged `CommitUlong`, only under leader authority: ObjectDB checks all
-  relations read-only and persists new schemas and index upgrades in at most one startup writer after the host waits
-  for leadership. They publish immediately. Running followers detach (above); compatible replacements restore them by
-  ordinary replay or checkpoint. Rollback terminators never count as schema commits.
+  relations read-only and persists new schemas, index upgrades and an optional application-generation data upgrade
+  in at most one startup writer after the host waits for leadership. They publish immediately. Running followers
+  detach (above); compatible replacements restore them by ordinary replay or checkpoint. Rollback terminators never
+  count as schema commits.
 
 ## Checkpoints and remote maintenance
 

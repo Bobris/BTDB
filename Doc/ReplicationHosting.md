@@ -316,6 +316,24 @@ cursor for a genuinely new database; keep application input for that database st
 rechecks the supplied authority before writes/commit and updates `GetProgress` with the completed cut, including
 genesis or schema-only work. The coordinator publishes genesis/schema before serving as leader.
 
+To change the database structure in a major way, pass the node's `ApplicationGeneration` and an upgrade method to
+`ObjectDB.InitializeRelations` there. The upgrade runs in the same schema writer and becomes part of the published
+schema commit; followers of the new generation call `TryInitializeRelationsWithoutWriting(relationTypes, generation)`
+and keep their event loop stopped until it returns true:
+
+```csharp
+public async ValueTask PrepareSchemaAsync(ActivationDatabase database, LeaseAuthority authority, CancellationToken ct)
+{
+    if (!authority.IsValid) throw new IOException("Leader authority ended before schema preparation.");
+    await objects.InitializeRelations(relationTypes, options.ApplicationGeneration, (tr, fromGeneration) =>
+        Upgrades.Run(tr, fromGeneration)); // moves the data of fromGeneration to fromGeneration + 1
+}
+```
+
+The new leader serves only after the upgrade is committed and published, so its input waits for the upgrade; nodes of
+the older generation detach on that commit and keep serving the old structure locally until they are replaced (see
+[Upgrades, schema detachment and leak events](#upgrades-schema-detachment-and-leak-events)).
+
 ### Application-owned event execution
 
 A minimal event loop, run identically on every node; `input` is the application's own ordered stream (an event store,

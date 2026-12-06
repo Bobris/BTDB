@@ -103,6 +103,44 @@ Call this method before other transactions or concurrent registration. A failed 
 changes and discards the new registrations, allowing a retry. Creation callbacks must keep database writes inside
 the supplied transaction; external side effects cannot be rolled back. Await initialization before using the database.
 
+### Application generation upgrades
+
+A major structure change that a schema upgrade cannot express (moving data between relations, splitting rows,
+recomputing values) can run in the same startup writer. Pass the application generation and an upgrade method:
+
+```C#
+    await db.InitializeRelations([typeof(IOrderTable), typeof(IOrderLineTable)], generation: 8, (tr, fromGeneration) =>
+    {
+        switch (fromGeneration)
+        {
+            case 7: // 7 -> 8: move embedded lines into the new IOrderLineTable
+                var lines = tr.GetRelation<IOrderLineTable>();
+                var orders = tr.GetRelation<IOrderTable>();
+                foreach (var order in orders)
+                {
+                    foreach (var line in order.Lines) lines.Upsert(new OrderLine(order.Id, line));
+                    order.Lines = null;
+                    orders.Update(order);
+                }
+                break;
+            default:
+                throw new NotSupportedException($"Cannot upgrade from generation {fromGeneration}.");
+        }
+    });
+```
+
+The generation is stored in the database (`tr.GetApplicationGeneration()`, 0 for a database that never stored
+one). When it is older than the requested generation, initialization opens its writing transaction even if all
+schemas match. After schemas and secondary keys are updated, new relations are created and their `OnCreate`
+callbacks have run, the upgrade method is called once per generation step, with the generation it upgrades from;
+the next generation is stored after each step. The transaction commits once, so a failed upgrade leaves the
+schemas, data and generation unchanged and can be retried. A database without any ObjectDB schema is created at the
+requested generation without upgrade calls. A database holding a newer generation than requested is rejected with
+`BTDBException`. The commit keeps the commit ulong/event ID. Relations the upgrade reads must be in the list.
+
+`TryInitializeRelationsWithoutWriting(relationTypes, generation)` also returns false while the database holds an
+older generation, so a replication follower waits for the upgrade published by its leader.
+
 The older transaction-level `InitRelation` and automatic `GetRelation<T>` paths remain available. Creating a new
 relation or upgrading its schema requires a writable transaction and persists its schema immediately, even with no
 rows. Commit that transaction before reusing its relation factory. Rolling it back discards the new registration;

@@ -267,6 +267,145 @@ public class ObjectDbInitializeRelationsTest : ObjectDbTestBase
         Assert.Single(tr.GetRelation<IOtherItems>());
     }
 
+    [Fact]
+    public async Task NewDatabaseStartsAtGenerationWithoutUpgradeCalls()
+    {
+        var calls = new List<ulong>();
+        _countingDb.Starts.Clear();
+        await _db.InitializeRelations([typeof(IItems)], 5, (_, from) => calls.Add(from));
+        Assert.Equal(["read", "write"], _countingDb.Starts);
+        Assert.Empty(calls);
+        using (var tr = _db.StartReadOnlyTransaction()) Assert.Equal(5ul, tr.GetApplicationGeneration());
+
+        ReopenDb(new DBOptions().WithoutAutoRegistrationOfRelations());
+        _countingDb.Starts.Clear();
+        await _db.InitializeRelations([typeof(IItems)], 5, (_, from) => calls.Add(from));
+        Assert.Equal(["read"], _countingDb.Starts);
+        Assert.Empty(calls);
+    }
+
+    [Fact]
+    public async Task UpgradesEachGenerationInTheSchemaWriterAfterRelationsAreInitialized()
+    {
+        await _db.InitializeRelations([typeof(IItems)], 1, (_, _) => throw new InvalidOperationException());
+        using (var tr = await _db.StartWritingTransaction(42ul))
+        {
+            tr.GetRelation<IItems>().Upsert(new Item { Id = 1, Name = "one" });
+            tr.Commit();
+        }
+        ReopenDb(new DBOptions().WithoutAutoRegistrationOfRelations());
+        var calls = new List<ulong>();
+        _countingDb.Starts.Clear();
+        await _db.InitializeRelations([typeof(IIndexedItems), typeof(IOtherItems)], 3, (tr, from) =>
+        {
+            calls.Add(from);
+            Assert.False(tr.KeyValueDBTransaction.IsReadOnly());
+            Assert.Equal(from, tr.GetApplicationGeneration());
+            var items = tr.GetRelation<IIndexedItems>();
+            if (from == 1)
+            {
+                // The upgraded secondary index and the new relation already exist.
+                var item = items.FindByName("one");
+                tr.GetRelation<IOtherItems>().Upsert(new Item { Id = item.Id, Name = item.Name });
+            }
+            else
+            {
+                items.Upsert(new IndexedItem { Id = 1, Name = "two" });
+            }
+        });
+        Assert.Equal(["read", "write"], _countingDb.Starts);
+        Assert.Equal([1ul, 2ul], calls);
+        using (var tr = _db.StartReadOnlyTransaction())
+        {
+            Assert.Equal(3ul, tr.GetApplicationGeneration());
+            Assert.Equal(42ul, tr.GetCommitUlong());
+            Assert.Equal(1ul, tr.GetRelation<IIndexedItems>().FindByName("two").Id);
+            Assert.Equal("one", Assert.Single(tr.GetRelation<IOtherItems>()).Name);
+        }
+
+        ReopenDb(new DBOptions().WithoutAutoRegistrationOfRelations());
+        calls.Clear();
+        _countingDb.Starts.Clear();
+        await _db.InitializeRelations([typeof(IIndexedItems), typeof(IOtherItems)], 3, (_, from) => calls.Add(from));
+        Assert.Equal(["read"], _countingDb.Starts);
+        Assert.Empty(calls);
+    }
+
+    [Fact]
+    public async Task DatabaseWithoutStoredGenerationUpgradesFromGenerationZero()
+    {
+        await _db.InitializeRelations([typeof(IItems)]);
+        using (var tr = await _db.StartWritingTransaction())
+        {
+            Assert.Equal(0ul, tr.GetApplicationGeneration());
+            tr.GetRelation<IItems>().Upsert(new Item { Id = 1, Name = "one" });
+            tr.Commit();
+        }
+        ReopenDb(new DBOptions().WithoutAutoRegistrationOfRelations());
+        var calls = new List<ulong>();
+        _countingDb.Starts.Clear();
+        // Only the generation is missing: the unchanged schema still gets the writer for the upgrade.
+        await _db.InitializeRelations([typeof(IItems)], 1, (_, from) => calls.Add(from));
+        Assert.Equal(["read", "write"], _countingDb.Starts);
+        Assert.Equal([0ul], calls);
+        using var read = _db.StartReadOnlyTransaction();
+        Assert.Equal(1ul, read.GetApplicationGeneration());
+    }
+
+    [Fact]
+    public async Task FailedUpgradeLeavesSchemaAndGenerationUnchangedAndCanBeRetried()
+    {
+        await _db.InitializeRelations([typeof(IItems)], 1, (_, _) => { });
+        using (var tr = await _db.StartWritingTransaction(7ul))
+        {
+            tr.GetRelation<IItems>().Upsert(new Item { Id = 1, Name = "one" });
+            tr.Commit();
+        }
+        ReopenDb(new DBOptions().WithoutAutoRegistrationOfRelations());
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            await _db.InitializeRelations([typeof(IIndexedItems)], 2, (tr, _) =>
+            {
+                tr.GetRelation<IIndexedItems>().Upsert(new IndexedItem { Id = 2, Name = "two" });
+                throw new InvalidOperationException("Upgrade failed");
+            }));
+        using (var tr = _db.StartReadOnlyTransaction())
+        {
+            Assert.Equal(1ul, tr.GetApplicationGeneration());
+            Assert.Throws<BTDBException>(() => tr.GetRelation<IIndexedItems>());
+        }
+        Assert.False(await _db.TryInitializeRelationsWithoutWriting([typeof(IIndexedItems)], 2));
+
+        await _db.InitializeRelations([typeof(IIndexedItems)], 2,
+            (tr, _) => tr.GetRelation<IIndexedItems>().Upsert(new IndexedItem { Id = 2, Name = "two" }));
+        using (var tr = _db.StartReadOnlyTransaction())
+        {
+            Assert.Equal(2ul, tr.GetApplicationGeneration());
+            Assert.Equal(7ul, tr.GetCommitUlong());
+            Assert.Equal(2ul, tr.GetRelation<IIndexedItems>().FindByName("two").Id);
+        }
+    }
+
+    [Fact]
+    public async Task WithoutWritingWaitsForGenerationAndRejectsNewerOne()
+    {
+        Assert.False(await _db.TryInitializeRelationsWithoutWriting([typeof(IItems)], 1));
+        await _db.InitializeRelations([typeof(IItems)], 1, (_, _) => { });
+        ReopenDb(new DBOptions().WithoutAutoRegistrationOfRelations());
+        _countingDb.Starts.Clear();
+        // The schema matches, but a newer build waits for the upgrade written by its leader.
+        Assert.False(await _db.TryInitializeRelationsWithoutWriting([typeof(IItems)], 2));
+        Assert.True(await _db.TryInitializeRelationsWithoutWriting([typeof(IItems)], 1));
+        Assert.Equal(["read", "read"], _countingDb.Starts);
+
+        ReopenDb(new DBOptions().WithoutAutoRegistrationOfRelations());
+        await Assert.ThrowsAsync<BTDBException>(async () =>
+            await _db.TryInitializeRelationsWithoutWriting([typeof(IItems)], 0));
+        await Assert.ThrowsAsync<BTDBException>(async () =>
+            await _db.InitializeRelations([typeof(IItems)], 0, (_, _) => { }));
+        // The overloads without a generation ignore it.
+        await _db.InitializeRelations([typeof(IItems)]);
+    }
+
     // Before the fix each call published the registrations it had copied before waiting for the writer, so the one
     // finishing last dropped those of the other.
     [Fact]

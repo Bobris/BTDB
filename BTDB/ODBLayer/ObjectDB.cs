@@ -46,6 +46,7 @@ public class ObjectDB : IObjectDB
     const int RelationNamesPrefixLen = 2;
     internal static readonly byte[] RelationVersionsPrefix = [0, 5]; // Index Relation, version number => metadata
     internal static readonly byte[] RelationLastAllocatedIdPrefix = [0, 6]; // Index Relation => last allocated id
+    internal static readonly byte[] ApplicationGenerationKey = [0, 7]; // => application generation (VUInt)
     internal static readonly byte[] AllObjectsPrefix = [1]; // oid => Index Table, version number, Value
     internal const int AllObjectsPrefixLen = 1;
     internal static readonly byte[] AllDictionariesPrefix = [2]; // Index Dictionary, Key => Value
@@ -315,7 +316,18 @@ public class ObjectDB : IObjectDB
 
     public ISymmetricCipher GetSymmetricCipher() => SymmetricCipher;
 
-    public async ValueTask InitializeRelations(IEnumerable<Type> relationTypes)
+    public ValueTask InitializeRelations(IEnumerable<Type> relationTypes) =>
+        InitializeRelationsCore(relationTypes, null, null);
+
+    public ValueTask InitializeRelations(IEnumerable<Type> relationTypes, ulong generation,
+        Action<IObjectDBTransaction, ulong> upgrade)
+    {
+        ArgumentNullException.ThrowIfNull(upgrade);
+        return InitializeRelationsCore(relationTypes, generation, upgrade);
+    }
+
+    async ValueTask InitializeRelationsCore(IEnumerable<Type> relationTypes, ulong? generation,
+        Action<IObjectDBTransaction, ulong>? upgrade)
     {
         ArgumentNullException.ThrowIfNull(relationTypes);
         var types = relationTypes.ToArray();
@@ -323,7 +335,7 @@ public class ObjectDB : IObjectDB
         await _initializeRelationsLock.WaitAsync().ConfigureAwait(false);
         try
         {
-            while (await TryInitializeRelations(types).ConfigureAwait(false) != true)
+            while (await TryInitializeRelations(types, true, generation, upgrade).ConfigureAwait(false) != true)
             {
             }
         }
@@ -333,7 +345,13 @@ public class ObjectDB : IObjectDB
         }
     }
 
-    public async ValueTask<bool> TryInitializeRelationsWithoutWriting(IEnumerable<Type> relationTypes)
+    public ValueTask<bool> TryInitializeRelationsWithoutWriting(IEnumerable<Type> relationTypes) =>
+        TryInitializeRelationsWithoutWritingCore(relationTypes, null);
+
+    public ValueTask<bool> TryInitializeRelationsWithoutWriting(IEnumerable<Type> relationTypes, ulong generation) =>
+        TryInitializeRelationsWithoutWritingCore(relationTypes, generation);
+
+    async ValueTask<bool> TryInitializeRelationsWithoutWritingCore(IEnumerable<Type> relationTypes, ulong? generation)
     {
         ArgumentNullException.ThrowIfNull(relationTypes);
         var types = relationTypes.ToArray();
@@ -342,7 +360,7 @@ public class ObjectDB : IObjectDB
         {
             while (true)
             {
-                switch (await TryInitializeRelations(types, false).ConfigureAwait(false))
+                switch (await TryInitializeRelations(types, false, generation, null).ConfigureAwait(false))
                 {
                     case null: return false;
                     case true: return true;
@@ -355,12 +373,42 @@ public class ObjectDB : IObjectDB
         }
     }
 
+    internal static ulong? ReadApplicationGeneration(IKeyValueDBTransaction transaction)
+    {
+        using var cursor = transaction.CreateCursor();
+        if (!cursor.FindExactKey(ApplicationGenerationKey)) return null;
+        Span<byte> buffer = stackalloc byte[16];
+        return PackUnpack.UnpackVUInt(cursor.GetValueSpan(ref buffer));
+    }
+
+    static void WriteApplicationGeneration(IKeyValueDBTransaction transaction, ulong generation)
+    {
+        Span<byte> buffer = stackalloc byte[16];
+        var writer = MemWriter.CreateFromStackAllocatedSpan(buffer);
+        writer.WriteVUInt64(generation);
+        using var cursor = transaction.CreateCursor();
+        cursor.CreateOrUpdateKeyValue(ApplicationGenerationKey, writer.GetSpan());
+    }
+
+    // Stored generation, or null for a database without any ObjectDB schema yet, which has nothing to upgrade.
+    ulong? CheckApplicationGeneration(IKeyValueDBTransaction transaction, ulong generation)
+    {
+        var stored = ReadApplicationGeneration(transaction);
+        if (stored > generation)
+            ActualOptions.ThrowBTDBException("Database holds application generation " + stored +
+                                            ", newer than requested generation " + generation);
+        if (stored != null) return stored;
+        using var cursor = transaction.CreateCursor();
+        return cursor.FindFirstKey(RelationNamesPrefix) || cursor.FindFirstKey(TableNamesPrefix) ? 0ul : null;
+    }
+
     readonly SemaphoreSlim _initializeRelationsLock = new(1, 1);
 
     /// False when relations or factories registered meanwhile, by InitRelation or RegisterCustomRelation, changed
     /// what this call copied; publishing its copy would drop them, so it starts again. Null when writing is not
     /// allowed and the database needs a schema or index change; nothing is registered then.
-    async ValueTask<bool?> TryInitializeRelations(Type[] relationTypes, bool allowWriting = true)
+    async ValueTask<bool?> TryInitializeRelations(Type[] relationTypes, bool allowWriting, ulong? generation,
+        Action<IObjectDBTransaction, ulong>? upgrade)
     {
         var previousRelations = _relationsInfo;
         var previousFactories = RelationFactories;
@@ -385,6 +433,9 @@ public class ObjectDB : IObjectDB
                 prepared.Add(relation);
                 needsWriting |= relation.NeedsInitialization(read);
             }
+
+            if (generation is { } requested)
+                needsWriting |= CheckApplicationGeneration(read.KeyValueDBTransaction, requested) != requested;
         }
 
         if (!needsWriting)
@@ -400,6 +451,10 @@ public class ObjectDB : IObjectDB
         if (!TryPublishRelations(previousRelations, version, previousFactories, relations, factories)) return false;
         try
         {
+            // Read before relations write their names: a database without any schema is created at the generation.
+            var upgradeFrom = generation is { } target
+                ? CheckApplicationGeneration(write.KeyValueDBTransaction, target)
+                : null;
             foreach (var relation in prepared) relation.Initialize(write);
             foreach (var relation in prepared)
             {
@@ -408,6 +463,17 @@ public class ObjectDB : IObjectDB
                     typeof(IRelationOnCreate<>).MakeGenericType(relation.InterfaceType!));
                 if (onCreate is IInternalRelationOnCreate callback)
                     callback.InternalOnCreate(write, write.GetRelation(relation.InterfaceType!));
+            }
+
+            if (generation is { } newGeneration)
+            {
+                if (upgradeFrom is null) WriteApplicationGeneration(write.KeyValueDBTransaction, newGeneration);
+                // Each step sees the generation it upgrades from, also through GetApplicationGeneration.
+                for (var from = upgradeFrom ?? newGeneration; from < newGeneration; from++)
+                {
+                    upgrade!(write, from);
+                    WriteApplicationGeneration(write.KeyValueDBTransaction, from + 1);
+                }
             }
 
             write.Commit();

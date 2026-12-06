@@ -2,6 +2,16 @@
 
 ## [unreleased]
 
+### Added
+
+- ObjectDB: `InitializeRelations(relationTypes, generation, upgrade)` stores an application generation in the
+  database and, in its single startup writer after schemas, secondary keys, new relations and `OnCreate` callbacks,
+  calls `upgrade(transaction, fromGeneration)` once per step from the stored generation up to the requested one.
+  The upgrade commits together with the schema changes and keeps the commit ulong, so in replication it is published
+  as part of the leader's schema commit. `TryInitializeRelationsWithoutWriting(relationTypes, generation)` returns
+  false while the database holds an older generation, and `IObjectDBTransaction.GetApplicationGeneration()` reads it
+  (0 when never stored). A newer stored generation than requested is rejected.
+
 ## 36.7.0
 
 ### Added
