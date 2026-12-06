@@ -2,6 +2,8 @@
 
 ## [unreleased]
 
+## 36.9.0
+
 ### Added
 
 - EventSourcing: `EventPublisherOptions.Detachment` (`EventDetachmentOptions(status, database)`) stops consumption
