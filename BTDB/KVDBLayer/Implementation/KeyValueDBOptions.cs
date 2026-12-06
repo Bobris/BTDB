@@ -7,13 +7,17 @@ public class KeyValueDBOptions
     public IFileCollection? FileCollection;
     public ICompressionStrategy? Compression = new SnappyCompressionStrategy();
     public IKviCompressionStrategy KviCompressionStrategy = new DefaultCompressionKviStrategy();
-    /// Size target for PVLs and chunk storage, and for TRLs when no strategy is supplied.
-    public uint FileSplitSize = int.MaxValue;
+    public const uint DefaultFileSplitSize = int.MaxValue;
+
+    /// Size target for PVLs and chunk storage, and for TRLs when no strategy is supplied: of a replicated database only
+    /// when set to something else than DefaultFileSplitSize.
+    public uint FileSplitSize = DefaultFileSplitSize;
     /// Automatically size local files; a TransactionLogSizeStrategy still exclusively controls TRL limits.
     public bool AutoAdjustFileSize = false;
 
     /// Optional deterministic per-TRL soft and hard limits. Does not control PVL sizing.
     /// The strategy and its ID-to-size mapping must remain unchanged for the database's lifetime.
+    /// A replicated database without one, and with the default FileSplitSize, uses ReplicationTransactionLogSizeStrategy.Instance.
     public ITransactionLogSizeStrategy? TransactionLogSizeStrategy;
     /// Optional tracking of complete and acknowledged TRL positions for replication and compaction retention.
     /// Requires IFileReplicatedCollection and BTreeKeyValueDB.OpenAsync.

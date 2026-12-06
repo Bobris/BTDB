@@ -387,7 +387,7 @@ Values qualified by the subprocess tests on live Azure; measure restore and expo
 | `LeaseRetryInterval` | 250 ms | Acquisition retries only; renewals schedule themselves within the lease. |
 | `RequestTimeout` | 2 s | Must be below half of the usable lease (validated when the first lease is acquired). |
 | `ConfirmationDuration` | 1 s | Planned handoff waits this long; must be below half of the usable lease (validated). |
-| Checkpoint interval (`ReplicationMaintenance`) | 1 h | Bounds TRL replay on restore; a checkpoint of 100 GiB uploads at 330–450 MiB/s, so its KVI (20–30 % of the data) takes 1–2 minutes. |
+| `CheckpointPolicy` (`ReplicationMaintenance`) | defaults: 5 min – 1 day, 64 MiB, ratio 1 | A checkpoint uploads the whole KVI, so it waits until the log appended since the last one is worth it: at least 64 MiB and the previous KVI's length, or a rotated TRL, or a day. Restore then replays about one KVI's worth of log at most. A checkpoint of 100 GiB uploads at 330–450 MiB/s, so its KVI (20–30 % of the data) takes 1–2 minutes. |
 | Deletion delay | 1 day or more | Above the longest restore; late predecessor marks can never become due. |
 | `ProgressTimeouts` | activation 15 min (seconds on an upgraded build, see below), publication 2 min, `RestartDelay` 90 s | A cold 100 GiB restore takes 4.4–9 minutes on E8 VMs; restart replication work that stops moving. |
 
@@ -448,8 +448,10 @@ automatic leak erasure; standalone ObjectDB behavior is unchanged.
 ## Maintenance and authority
 
 `CreateMaintenance` may construct `ReplicationMaintenance` with the existing file set, supplied canonical publisher,
-an authority-bound `IReplicationStorage` (such as `AzureReplicationStorage`), scheduler, checkpoint interval and a
-positive deletion delay. The coordinator separately runs ordinary local `Compact` on every node every
+an authority-bound `IReplicationStorage` (such as `AzureReplicationStorage`), scheduler, a `CheckpointPolicy` (or a
+fixed checkpoint interval) and a positive deletion delay. The policy is evaluated on every poll from positions alone;
+a due run of an unchanged database exports nothing but still deletes files whose deadline passed, so with the default
+policy a superseded file is deleted between one deletion delay and that plus `MaximumInterval` after it was marked. The coordinator separately runs ordinary local `Compact` on every node every
 `CompactionInterval` (default five minutes). These callbacks run within the coordinator's serialized leader publication lane. The publisher is borrowed:
 do not dispose it, retain it for another leadership session or start a separate publication loop. The coordinator owns
 the returned maintenance job. Jobs of different databases run concurrently, so one long or failing checkpoint never

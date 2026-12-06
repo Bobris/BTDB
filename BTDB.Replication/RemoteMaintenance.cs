@@ -12,7 +12,8 @@ namespace BTDB.Replication;
 public sealed record RemoteMaintenanceFile(string Key, uint FileId, KVFileType FileType, string Version,
     bool RetainForDiscovery = false, DateTimeOffset? DeleteAfter = null);
 
-internal sealed record PublishedCheckpoint(uint FileId, uint ReplayFromFileId, IReadOnlySet<uint> Dependencies);
+internal sealed record PublishedCheckpoint(uint FileId, uint ReplayFromFileId, IReadOnlySet<uint> Dependencies,
+    ulong? KeyIndexLength = null);
 
 /// <summary>One leader session, serialized with its checkpoint/export lane. Deletion deadlines live on objects. Only a positively confirmed checkpoint authorizes deletion; no persisted GC manifest or follower pins.</summary>
 internal sealed class RemoteGarbageCollector(IReplicationStorage storage, LeaseAuthority authority,
@@ -65,36 +66,82 @@ internal sealed class RemoteGarbageCollector(IReplicationStorage storage, LeaseA
 }
 
 /// <summary>One database/leader session. Local compaction is scheduled separately and never receives this lane's
-/// cancellation. Retains exactly one native export snapshot across unresolved publication; releases it on shutdown.</summary>
-public sealed class ReplicationMaintenance(BTreeKeyValueDB database, ReplicationFileSet files,
-    CanonicalTrlPublisher canonical, IReplicationStorage storage, LeaseAuthority authority,
-    IReplicationScheduler clock, TimeSpan interval, TimeSpan deletionDelay,
-    IObjectDB? objects = null, Func<LeakRemovalCandidates, CancellationToken, ValueTask>? publishLeakEvent = null) : IDisposable
+/// cancellation. Retains exactly one native export snapshot across unresolved publication; releases it on shutdown.
+/// <see cref="CheckpointPolicy"/> decides when a checkpoint is due.</summary>
+public sealed class ReplicationMaintenance : IDisposable
 {
-    readonly CheckpointPublisher _checkpoints = new(files, canonical, storage);
-    readonly RemoteGarbageCollector _garbage = new(storage, authority, deletionDelay);
+    readonly BTreeKeyValueDB _database;
+    readonly CanonicalTrlPublisher _canonical;
+    readonly LeaseAuthority _authority;
+    readonly IReplicationScheduler _clock;
+    readonly CheckpointPolicy _policy;
+    readonly IObjectDB? _objects;
+    readonly Func<LeakRemovalCandidates, CancellationToken, ValueTask>? _publishLeakEvent;
+    readonly CheckpointPublisher _checkpoints;
+    readonly RemoteGarbageCollector _garbage;
     KeyIndexSnapshot? _pending;
     // Cut and source files of the last published checkpoint. An unchanged database would export the same KVI again.
     (uint FileId, ulong Length)[]? _publishedSources;
-    readonly TimeSpan _interval = interval > TimeSpan.Zero ? interval
-        : throw new ArgumentOutOfRangeException(nameof(interval));
+    // The last published checkpoint's cut and KVI length (the latest known), against which the policy measures growth.
+    TransactionLogPosition _publishedCut;
+    ulong? _publishedKeyIndexLength;
     TimeSpan _next;
+    TimeSpan? _lastRun;
     bool _collecting;
     internal ReplicationMaintenanceWatchdog? Watchdog { get; set; }
+
+    /// <summary>A checkpoint every <paramref name="interval"/> while anything changed; see <see cref="CheckpointPolicy.Every"/>.</summary>
+    public ReplicationMaintenance(BTreeKeyValueDB database, ReplicationFileSet files,
+        CanonicalTrlPublisher canonical, IReplicationStorage storage, LeaseAuthority authority,
+        IReplicationScheduler clock, TimeSpan interval, TimeSpan deletionDelay,
+        IObjectDB? objects = null, Func<LeakRemovalCandidates, CancellationToken, ValueTask>? publishLeakEvent = null)
+        : this(database, files, canonical, storage, authority, clock,
+            interval > TimeSpan.Zero ? CheckpointPolicy.Every(interval) : throw new ArgumentOutOfRangeException(nameof(interval)),
+            deletionDelay, objects, publishLeakEvent)
+    {
+    }
+
+    public ReplicationMaintenance(BTreeKeyValueDB database, ReplicationFileSet files,
+        CanonicalTrlPublisher canonical, IReplicationStorage storage, LeaseAuthority authority,
+        IReplicationScheduler clock, CheckpointPolicy policy, TimeSpan deletionDelay,
+        IObjectDB? objects = null, Func<LeakRemovalCandidates, CancellationToken, ValueTask>? publishLeakEvent = null)
+    {
+        ArgumentNullException.ThrowIfNull(policy);
+        policy.Validate();
+        _database = database;
+        _canonical = canonical;
+        _authority = authority;
+        _clock = clock;
+        _policy = policy;
+        _objects = objects;
+        _publishLeakEvent = publishLeakEvent;
+        _checkpoints = new(files, canonical, storage);
+        _garbage = new(storage, authority, deletionDelay);
+    }
+
+    /// <summary>Cheap enough for every poll: compares positions, captures nothing. Before the first run of the session
+    /// it is due at once, so cleanup has a checkpoint of this session to work from.</summary>
+    bool IsDue()
+    {
+        if (_clock.Elapsed < _next) return false;
+        if (_lastRun is not { } lastRun || _publishedSources == null) return true;
+        return _policy.IsDue(_clock.Elapsed - lastRun, _publishedCut, _canonical.PublishedPosition, _publishedKeyIndexLength);
+    }
 
     // The coordinator runs maintenance; hosts only construct it in CreateMaintenance.
     internal async ValueTask RunDueAsync(CancellationToken cancellation)
     {
-        if (!authority.IsValid || (_pending == null && !_collecting && clock.Elapsed < _next)) return;
+        var authority = _authority;
+        if (!authority.IsValid || (_pending == null && !_collecting && !IsDue())) return;
         Watchdog?.Observe((0, 0, 0));
         if (!_collecting)
         {
-            _pending ??= database.CaptureKeyIndexSnapshot(cancellation);
+            _pending ??= _database.CaptureKeyIndexSnapshot(cancellation);
             if (_pending.TransactionLogFileId == 0)
             {
                 _pending.Dispose();
                 _pending = null;
-                _next = clock.Elapsed + _interval;
+                FinishRun();
                 Watchdog?.Observe(null);
                 return;
             }
@@ -106,6 +153,8 @@ public sealed class ReplicationMaintenance(BTreeKeyValueDB database, Replication
                     Watchdog == null ? null : (step, item) => Watchdog.Observe((1, step, item))).ConfigureAwait(false);
                 if (result != CheckpointPublishResult.Published) return;
                 _publishedSources = sources;
+                _publishedCut = new(_pending.TransactionLogFileId, _pending.TransactionLogOffset);
+                _publishedKeyIndexLength = _checkpoints.Published!.KeyIndexLength ?? _publishedKeyIndexLength;
             }
             _pending.Dispose();
             _pending = null;
@@ -115,16 +164,22 @@ public sealed class ReplicationMaintenance(BTreeKeyValueDB database, Replication
         await _garbage.CollectAsync(_checkpoints.Published!, cancellation,
             Watchdog == null ? null : (step, item) => Watchdog.Observe((2, step, item))).ConfigureAwait(false);
         _collecting = false;
-        _next = clock.Elapsed + _interval;
+        FinishRun();
         Watchdog?.Observe(null);
         // Submitting an application-owned leak event is outside replication's progress deadline.
-        if (authority.IsValid && objects != null && publishLeakEvent != null)
+        if (authority.IsValid && _objects != null && _publishLeakEvent != null)
         {
-            var candidates = objects.CollectLeakRemovalCandidates(cancellation);
+            var candidates = _objects.CollectLeakRemovalCandidates(cancellation);
             cancellation.ThrowIfCancellationRequested();
             if (candidates.KeyCount != 0 && authority.IsValid)
-                await publishLeakEvent(candidates, cancellation).ConfigureAwait(false);
+                await _publishLeakEvent(candidates, cancellation).ConfigureAwait(false);
         }
+    }
+
+    void FinishRun()
+    {
+        _lastRun = _clock.Elapsed;
+        _next = _lastRun.Value + _policy.MinimumInterval;
     }
 
     /// <summary>Run every database's due work concurrently: each has its own storage and lane, so one long or

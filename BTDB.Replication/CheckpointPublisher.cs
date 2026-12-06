@@ -100,7 +100,8 @@ internal sealed class CheckpointPublisher(ReplicationFileSet files, CanonicalTrl
             var dependencies = new HashSet<uint>(_pending.Map.Values);
             foreach (var source in snapshot.Sources)
                 if (source.FileType == KVFileType.TransactionLog) dependencies.Add(source.FileId);
-            Published = new(_pending.FileId, snapshot.TransactionLogFileId, dependencies);
+            // Null when the adapter reconciled an earlier upload of this identity without writing it again.
+            Published = new(_pending.FileId, snapshot.TransactionLogFileId, dependencies, snapshot.WrittenLength);
             _pending = null;
             return CheckpointPublishResult.Published;
         }

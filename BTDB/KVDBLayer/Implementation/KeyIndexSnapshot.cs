@@ -63,6 +63,9 @@ public sealed class KeyIndexSnapshot : IDisposable
     public uint TransactionLogFileId => _root.TrLogFileId;
     public uint TransactionLogOffset => _root.TrLogOffset;
 
+    /// <summary>Bytes the last completed <see cref="WriteTo"/> wrote; null before one completed.</summary>
+    public ulong? WrittenLength { get; private set; }
+
     /// <summary>Write native KVI with whole-PVL file-ID substitutions. Offsets and all TRL references stay unchanged.
     /// The forward-only destination can stream chunks directly to Blob Storage without local disk staging.
     /// Replication ignores generation and writes zero in the legacy header field.</summary>
@@ -88,7 +91,8 @@ public sealed class KeyIndexSnapshot : IDisposable
         }
         if (pureValueFileIds.Count != pvlCount)
             throw new ArgumentException("Only PVL file IDs can be remapped.", nameof(pureValueFileIds));
-        _db.WriteKeyIndexFile(_root, destination, _db.IsReplication ? 0 : generation, cancellation, true, pureValueFileIds);
+        WrittenLength = _db.WriteKeyIndexFile(_root, destination, _db.IsReplication ? 0 : generation, cancellation, true,
+            pureValueFileIds).Length;
     }
 
     public void Dispose()

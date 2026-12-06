@@ -436,6 +436,16 @@ public class CheckpointPublisherTest
         await f.AssertRestoresSnapshot(snapshot);
     }
 
+    [Fact]
+    public async Task PublishedCheckpointKnowsTheLengthOfItsKvi()
+    {
+        using var f = await PublicationFixture.Create();
+        using var snapshot = f.Db.CaptureKeyIndexSnapshot();
+        Assert.Equal(CheckpointPublishResult.Published, await f.Publisher.PublishAsync(snapshot));
+        var id = Assert.Single(f.Remote.KviAttempts);
+        Assert.Equal((ulong)f.Remote.Files.GetFile(id)!.GetSize(), f.Publisher.Published!.KeyIndexLength);
+    }
+
     [Theory]
     [InlineData("before")]
     [InlineData("trl")]

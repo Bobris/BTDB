@@ -90,7 +90,11 @@ Limits must satisfy `1024 <= SoftLimit <= HardLimit < uint.MaxValue`; the hard l
 root/value offsets are 32-bit. The writer reserves space for rollback and end markers. The strategy is evaluated
 for each newly allocated TRL and recomputed from the active file's ID on reopen. Opening alone does not rotate a file
 that has reached its soft limit. FileSplitSize remains the fallback when no strategy is supplied; the existing
-standalone rotation behavior remains unchanged in that case. With a strategy, MaxTrLogFileSize reports the current
+standalone rotation behavior remains unchanged in that case. A replicated database that supplies no strategy and keeps
+the default FileSplitSize uses `ReplicationTransactionLogSizeStrategy`: replication allocates odd TRL IDs growing by
+two, so the n-th TRL has ID 2n − 1, and the first 50 TRLs rotate at 256 MiB, the next 50 at 512 MiB, the next 100 at
+1 GiB and every later one at 2 GiB, each with a 4095 MiB hard limit. Small early TRLs keep a young database's restores
+and checkpoint cleanup cheap; a large one rotates fewer, bigger files. With a strategy, MaxTrLogFileSize reports the current
 TRL soft limit and cannot be assigned manually. PVLs and chunk storage use FileSplitSize independently, and
 AutoAdjustFileSize may still adjust that local file-size target without changing the strategy's TRL limits.
 
@@ -104,8 +108,8 @@ sealed class TestLogSizeStrategy : ITransactionLogSizeStrategy
 ```
 
 All nodes and application versions must retain the same ID-to-limits mapping for the database's lifetime.
-BTDB validates returned limits but cannot prove purity or detect a changed mapping across deployments. No production
-curve is prescribed by this API. A strategy must not depend on time, local disk usage, compaction, mutable counters,
+BTDB validates returned limits but cannot prove purity or detect a changed mapping across deployments. Apart from the
+replicated default above, no production curve is prescribed by this API. A strategy must not depend on time, local disk usage, compaction, mutable counters,
 or other process state. TransactionLogSizeStrategyTest covers deterministic rotation, batching, reopen, soft-limit
 boundaries, hard-limit cross-file commit/rollback and metadata replay, oversized commands, and invalid policies.
 

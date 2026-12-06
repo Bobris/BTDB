@@ -179,7 +179,12 @@ public class BTreeKeyValueDB : IHaveSubDB, IKeyValueDBInternal
         if (options.FileCollection == null) throw new ArgumentNullException(nameof(options.FileCollection));
         if (options.FileSplitSize < 1024 || options.FileSplitSize > int.MaxValue)
             throw new ArgumentOutOfRangeException(nameof(options.FileSplitSize), "Allowed range 1024 - 2G");
-        _transactionLogSizeStrategy = options.TransactionLogSizeStrategy;
+        // A replicated database (opened over IFileReplicatedCollection) that sizes its TRLs neither by a strategy nor by
+        // its own FileSplitSize gets tiers by TRL ordinal; any other keeps rotating TRLs at FileSplitSize.
+        _transactionLogSizeStrategy = options.TransactionLogSizeStrategy ??
+                                      (!initialize && options.FileSplitSize == KeyValueDBOptions.DefaultFileSplitSize
+                                          ? ReplicationTransactionLogSizeStrategy.Instance
+                                          : null);
         Logger = options.Logger;
         _compactorScheduler = options.CompactorScheduler;
         _kviCompressionStrategy = options.KviCompressionStrategy ??
@@ -2564,7 +2569,7 @@ public class BTreeKeyValueDB : IHaveSubDB, IKeyValueDBInternal
         var file = FileCollection.AddFile("kvi");
         if (root.TrLogFileId != 0)
             FileCollection.ConcurentTemporaryTruncate(root.TrLogFileId, root.TrLogOffset);
-        var (keyIndex, originalSize, elapsedMs) = WriteKeyIndexFile(root, file.GetExclusiveAppenderWriter(),
+        var (keyIndex, originalSize, elapsedMs, _) = WriteKeyIndexFile(root, file.GetExclusiveAppenderWriter(),
             IsReplication ? 0 : FileCollection.NextGeneration(), cancellation, fullSpeed, null);
         file.HardFlushTruncateSwitchToDisposedMode();
         FileCollection.SetInfo(file.Index, keyIndex);
@@ -2573,12 +2578,14 @@ public class BTreeKeyValueDB : IHaveSubDB, IKeyValueDBInternal
         return file.Index;
     }
 
-    internal (FileKeyIndex Index, ulong OriginalSize, ulong ElapsedMs) WriteKeyIndexFile(IRootNode root,
+    /// <returns>Also the length written, from the header to the checksum.</returns>
+    internal (FileKeyIndex Index, ulong OriginalSize, ulong ElapsedMs, ulong Length) WriteKeyIndexFile(IRootNode root,
         IMemWriter writerController, long generation,
         CancellationToken cancellation, bool fullSpeed, IReadOnlyDictionary<uint, uint>? pureValueFileIds)
     {
         var bytesPerSecondLimiter = new BytesPerSecondLimiter(fullSpeed ? 0 : CompactorWriteBytesPerSecondLimit);
         var writer = new MemWriter(writerController);
+        var start = writer.GetCurrentPosition();
         var keyCount = root.GetCount();
         var compressionType = _kviCompressionStrategy.ChooseCompression((ulong)keyCount);
         var keyIndex = new FileKeyIndex(generation, FileCollection.Guid, root.TrLogFileId,
@@ -2698,6 +2705,7 @@ public class BTreeKeyValueDB : IHaveSubDB, IKeyValueDBInternal
         cancellation.ThrowIfCancellationRequested();
         writer.WriteInt32BE(EndOfIndexFileMarker);
         writer.WriteUInt64LE(checksum.Digest());
+        var length = (ulong)(writer.GetCurrentPosition() - start);
         writer.Flush();
         if (!IsReplication && pureValueFileIds == null)
         {
@@ -2705,7 +2713,7 @@ public class BTreeKeyValueDB : IHaveSubDB, IKeyValueDBInternal
             keyIndex.UsedFilesInOlderGenerations = usedFileIds.Select(GetGenerationIgnoreMissing)
                 .Where(gen => gen < trlGeneration).OrderBy(a => a).ToArray();
         }
-        return (keyIndex, originalSize, bytesPerSecondLimiter.TotalTimeInMs);
+        return (keyIndex, originalSize, bytesPerSecondLimiter.TotalTimeInMs, length);
     }
 
     internal bool ContainsValuesAndDoesNotTouchGeneration(uint fileId, long dontTouchGeneration)

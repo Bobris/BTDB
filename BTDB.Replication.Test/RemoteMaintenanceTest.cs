@@ -340,6 +340,67 @@ public class RemoteMaintenanceTest
         Assert.Equal(new byte[2000], actualCursor.GetValueSpan(ref buffer).ToArray());
     }
 
+    /// <summary>Under a <see cref="CheckpointPolicy"/> a little appended log waits for more, or for the maximum
+    /// interval; enough appended log publishes once the minimum interval passed.</summary>
+    [Fact]
+    public async Task DynamicPolicyWaitsForEnoughAppendedLogOrTheMaximumInterval()
+    {
+        var clock = new DeterministicScheduler(904);
+        var authority = Lease(clock);
+        using var local = new InMemoryReplicationFileStorage();
+        var capture = new TransactionLogCapture();
+        using var db = await CheckpointPublisherTest.OpenForPublication(local, capture);
+        await Change(db, 1);
+        using var storage = new Storage(authority, clock.CreateScope("storage"));
+        await using var files = new ReplicationFileSet(local, storage);
+        using var canonical = CheckpointPublisherTest.CreateCanonical(db, capture, storage.Inner, authority);
+        var policy = new CheckpointPolicy
+        {
+            MinimumInterval = TimeSpan.FromTicks(10), MaximumInterval = TimeSpan.FromTicks(1000),
+            MinimumTransactionLogBytes = 3000, KeyIndexRatio = 0
+        };
+        using var maintenance = new ReplicationMaintenance(db, files, canonical, storage, authority,
+            clock.CreateScope("maintenance"), policy, TimeSpan.FromTicks(1));
+        async Task WriteAndPublish(ulong eventId, int valueLength)
+        {
+            using (var tr = await db.StartWritingTransaction(eventId))
+            {
+                using var cursor = tr.CreateCursor();
+                cursor.CreateOrUpdateKeyValue([(byte)eventId], new byte[valueLength]);
+                tr.Commit();
+            }
+            Assert.Equal(TrlPublishResult.Published, await canonical.PublishThroughAsync(capture.Completed));
+        }
+
+        await maintenance.RunDueAsync(default); // the session's first run publishes at once
+        Assert.Single(storage.Inner.KviAttempts);
+
+        await WriteAndPublish(2, 100);
+        clock.AdvanceBy(TimeSpan.FromTicks(10));
+        await maintenance.RunDueAsync(default);
+        Assert.Single(storage.Inner.KviAttempts); // too little log
+
+        await WriteAndPublish(3, 4000);
+        await maintenance.RunDueAsync(default);
+        Assert.Equal(2, storage.Inner.KviAttempts.Count);
+
+        await WriteAndPublish(4, 4000);
+        clock.AdvanceBy(TimeSpan.FromTicks(9));
+        await maintenance.RunDueAsync(default);
+        Assert.Equal(2, storage.Inner.KviAttempts.Count); // enough log, but within the minimum interval
+        clock.AdvanceBy(TimeSpan.FromTicks(1));
+        await maintenance.RunDueAsync(default);
+        Assert.Equal(3, storage.Inner.KviAttempts.Count);
+
+        await WriteAndPublish(5, 100);
+        clock.AdvanceBy(TimeSpan.FromTicks(999));
+        await maintenance.RunDueAsync(default);
+        Assert.Equal(3, storage.Inner.KviAttempts.Count);
+        clock.AdvanceBy(TimeSpan.FromTicks(1));
+        await maintenance.RunDueAsync(default);
+        Assert.Equal(4, storage.Inner.KviAttempts.Count); // the maximum interval
+    }
+
     [Fact]
     public async Task CheckpointProtectsOnlyNewOrMarkedPureValuesListedByItsScan()
     {

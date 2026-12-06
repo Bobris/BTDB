@@ -11,6 +11,24 @@
   as part of the leader's schema commit. `TryInitializeRelationsWithoutWriting(relationTypes, generation)` returns
   false while the database holds an older generation, and `IObjectDBTransaction.GetApplicationGeneration()` reads it
   (0 when never stored). A newer stored generation than requested is rejected.
+- Replication: `CheckpointPolicy` decides when `ReplicationMaintenance` publishes a checkpoint, passed to its new
+  constructor in place of a fixed interval. A checkpoint is due, at most once per `MinimumInterval` (default 5 minutes),
+  when the published TRL grew by `MinimumTransactionLogBytes` (default 64 MiB) and by `KeyIndexRatio` (default 1) times
+  the previous KVI's length, when the log rotated to a new TRL, or after `MaximumInterval` (default 1 day). The
+  constructor that takes a `TimeSpan` keeps the fixed interval (`CheckpointPolicy.Every`).
+- `KeyIndexSnapshot.WrittenLength`: the bytes the last completed `WriteTo` wrote, which the checkpoint publisher keeps
+  for the policy.
+- `ReplicationTransactionLogSizeStrategy`: TRLs of a replicated database rotate at 256 MiB for the first 50, 512 MiB for
+  the next 50, 1 GiB for the next 100 and 2 GiB after; every one may grow to 4095 MiB within a transaction.
+
+### Changed
+
+- A replicated database (opened over `IFileReplicatedCollection`) that sets neither a `TransactionLogSizeStrategy` nor
+  its own `FileSplitSize` now uses `ReplicationTransactionLogSizeStrategy` instead of rotating TRLs at
+  `FileSplitSize`'s default of 2 GiB with no hard limit. Every node must split TRLs identically, so before a rolling
+  upgrade of a cluster that relied on the old default and whose active TRL exceeds its new soft limit (256 MiB for the
+  first 50 TRLs), keep rotating at about 2 GiB with an explicit `FileSplitSize` (`int.MaxValue - 1`) or upgrade
+  every node at once.
 
 ## 36.7.0
 
