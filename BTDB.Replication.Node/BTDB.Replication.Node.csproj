@@ -1,0 +1,39 @@
+<Project Sdk="Microsoft.NET.Sdk">
+    <PropertyGroup>
+        <TargetFramework>net10.0</TargetFramework>
+        <Nullable>enable</Nullable>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+        <IsPackable>true</IsPackable>
+        <PackageId>BTDB.Replication.Node</PackageId>
+        <Version>36.10.0</Version>
+        <Authors>Boris Letocha</Authors>
+        <PackageProjectUrl>https://github.com/Bobris/BTDB</PackageProjectUrl>
+        <PackageReadmeFile>README.md</PackageReadmeFile>
+        <PackageLicenseExpression>MIT</PackageLicenseExpression>
+        <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
+        <Description>A ready-made BTDB replication node for ASP.NET Core: one replicated ObjectDB driven by typed events, backend actions, the EventLog, storage in local directories or one Azure Blob container, a shared Data Protection key ring, readiness and a storage report.</Description>
+        <PackageTags>BTDB replication EventLog event sourcing ASP.NET Core Azure Blob Storage</PackageTags>
+        <PublishRepositoryUrl>true</PublishRepositoryUrl>
+        <DebugSymbols>true</DebugSymbols>
+        <DebugType>embedded</DebugType>
+        <EmbedUntrackedSources>true</EmbedUntrackedSources>
+        <IncludeSymbols>true</IncludeSymbols>
+        <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+        <RepositoryUrl>https://github.com/Bobris/BTDB.git</RepositoryUrl>
+        <RepositoryType>git</RepositoryType>
+    </PropertyGroup>
+    <ItemGroup>
+        <FrameworkReference Include="Microsoft.AspNetCore.App" />
+        <ProjectReference Include="../BTDB.Replication.Http/BTDB.Replication.Http.csproj" />
+        <ProjectReference Include="../BTDB.Replication.Azure/BTDB.Replication.Azure.csproj" />
+        <ProjectReference Include="../BTDB.BackendActions/BTDB.BackendActions.csproj" />
+        <PackageReference Include="Azure.Identity" Version="1.21.0" />
+        <PackageReference Include="Azure.Extensions.AspNetCore.DataProtection.Blobs" Version="1.5.5" />
+        <PackageReference Include="Azure.Extensions.AspNetCore.DataProtection.Keys" Version="1.6.5" />
+        <InternalsVisibleTo Include="BTDB.Replication.Node.Test" />
+    </ItemGroup>
+    <ItemGroup>
+        <None Include="README.md" Pack="true" PackagePath="/" />
+    </ItemGroup>
+</Project>

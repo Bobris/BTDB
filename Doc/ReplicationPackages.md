@@ -10,6 +10,7 @@ production-qualified yet, see [qualification status](#qualification-status).
 | `BTDB.Replication.Http` | ASP.NET Core hosting, peer transport, health checks, metrics, EventLog hosting and transport. | `BTDB.Replication` at the matching version; ASP.NET Core shared framework. |
 | `BTDB.Replication.Azure` | Blob leases, leader records, canonical database storage and EventLog storage. | `BTDB.Replication` at the matching version; Azure Storage SDK. |
 | `BTDB.Replication.EventSourcing` | Typed validation, separate Layer2 data/metadata topics, ambient ObjectDB consumption, result waits, restart replay, post-commit actions and live consumer discovery. | `BTDB.Replication` at the matching version. |
+| `BTDB.Replication.Node` | A ready-made ASP.NET Core node: one replicated ObjectDB driven by typed events, backend actions, the EventLog, storage in local directories or one Azure Blob container, a shared Data Protection key ring, readiness and a storage report ([guide](ReplicationNode.md)). | `BTDB.Replication.Http`, `BTDB.Replication.Azure` and `BTDB.BackendActions` at the matching version; Azure Identity and the Data Protection adapters for Azure Blob Storage and Key Vault. |
 
 EventLog is included in this family, with no separate package. `BTDB.AzureStorage` is a separate file-collection
 adapter and is not needed by the replication adapters. `BTDB.SourceGenerator` is optional for an application's IOC
@@ -34,6 +35,9 @@ and `BTDB.Replication.Http` suffice: the core's `FileSystem*Storage` classes rep
 single-node registrations of `BTDB.Replication.Http` need no HTTP server (see
 [local development](ReplicationHosting.md#local-development-on-one-node)).
 
+An application with one database driven by typed events and backend actions can install `BTDB.Replication.Node`
+instead, which composes all of them with one call; see the [node guide](ReplicationNode.md).
+
 The [hosting guide](ReplicationHosting.md) covers application-owned database restore, input replay, leader storage,
 shutdown, and the optional EventLog registration. The [Azure adapter README](../BTDB.Replication.Azure/README.md)
 covers client configuration and authentication. The application provisions its Blob container and credentials.
@@ -50,8 +54,8 @@ dotnet run --project Releaser/Releaser/Releaser.csproj -c Release -- prepare pat
 ```
 
 `prepare` defaults to `patch`; `prepare minor` and `prepare major` select the corresponding increment from the last
-released changelog version. It packs all ten projects with the selected version passed as an MSBuild property:
-all of them, the four replication packages, [BTDB.BackendActions](BackendActions.md) and the two
+released changelog version. It packs all eleven projects with the selected version passed as an MSBuild property:
+all of them, the five replication packages, [BTDB.BackendActions](BackendActions.md) and the two
 [LSM packages](LsmKeyValueDB.md) included, use that version without a suffix.
 Packages and symbol packages (where configured) are written to `artifacts/package/prepare/<base-version>/`.
 For example, after `35.13.0`, `prepare patch` creates `35.13.1` artifacts.
@@ -69,7 +73,7 @@ Commit the reviewed changes and run the existing release command with the same i
 dotnet run --project Releaser/Releaser/Releaser.csproj -c Release -- patch
 ```
 
-This command rebuilds and publishes all ten packages, updates tracked project versions and the changelog, commits and
+This command rebuilds and publishes all eleven packages, updates tracked project versions and the changelog, commits and
 pushes the release and tag, and creates the GitHub release. It reads the NuGet and GitHub tokens from the existing
 user-profile token files. Use it only when ready to publish. NuGet versions cannot be replaced; changes after a
 published version require a new version.

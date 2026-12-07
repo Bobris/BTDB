@@ -29,6 +29,17 @@ public sealed class BlobStorageFixture : IAsyncLifetime
 
     public bool IsLive => _live != null;
 
+    /// <summary>The blob endpoint, for a client the test does not create through <see cref="Connect"/>.</summary>
+    internal Uri Endpoint => _endpoint;
+
+    /// <summary>The live account's credential; null for the loopback Azurite, reached by <see cref="ConnectionString"/>.</summary>
+    internal TokenCredential? LiveCredential => _live;
+
+    /// <summary>A connection string of the loopback Azurite; null for a live account.</summary>
+    internal string? ConnectionString => _live != null
+        ? null
+        : $"DefaultEndpointsProtocol=http;AccountName=test;AccountKey={Convert.ToBase64String(new byte[32])};BlobEndpoint={_endpoint};";
+
     public async Task InitializeAsync()
     {
         if (Environment.GetEnvironmentVariable("BTDB_AZURE_BLOB_ENDPOINT") is { Length: > 0 } live)

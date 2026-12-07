@@ -1,0 +1,266 @@
+:root {
+  color-scheme: light dark;
+  --surface: #ffffff;
+  --page: #f3f1ec;
+  --ink: #1f2328;
+  --muted: #6a6f76;
+  --line: #e2ded5;
+  --accent: #2f6f5e;
+  --accent-soft: #dcebe5;
+  --warn: #a6452e;
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  background: var(--page);
+  color: var(--ink);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --surface: #1d2125;
+    --page: #14171a;
+    --ink: #e6e7e8;
+    --muted: #9aa0a6;
+    --line: #30363c;
+    --accent: #6cc2a6;
+    --accent-soft: #23362f;
+    --warn: #f08a6c;
+  }
+}
+
+body {
+  margin: 0;
+}
+
+.app {
+  max-width: 40rem;
+  margin: 3rem auto;
+  padding: 0 1rem;
+}
+
+.todos {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: 0 10px 30px rgb(0 0 0 / 0.06);
+  overflow: hidden;
+}
+
+header {
+  padding: 1.25rem 1.25rem 0.5rem;
+}
+
+h1 {
+  margin: 0;
+  font-size: 2.4rem;
+  font-weight: 300;
+  letter-spacing: 0.04em;
+  color: var(--accent);
+}
+
+.node {
+  margin: 0.25rem 0 0;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.role,
+.storage-kind {
+  display: inline-block;
+  padding: 0.05rem 0.5rem;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  font-size: 0.75rem;
+}
+
+.role.leader {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.new {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.75rem 1.25rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.new .title {
+  flex: 1;
+  font: inherit;
+  font-size: 1.1rem;
+  padding: 0.5rem 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  outline: none;
+}
+
+.list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.todo {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.65rem 1.25rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.todo label {
+  flex: 1;
+  cursor: text;
+  overflow-wrap: anywhere;
+}
+
+.todo.done label {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+
+.todo.saving {
+  opacity: 0.55;
+}
+
+.todo .edit {
+  flex: 1;
+  font: inherit;
+  padding: 0.35rem 0.5rem;
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+}
+
+.todo .remove {
+  border: none;
+  background: none;
+  color: var(--muted);
+  font-size: 1.3rem;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0;
+}
+
+.todo:hover .remove,
+.todo .remove:focus-visible {
+  opacity: 1;
+}
+
+.empty {
+  padding: 1rem 1.25rem;
+  color: var(--muted);
+  border-bottom: 1px solid var(--line);
+}
+
+input[type="checkbox"] {
+  width: 1.1rem;
+  height: 1.1rem;
+  accent-color: var(--accent);
+}
+
+.bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.6rem 1.25rem;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.filters {
+  display: flex;
+  gap: 0.25rem;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 0.2rem 0.55rem;
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.filters button {
+  text-transform: capitalize;
+}
+
+.filters button.selected {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.clear:not(:disabled):hover {
+  text-decoration: underline;
+}
+
+.cleanup {
+  margin: 0;
+  padding: 0.6rem 1.25rem 0.9rem;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.problem {
+  margin: 0.5rem 1.25rem;
+  color: var(--warn);
+}
+
+.connecting,
+.about {
+  color: var(--muted);
+  font-size: 0.85rem;
+  line-height: 1.5;
+}
+
+.storage {
+  margin-top: 1.25rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 0.75rem 1.25rem;
+  font-size: 0.85rem;
+}
+
+.storage summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.storage h3 {
+  font-size: 0.9rem;
+  margin: 1rem 0 0.4rem;
+}
+
+.storage table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.storage th,
+.storage td {
+  text-align: left;
+  padding: 0.25rem 0.4rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.storage .number {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.8rem;
+}

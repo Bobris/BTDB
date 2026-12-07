@@ -1,0 +1,106 @@
+using Azure.Core;
+using BTDB.BackendActions;
+using BTDB.ODBLayer;
+using BTDB.Replication.EventLog;
+using BTDB.Replication.EventSourcing;
+
+namespace BTDB.Replication.Node;
+
+/// <summary>
+/// What <see cref="BTDBNodeHosting.AddBTDBNode"/> needs from the application: its cluster's name, its relations and
+/// their generation, and its event handlers. Everything else has a default that suits a server.
+/// </summary>
+public sealed class BTDBNodeOptions
+{
+    /// <summary>The cluster's name: the leader document's cluster ID, the Data Protection application name and the
+    /// default Azure container. Every node of one cluster uses the same.</summary>
+    public required string ClusterId { get; init; }
+
+    /// <summary>Raise this with every change to persisted relations: a node of a higher generation takes over from older
+    /// nodes and publishes its schema, and older builds can never lead again.</summary>
+    public required ulong ApplicationGeneration { get; init; }
+
+    /// <summary>Every relation of the database. <see cref="BackendActions.RelationTypes"/> are added when missing.</summary>
+    public required IReadOnlyList<Type> Relations { get; init; }
+
+    /// <summary>The application's event handlers; the node adds those of <see cref="BackendActions"/> to the returned
+    /// dispatcher. Called once, when the application starts.</summary>
+    public required Func<IServiceProvider, EventDispatcher> Handlers { get; init; }
+
+    /// <summary>Moves the data of a generation to the next one in the leader's schema commit
+    /// (<see cref="ObjectDB.InitializeRelations(IEnumerable{Type}, ulong, Action{IObjectDBTransaction, ulong})"/>).
+    /// Adding relations, fields and indexes needs none.</summary>
+    public Action<IObjectDBTransaction, ulong>? Upgrade { get; init; }
+
+    /// <summary>This node's own directory: the local cache of the database, and for a single node also the shared state
+    /// (<c>shared/</c>) and the Data Protection keys (<c>keys/</c>). Relative to the content root.</summary>
+    public string DataDirectory { get; init; } = "data";
+
+    /// <summary>Null for a single node, which needs no peers and keeps everything in <see cref="DataDirectory"/>.</summary>
+    public NodeClusterOptions? Cluster { get; init; }
+
+    /// <summary>False only for development and tests: local writes then survive a crash of the process, not of the machine.</summary>
+    public bool FlushToDisk { get; init; } = true;
+
+    /// <summary>Options of the EventLog, such as retention of topics other than the database's "data" topic, which is
+    /// kept forever because the database is rebuilt from it. Every node must give the same answers.</summary>
+    public EventLogOptions? EventLog { get; init; }
+
+    /// <summary>Adjusts the backend actions host after the node's defaults: a 10 s worker timeout, a 15 s lease, a 3 s poll,
+    /// 100 CPU units per core (at least 1000) and the host's <see cref="TimeProvider"/>.</summary>
+    public Action<BackendActionsOptions>? ConfigureActions { get; init; }
+
+    /// <summary>When the leader publishes a checkpoint: BTDB's default waits for 64 MiB of log and the previous KVI's
+    /// length, a rotated TRL or a day, at most every 5 minutes.</summary>
+    public CheckpointPolicy Checkpoints { get; init; } = new();
+
+    /// <summary>How long maintenance keeps a replaced canonical file; keep it well above the longest restore.</summary>
+    public TimeSpan DeletionDelay { get; init; } = TimeSpan.FromDays(1);
+
+    /// <summary>Configures ASP.NET Core Data Protection with <see cref="ClusterId"/> as its application name and the key
+    /// ring in the node's storage, so a cookie one node made is readable on every node. False leaves it to the application.</summary>
+    public bool DataProtection { get; init; } = true;
+
+    /// <summary>How the node reaches Azure through <see cref="NodeAzureOptions.ServiceUri"/> and Key Vault; defaults to
+    /// the pod's workload identity (<c>WorkloadIdentityCredential</c>, which AKS injects).</summary>
+    public TokenCredential? AzureCredential { get; init; }
+}
+
+/// <summary>One node of a cluster. Usually bound from configuration.</summary>
+public sealed class NodeClusterOptions
+{
+    /// <summary>This node's identity, unique and stable across restarts (a StatefulSet pod name).</summary>
+    public string NodeId { get; set; } = "";
+
+    /// <summary>This node's origin as other nodes reach it, on the port it serves everything on. Use HTTPS between
+    /// machines: every peer request carries <see cref="PeerKey"/>.</summary>
+    public string PeerUrl { get; set; } = "";
+
+    /// <summary>Bearer key shared by the nodes for their requests to each other.</summary>
+    public string PeerKey { get; set; } = "";
+
+    /// <summary>File-system storage shared by every node of a cluster that runs in one process (tests). Relative to the
+    /// content root.</summary>
+    public string? SharedDirectory { get; set; }
+
+    /// <summary>Azure Blob storage shared by the nodes; required for a cluster of separate processes.</summary>
+    public NodeAzureOptions? Azure { get; set; }
+}
+
+/// <summary>The Azure Blob container that holds a cluster's shared state.</summary>
+public sealed class NodeAzureOptions
+{
+    /// <summary>A storage connection string (Azurite locally). Set this or <see cref="ServiceUri"/>.</summary>
+    public string ConnectionString { get; set; } = "";
+
+    /// <summary>The storage account's blob endpoint, reached with <see cref="BTDBNodeOptions.AzureCredential"/>.</summary>
+    public string ServiceUri { get; set; } = "";
+
+    /// <summary>The container holding the leader document, EventLog, database files and Data Protection keys; empty is
+    /// <see cref="BTDBNodeOptions.ClusterId"/>.</summary>
+    public string Container { get; set; } = "";
+
+    /// <summary>A Key Vault key that wraps the Data Protection key ring at rest; empty leaves the ring unwrapped in the
+    /// container.</summary>
+    public string KeyVaultKey { get; set; } = "";
+}

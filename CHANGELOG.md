@@ -2,6 +2,18 @@
 
 ## [unreleased]
 
+### Added
+
+- New package `BTDB.Replication.Node`: a ready-made replication node for ASP.NET Core. `AddBTDBNode(BTDBNodeOptions)`
+  registers one replicated ObjectDB (`BTDBNode`, an `IReplicationNodeHost`) driven by an `EventPublisher` over the
+  EventLog, backend actions with their host, single-node or cluster replication and EventLog, storage in local
+  directories or one Azure Blob container (connection string or workload identity), a Data Protection key ring shared
+  by the nodes (optionally wrapped by Key Vault), the `btdb-node` readiness check and `NodeStorageReport`.
+  `UseBTDBNode` maps the peer routes in a cluster and hides them, and the application's own peer-only prefixes, from
+  requests that came through a reverse proxy. See [Doc/ReplicationNode.md](Doc/ReplicationNode.md).
+- `TodoDemo`: a todo list on `BTDB.Replication.Node` with a Solid 2.0 frontend, runnable as one node or as a cluster
+  over Azurite.
+
 ## 36.10.0
 
 ### Changed

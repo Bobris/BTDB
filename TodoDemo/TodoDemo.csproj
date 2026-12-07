@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+    <PropertyGroup>
+        <TargetFramework>net10.0</TargetFramework>
+        <Nullable>enable</Nullable>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+        <IsPackable>false</IsPackable>
+        <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+        <!-- The Solid frontend has its own build (npm run build) into web/dist, which the server serves. -->
+        <DefaultItemExcludes>$(DefaultItemExcludes);web/**;data/**</DefaultItemExcludes>
+    </PropertyGroup>
+    <ItemGroup>
+        <ProjectReference Include="../BTDB.Replication.Node/BTDB.Replication.Node.csproj" />
+        <ProjectReference Include="../BTDB.SourceGenerator/BTDB.SourceGenerator.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+    </ItemGroup>
+</Project>

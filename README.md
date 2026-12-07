@@ -15,7 +15,8 @@ Currently this project these parts:
 - Replication of BTDB databases across disposable nodes with Azure Blob Storage (preview,
   [BTDB.Replication](BTDB.Replication/README.md), [NuGet packages](Doc/ReplicationPackages.md)),
   including an optional ordered EventLog with HTTP and Azure adapters and
-  [typed event dispatch and replay](BTDB.Replication.EventSourcing/README.md)
+  [typed event dispatch and replay](BTDB.Replication.EventSourcing/README.md), and a
+  [ready-made ASP.NET Core node](Doc/ReplicationNode.md) that composes them (with a [demo](TodoDemo/README.md))
 - Leader-scheduled, resource-limited background actions over replication and typed events (preview,
   [BackendActions](Doc/BackendActions.md))
 - LSM key value database stored directly in object storage with bounded memory and readers in other processes

@@ -10,6 +10,10 @@ For typed application events, `BTDB.Replication.EventSourcing` wraps an initiali
 data/metadata topics with synchronous validation, ordered consumption, native batching and restart replay. See
 [the integration guide](ReplicationEventSourcing.md); restore, schemas and authority remain host-owned.
 
+`BTDB.Replication.Node` is such a host, ready-made: one database driven by typed events and backend actions, with
+storage in local directories or one Azure Blob container, registered by one call. See [the node guide](ReplicationNode.md).
+The rest of this guide describes what it composes, for applications that host replication themselves.
+
 ## Composition
 
 Register one node per ASP.NET host. The application supplies:
