@@ -23,7 +23,6 @@ public class GenerateReport : ActionInput<ReportResult>
     public ulong ReportId { get; set; }
 }
 
-[Generate] // results travel in events, so the source generator must know them
 public class ReportResult
 {
     public string BlobName { get; set; } = "";
@@ -53,8 +52,15 @@ public class GenerateReportHandler : IActionHandler<GenerateReport, ReportResult
   input property typed `IDictionary`, `IOrderedDictionary` or `IOrderedSet` is stored as a lazy database collection,
   which the handler cannot read after the worker's query ends.
 * `ActionInput<TResult>` carries `TenantId` (0 means none; it scopes fairness, `SingleRunningPerTenant` and the
-  per-tenant queries) and `ActionId`, assigned on enqueue. Input classes are stored in ObjectDB rows and events; the
-  `[Generate]` on `IActionInput` makes the source generator cover them.
+  per-tenant queries) and `ActionId`, assigned on enqueue. Input classes and their `TResult` types are discovered by
+  `BTDB.SourceGenerator` automatically. For actions that return no data, derive from `ActionInput` (whose result is
+  `EmptyActionResult`) and return `ActionResult.Completed` from `ExecuteAsync`; `OnFinished` has a default empty
+  implementation when no consume-side follow-up is needed.
+* Consume-only actions: for delayed or scheduled database work with no off-transaction worker work, derive the input
+  from `ActionInput` and implement `IConsumeActionHandler<TInput>` with `void Consume(TInput input)`. The handler runs
+  directly inside the consume when due (`DelayedActionsDue`, `ScheduledActionStarted`) or enqueued immediately, on
+  every replica, without queueing for a worker or round-tripping through `ActionsStarted` / `ActionFinished`. Non-fatal
+  exceptions are isolated via `OnFinishedFailed`.
 * `[BackendAction]`: `Cpu` (100 is one core, at least 10 is accounted), `MaxConcurrent` across the cluster (0 is
   unlimited) for the type or its `ConcurrencyGroup`, `SingleRunningPerTenant`, `Priority`, the default of an enqueue or
   scheduled start that names none (`Normal` unless set), and `Name`, by default the input type's full name. Rows store the name, so set it before renaming an input type. After a leader change, attempts that may
@@ -90,11 +96,12 @@ public class GenerateReportHandler : IActionHandler<GenerateReport, ReportResult
 ## Register and host
 
 Every node registers every action type, because outcomes are handled on every replica. `BTDB.SourceGenerator`
-registers each concrete public or internal class implementing `IActionHandler<TInput, TResult>` with its input's
-`[BackendAction]` and schedule values, without reflection; `RegisterGenerated` adds them all. Handlers come from the
-given factory, for example the BTDB IOC container, or from their parameterless constructor. Two handlers of one input
-are an error. `Register(handler)` registers one handler by hand; it uses the generated values when they exist and
-reads the attributes otherwise.
+registers each concrete public or internal class implementing `IActionHandler<TInput, TResult>` or
+`IConsumeActionHandler<TInput>` with its input's `[BackendAction]` and schedule values and an AOT-safe
+`IServiceProvider` factory, without reflection; `RegisterGenerated` adds them all. Handlers come from the given
+factory, for example a DI container's resolve, or from their parameterless constructor. Two handlers of one input are
+an error. `Register(handler)` registers one handler by hand; it uses the generated values when they exist and reads the
+attributes otherwise.
 
 The package works under NativeAOT; `AotActionsSmoke/` publishes and runs a NativeAOT app with actions, and CI runs it.
 

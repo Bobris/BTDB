@@ -19,6 +19,9 @@ public class ClusterTest(BlobStorageFixture azure) : IClassFixture<BlobStorageFi
         using var root = new TempDirectory();
         await using var first = await TestNode.StartAsync(Path.Combine(root.Path, "node-1"), TestDomain.Options(cluster: Node("node-1")));
         await first.ReadyAsync();
+        Assert.True(first.Node.IsCluster);
+        Assert.Equal(first.Address!.ToString().TrimEnd('/'), first.Node.PeerUrl);
+        Assert.Equal(first.Node.PeerUrl, first.Node.Endpoint);
         await using var second = await TestNode.StartAsync(Path.Combine(root.Path, "node-2"), TestDomain.Options(cluster: Node("node-2")));
         await second.ReadyAsync();
         Assert.Contains(ReplicationNodeRole.Follower, new[] { first.Node.Role, second.Node.Role });

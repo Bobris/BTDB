@@ -39,7 +39,6 @@ sealed class TestNode : IAsyncDisposable
             var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { ContentRootPath = contentRoot });
             builder.Logging.ClearProviders();
             builder.WebHost.UseUrls(cluster.PeerUrl);
-            Register(builder.Services);
             builder.AddBTDBNode(options);
             var app = builder.Build();
             app.UseBTDBNode();
@@ -52,14 +51,11 @@ sealed class TestNode : IAsyncDisposable
             {
                 ContentRootPath = contentRoot, DisableDefaults = true
             });
-            Register(builder.Services);
             builder.AddBTDBNode(options);
             host = builder.Build();
         }
         await host.StartAsync();
         return new(host, address);
-
-        static void Register(IServiceCollection services) => services.AddSingleton<ShoutHandler>();
     }
 
     public static string FreeLoopbackUrl()

@@ -6,7 +6,8 @@ using Microsoft.AspNetCore.Http.HttpResults;
 
 namespace TodoDemo;
 
-public sealed record TodoDto(ulong Id, string Title, bool Done, DateTime CreatedAt);
+/// <summary><paramref name="RemoveAt"/>: when this done todo goes away by itself, if it does.</summary>
+public sealed record TodoDto(ulong Id, string Title, bool Done, DateTime CreatedAt, DateTime? RemoveAt);
 
 public sealed record NewTodo(string Title);
 
@@ -23,112 +24,101 @@ public static class TodoEndpoints
     public static void MapTodoEndpoints(this IEndpointRouteBuilder app)
     {
         var api = app.MapGroup("/api");
-        api.MapGet("/todos", ListAsync);
-        api.MapPost("/todos", AddAsync);
-        api.MapPatch("/todos/{id}", ChangeAsync);
-        api.MapDelete("/todos/{id}", RemoveAsync);
-        api.MapPost("/todos/clear-completed", ClearCompletedAsync);
-        api.MapGet("/node", NodeAsync);
-        api.MapGet("/events", (TodoSignals signals, CancellationToken cancellation) =>
-            TypedResults.ServerSentEvents(ChangesAsync(signals, cancellation)));
+
+        var todos = api.MapGroup("/todos")
+            .WithBTDBQuery()
+            .AddEndpointFilter(async (context, next) =>
+            {
+                try { return await next(context); }
+                catch (ArgumentException invalid) { return TypedResults.BadRequest(invalid.Message); }
+            });
+        todos.MapGet("", List);
+        todos.MapPost("", AddAsync);
+        todos.MapPatch("/{id}", ChangeAsync);
+        todos.MapDelete("/{id}", RemoveAsync);
+        todos.MapPost("/clear-completed", ClearCompletedAsync);
+
+        api.MapGet("/node", GetNode).AllowWhenNotReady();
+        api.MapGet("/events", (BTDBNode node, CancellationToken cancellation) =>
+            TypedResults.ServerSentEvents(ChangesAsync(node.Publisher!, cancellation)));
         // A real application lets only its admins read these.
-        api.MapGet("/storage", (NodeStorageReport report, CancellationToken cancellation) => report.ReadAsync(cancellation));
-        api.MapGet("/storage/versions", (NodeStorageReport report, CancellationToken cancellation) => report.ReadVersionsAsync(cancellation));
+        api.MapGet("/storage", (NodeStorageReport report, CancellationToken cancellation) => report.ReadAsync(cancellation))
+            .AllowWhenNotReady();
+        api.MapGet("/storage/versions", (NodeStorageReport report, CancellationToken cancellation) => report.ReadVersionsAsync(cancellation))
+            .AllowWhenNotReady();
     }
 
-    static async Task<TodoDto[]> ListAsync(BTDBNode node, CancellationToken cancellation)
+    static TodoDto[] List() =>
+        Ambient.Relation<ITodoTable>()
+            .Select(todo => new TodoDto(todo.Id, todo.Title, todo.Done, todo.CreatedAt, todo.RemoveAt))
+            .ToArray();
+
+    static async Task<Created<TodoResult>> AddAsync(NewTodo todo, CancellationToken cancellation)
     {
-        var publisher = await node.Ready.WaitAsync(cancellation);
-        using (publisher.StartQuery())
-            return Ambient.Relation<ITodoTable>().Select(todo => new TodoDto(todo.Id, todo.Title, todo.Done, todo.CreatedAt)).ToArray();
+        var result = await Ambient.PublishAndWaitEventAsync(new TodoAdded { Title = todo.Title ?? "" }, cancellation);
+        return TypedResults.Created($"/api/todos/{result.Id}", result);
     }
 
-    static async Task<Results<Created<TodoResult>, BadRequest<string>>> AddAsync(NewTodo todo, BTDBNode node, CancellationToken cancellation)
-    {
-        var publisher = await node.Ready.WaitAsync(cancellation);
-        try
-        {
-            using (publisher.StartQuery())
-            {
-                var result = await Ambient.PublishAndWaitEventAsync(new TodoAdded { Title = todo.Title ?? "" }, cancellation);
-                return TypedResults.Created($"/api/todos/{result.Id}", result);
-            }
-        }
-        catch (ArgumentException invalid)
-        {
-            return TypedResults.BadRequest(invalid.Message);
-        }
-    }
-
-    static async Task<Results<NoContent, NotFound, BadRequest<string>>> ChangeAsync(ulong id, TodoChange change, BTDBNode node,
+    static async Task<Results<NoContent, NotFound>> ChangeAsync(ulong id, TodoChange change, TodoOptions options,
         CancellationToken cancellation)
     {
-        var publisher = await node.Ready.WaitAsync(cancellation);
-        try
+        var result = await Ambient.PublishAndWaitEventAsync(new TodoChanged
         {
-            using (publisher.StartQuery())
-            {
-                var result = await Ambient.PublishAndWaitEventAsync(new TodoChanged { Id = id, Title = change.Title, Done = change.Done },
-                    cancellation);
-                return result.NotFound ? TypedResults.NotFound() : TypedResults.NoContent();
-            }
-        }
-        catch (ArgumentException invalid)
-        {
-            return TypedResults.BadRequest(invalid.Message);
-        }
+            Id = id, Title = change.Title, Done = change.Done, KeepDoneFor = options.KeepDoneFor
+        }, cancellation);
+        return result.NotFound ? TypedResults.NotFound() : TypedResults.NoContent();
     }
 
-    static async Task<Results<NoContent, NotFound>> RemoveAsync(ulong id, BTDBNode node, CancellationToken cancellation)
-    {
-        var publisher = await node.Ready.WaitAsync(cancellation);
-        using (publisher.StartQuery())
-            return (await Ambient.PublishAndWaitEventAsync(new TodoRemoved { Id = id }, cancellation)).NotFound
-                ? TypedResults.NotFound()
-                : TypedResults.NoContent();
-    }
+    static async Task<Results<NoContent, NotFound>> RemoveAsync(ulong id, CancellationToken cancellation) =>
+        (await Ambient.PublishAndWaitEventAsync(new TodoRemoved { Id = id }, cancellation)).NotFound
+            ? TypedResults.NotFound()
+            : TypedResults.NoContent();
 
-    static async Task<Accepted> ClearCompletedAsync(BTDBNode node, BTDB.BackendActions.BackendActions actions,
-        CancellationToken cancellation)
+    static async Task<Accepted> ClearCompletedAsync(BTDB.BackendActions.BackendActions actions, CancellationToken cancellation)
     {
-        var publisher = await node.Ready.WaitAsync(cancellation);
-        using (publisher.StartQuery())
-            await actions.EnqueueAsync(new ClearCompleted(), cancellation: cancellation);
+        await actions.EnqueueAsync(new ClearCompleted(), cancellation: cancellation);
         return TypedResults.Accepted((string?)null);
     }
 
-    static NodeInfo NodeAsync(BTDBNode node, NodeStorage storage)
+    static NodeInfo GetNode(BTDBNode node, NodeStorage storage)
     {
         CleanupDto? cleanup = null;
         if (node.Publisher is { } publisher)
             using (publisher.StartQuery())
                 if (Ambient.Relation<ICleanupTable>().FindByIdOrDefault(1) is { } last)
                     cleanup = new(last.Node, last.Removed, last.At);
-        return new(node.NodeId, node.Role.ToString(), node.Publisher != null, storage.Kind, storage.Location, cleanup);
+        return new(node.NodeId, node.Role.ToString(), node.IsReady, storage.Kind, storage.Location, cleanup);
     }
 
-    /// <summary>"changed" after every batch that changed the todos on this node, "ping" when nothing did for 20 s, so
-    /// proxies keep the stream open.</summary>
-    static async IAsyncEnumerable<SseItem<long>> ChangesAsync(TodoSignals signals, [EnumeratorCancellation] CancellationToken cancellation)
+    /// <summary>"changed" after every batch consumed on this node, "ping" when nothing did for 20 s, so proxies keep
+    /// the stream open.</summary>
+    static async IAsyncEnumerable<SseItem<ulong>> ChangesAsync(EventPublisher publisher,
+        [EnumeratorCancellation] CancellationToken cancellation)
     {
-        var seen = signals.Version;
+        var seen = publisher.LastAppliedEventId;
         yield return new(seen, "changed");
-        while (true)
+        while (!cancellation.IsCancellationRequested)
         {
-            var stopped = false;
-            var changed = false;
-            try
+            bool changed;
+            using (var ping = CancellationTokenSource.CreateLinkedTokenSource(cancellation))
             {
-                var wait = signals.WaitAsync(seen, cancellation);
-                changed = await Task.WhenAny(wait, Task.Delay(TimeSpan.FromSeconds(20), cancellation)) == wait && wait.IsCompletedSuccessfully;
-                cancellation.ThrowIfCancellationRequested();
+                ping.CancelAfter(TimeSpan.FromSeconds(20));
+                try
+                {
+                    await publisher.WaitForAppliedAsync(seen + 1, ping.Token);
+                    changed = true;
+                }
+                catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
+                {
+                    changed = false;
+                }
+                catch (Exception error) when (cancellation.IsCancellationRequested || publisher.Completion.IsCompleted ||
+                                              error.InnerException is EventConsumptionStoppedException)
+                {
+                    yield break;
+                }
             }
-            catch (OperationCanceledException)
-            {
-                stopped = true;
-            }
-            if (stopped) yield break;
-            if (changed) seen = signals.Version;
+            if (changed) seen = publisher.LastAppliedEventId;
             yield return new(seen, changed ? "changed" : "ping");
         }
     }

@@ -9,15 +9,18 @@ file static class Registration
     [global::System.Runtime.CompilerServices.ModuleInitializer]
     internal static void Register()
     {
+        global::System.Func<global::System.IServiceProvider, object> createFromServices = static sp => new global::TestNamespace.MailHandler(global::BTDB.BackendActions.GeneratedActions.Resolve<string>(sp));
         global::BTDB.BackendActions.GeneratedActions.Add(new global::BTDB.BackendActions.GeneratedAction<global::TestNamespace.Mail, global::TestNamespace.Result>(
             typeof(global::TestNamespace.MailHandler), null, 100, 0, null, false, (global::BTDB.BackendActions.ActionPriority)4,
             null,
             null,
-            null));
+            null,
+            createFromServices));
         global::BTDB.BackendActions.GeneratedActions.Add(new global::BTDB.BackendActions.GeneratedAction<global::TestNamespace.Report, global::TestNamespace.Result>(
             typeof(global::TestNamespace.MailHandler), "reports", 40, 3, "heavy", true, (global::BTDB.BackendActions.ActionPriority)8,
             new global::BTDB.BackendActions.MonthlyScheduledAttribute(31, 90),
             static () => new global::TestNamespace.Report(),
-            null));
+            null,
+            createFromServices));
     }
 }

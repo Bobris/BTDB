@@ -34,7 +34,7 @@ export function App() {
       <p class="about">
         Every change is an event in the BTDB EventLog. Each node of the cluster consumes it into its own replicated
         database, so open this page on two nodes and watch them agree. <em>Clear completed</em> runs as a backend action
-        on whichever node the leader picks.
+        on whichever node the leader picks, and every done todo goes away by itself a day later, through a delayed one.
       </p>
     </main>
   );
@@ -75,7 +75,7 @@ function Todos() {
 
   const add = action(function* (title: string) {
     setTodos(list => {
-      list.push({ id: -++temporaryIds, title, done: false, createdAt: new Date().toISOString() });
+      list.push({ id: -++temporaryIds, title, done: false, createdAt: new Date().toISOString(), removeAt: null });
     });
     yield api.add(title);
     refresh(todos);
@@ -84,7 +84,10 @@ function Todos() {
   const toggle = action(function* (id: number, done: boolean) {
     setTodos(list => {
       const todo = list.find(one => one.id === id);
-      if (todo) todo.done = done;
+      if (todo) {
+        todo.done = done;
+        todo.removeAt = null; // the server schedules the removal
+      }
     });
     yield api.change(id, { done });
     refresh(todos);
@@ -93,7 +96,10 @@ function Todos() {
   const toggleAll = action(function* (done: boolean) {
     const changing = todos.filter(todo => todo.done !== done && todo.id > 0).map(todo => todo.id);
     setTodos(list => {
-      for (const todo of list) todo.done = done;
+      for (const todo of list) {
+        if (todo.done !== done) todo.removeAt = null;
+        todo.done = done;
+      }
     });
     yield Promise.all(changing.map(id => api.change(id, { done })));
     refresh(todos);
@@ -247,6 +253,13 @@ function TodoItem(props: {
               onChange={event => props.onToggle(event.currentTarget.checked)}
             />
             <label onDblClick={() => props.todo.id > 0 && start()}>{props.todo.title}</label>
+            <Show when={props.todo.done && props.todo.removeAt}>
+              {at => (
+                <span class="removal" title="Done todos go away by themselves">
+                  goes {removalTime(at())}
+                </span>
+              )}
+            </Show>
             <button type="button" class="remove" title="Remove" disabled={props.todo.id < 0} onClick={() => props.onRemove()}>
               ×
             </button>
@@ -257,6 +270,14 @@ function TodoItem(props: {
       </Show>
     </li>
   );
+}
+
+/** "at 14:05:09" today, "Thu 14:05" later. */
+function removalTime(at: string) {
+  const when = new Date(at);
+  return when.toDateString() === new Date().toDateString()
+    ? `at ${when.toLocaleTimeString()}`
+    : when.toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" });
 }
 
 function EditField(props: { value: string; onInput: (text: string) => void; onFinish: (save: boolean) => void }) {

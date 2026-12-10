@@ -127,4 +127,26 @@ public class BackendActionsGeneratorTests : GeneratorTestsBase
             }
             """);
     }
+
+    [Fact]
+    public Task VerifyConsumeOnlyActionHandlersAreRegistered()
+    {
+        return VerifySourceGenerator("""
+            using BTDB.BackendActions;
+
+            namespace TestNamespace;
+
+            [BackendAction(Name = "expire")]
+            [DailyScheduled(30)]
+            public class Expire : ActionInput
+            {
+                public ulong Id { get; set; }
+            }
+
+            public sealed class ExpireHandler : IConsumeActionHandler<Expire>
+            {
+                public void Consume(Expire input) { }
+            }
+            """);
+    }
 }

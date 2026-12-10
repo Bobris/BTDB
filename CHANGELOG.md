@@ -4,15 +4,35 @@
 
 ### Added
 
-- New package `BTDB.Replication.Node`: a ready-made replication node for ASP.NET Core. `AddBTDBNode(BTDBNodeOptions)`
-  registers one replicated ObjectDB (`BTDBNode`, an `IReplicationNodeHost`) driven by an `EventPublisher` over the
-  EventLog, backend actions with their host, single-node or cluster replication and EventLog, storage in local
-  directories or one Azure Blob container (connection string or workload identity), a Data Protection key ring shared
-  by the nodes (optionally wrapped by Key Vault), the `btdb-node` readiness check and `NodeStorageReport`.
-  `UseBTDBNode` maps the peer routes in a cluster and hides them, and the application's own peer-only prefixes, from
-  requests that came through a reverse proxy. See [Doc/ReplicationNode.md](Doc/ReplicationNode.md).
+- New package `BTDB.Replication.Node`: a ready-made replication node for ASP.NET Core. `AddBTDBNode(BTDBNodeOptions,
+  IConfiguration?)` registers one replicated ObjectDB (`BTDBNode`, an `IReplicationNodeHost`) driven by an
+  `EventPublisher` over the EventLog, backend actions with their host, single-node or cluster replication and EventLog,
+  storage in local directories or one Azure Blob container (connection string or workload identity), a Data Protection
+  key ring shared by the nodes (optionally wrapped by Key Vault), the `btdb-node` readiness check and
+  `NodeStorageReport`. It binds `DataDirectory`, `FlushToDisk`, `DataEventLogRetention` (default 30 days for the
+  `data` topic; `null` keeps it forever) and `Cluster` from configuration when supplied,
+  discovers source-generated relations automatically (with optional `RelationNamespaces` filtering or explicit
+  `Relations`), and auto-registers source-generated event and backend action handlers in DI (with a lazy fallback for
+  assemblies loaded after `AddBTDBNode`). `BTDBNode` exposes `NodeId`, `Endpoint`, `PeerUrl`, `IsCluster`, `Role`,
+  `IsReady`, `TryStartQuery`, `Ready`, `Publisher` and `Canonical`. `UseBTDBNode` maps the
+  peer routes in a cluster (hiding them and any application peer-only prefixes from proxied requests) and automatically
+  answers `503 Service Unavailable` while `BTDBNode.IsReady` is false so a reverse proxy retries on a ready node;
+  `MapBTDBHealthChecks`, `AllowWhenNotReady`, `WithBTDBQuery` and `BTDBNode.TryStartQuery` cover probes, exempt
+  endpoints and query scopes. See [Doc/ReplicationNode.md](Doc/ReplicationNode.md).
+- `ReflectionMetadata.FindRelationTypes(params ReadOnlySpan<string> namespaces)`: returns all source-generated relation
+  interfaces sorted by full name, optionally filtered to one or more namespaces (matching exact and sub-namespaces).
+- EventSourcing & SourceGenerator: `EventDispatcher.RegisterGenerated` registers source-generated `IEventHandler`
+  implementations without reflection (skip classes with `[ManualEventHandler]`) with AOT-safe `IServiceProvider`
+  factories; `IEventHandler<TEvent>.Validate` and `IEventHandler<TEvent, TResult>.Validate` now have default no-op
+  implementations.
+- BackendActions & SourceGenerator: `ActionInput` (no result, backed by `EmptyActionResult`), `ActionResult.Completed`,
+  default empty `IActionHandler.OnFinished`, and consume-only actions (`IConsumeActionHandler<TInput>`) that run
+  directly inside the consume when due or enqueued without a worker round-trip. `BTDB.SourceGenerator` now discovers
+  `ActionInput<TResult>` result types automatically (no `[Generate]` required) and generates AOT-safe `IServiceProvider`
+  factories for action handlers.
 - `TodoDemo`: a todo list on `BTDB.Replication.Node` with a Solid 2.0 frontend, runnable as one node or as a cluster
-  over Azurite.
+  over Azurite. It shows an immediate backend action ("Clear completed") and a consume-only delayed action that removes
+  a done todo a day after it was checked (`Todo:KeepDoneFor`), cancelled when the todo is unchecked or removed before.
 
 ## 36.10.0
 

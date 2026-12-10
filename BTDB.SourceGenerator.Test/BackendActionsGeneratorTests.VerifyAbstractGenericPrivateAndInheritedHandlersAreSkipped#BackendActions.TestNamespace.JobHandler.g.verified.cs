@@ -13,6 +13,7 @@ file static class Registration
             typeof(global::TestNamespace.JobHandler), null, 100, 0, null, false, (global::BTDB.BackendActions.ActionPriority)4,
             null,
             static () => new global::TestNamespace.Job(),
-            static () => new global::TestNamespace.JobHandler()));
+            static () => new global::TestNamespace.JobHandler(),
+            static _ => new global::TestNamespace.JobHandler()));
     }
 }

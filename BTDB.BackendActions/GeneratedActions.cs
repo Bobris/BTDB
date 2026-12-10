@@ -28,43 +28,76 @@ internal sealed record ActionMetadata(string? Name, int Cpu, int MaxConcurrent, 
 [EditorBrowsable(EditorBrowsableState.Never)]
 public abstract class GeneratedAction
 {
-    private protected GeneratedAction(Type handlerType, Type inputType, Func<object>? createHandler)
+    private protected GeneratedAction(Type handlerType, Type inputType, Func<object>? createHandler,
+        Func<IServiceProvider, object>? createFromServices)
     {
         HandlerType = handlerType;
         InputType = inputType;
         CreateHandler = createHandler;
+        CreateFromServices = createFromServices;
     }
 
     public Type HandlerType { get; }
     public Type InputType { get; }
     /// <summary>The handler's parameterless constructor, when it has an accessible one.</summary>
     public Func<object>? CreateHandler { get; }
+    /// <summary>Constructs the handler by resolving its constructor parameters from an <see cref="IServiceProvider"/>,
+    /// when it has a single unambiguous accessible constructor.</summary>
+    public Func<IServiceProvider, object>? CreateFromServices { get; }
     internal abstract ActionMetadata Metadata { get; }
-    internal abstract void RegisterTo(BackendActions actions, Func<Type, object>? handlers);
+    internal abstract void RegisterTo(BackendActions actions, Func<Type, object>? handlers,
+        Dictionary<Type, object> instances);
+
+    private protected object ResolveHandler(Func<Type, object>? handlers, Dictionary<Type, object> instances)
+    {
+        if (handlers?.Invoke(HandlerType) is { } fromFactory) return fromFactory;
+        if (instances.TryGetValue(HandlerType, out var existing)) return existing;
+        if (CreateHandler != null)
+        {
+            var created = CreateHandler();
+            instances[HandlerType] = created;
+            return created;
+        }
+        throw new InvalidOperationException(
+            $"Handler {HandlerType.FullName} has no parameterless constructor; pass a handler factory.");
+    }
 }
 
 [EditorBrowsable(EditorBrowsableState.Never)]
 public sealed class GeneratedAction<TInput, TResult>(Type handlerType, string? name, int cpu, int maxConcurrent,
     string? concurrencyGroup, bool singleRunningPerTenant, ActionPriority priority, ActionScheduleAttribute? schedule,
-    Func<TInput>? createInput, Func<object>? createHandler) : GeneratedAction(handlerType, typeof(TInput), createHandler)
+    Func<TInput>? createInput, Func<object>? createHandler, Func<IServiceProvider, object>? createFromServices = null)
+    : GeneratedAction(handlerType, typeof(TInput), createHandler, createFromServices)
     where TInput : ActionInput<TResult> where TResult : class
 {
     internal override ActionMetadata Metadata { get; } = new(name, cpu, maxConcurrent, concurrencyGroup,
         singleRunningPerTenant, priority, schedule, createInput == null ? null : () => createInput());
 
-    internal override void RegisterTo(BackendActions actions, Func<Type, object>? handlers)
-    {
-        var handler = handlers?.Invoke(HandlerType) ?? CreateHandler?.Invoke() ?? throw new InvalidOperationException(
-            $"Handler {HandlerType.FullName} has no parameterless constructor; pass a handler factory.");
-        actions.Register((IActionHandler<TInput, TResult>)handler, Metadata);
-    }
+    internal override void RegisterTo(BackendActions actions, Func<Type, object>? handlers,
+        Dictionary<Type, object> instances) =>
+        actions.Register((IActionHandler<TInput, TResult>)ResolveHandler(handlers, instances), Metadata);
+}
+
+[EditorBrowsable(EditorBrowsableState.Never)]
+public sealed class GeneratedConsumeAction<TInput>(Type handlerType, string? name, int cpu, int maxConcurrent,
+    string? concurrencyGroup, bool singleRunningPerTenant, ActionPriority priority, ActionScheduleAttribute? schedule,
+    Func<TInput>? createInput, Func<object>? createHandler, Func<IServiceProvider, object>? createFromServices = null)
+    : GeneratedAction(handlerType, typeof(TInput), createHandler, createFromServices)
+    where TInput : ActionInput
+{
+    internal override ActionMetadata Metadata { get; } = new(name, cpu, maxConcurrent, concurrencyGroup,
+        singleRunningPerTenant, priority, schedule, createInput == null ? null : () => createInput());
+
+    internal override void RegisterTo(BackendActions actions, Func<Type, object>? handlers,
+        Dictionary<Type, object> instances) =>
+        actions.Register((IConsumeActionHandler<TInput>)ResolveHandler(handlers, instances), Metadata);
 }
 
 /// <summary>The handlers the source generator found in every loaded assembly.</summary>
 [EditorBrowsable(EditorBrowsableState.Never)]
 public static class GeneratedActions
 {
-    static readonly object Lock = new();
+    static readonly Lock Lock = new();
     static readonly List<GeneratedAction> Actions = new();
 
     /// <summary>Called by generated module initializers.</summary>
@@ -74,10 +107,17 @@ public static class GeneratedActions
         lock (Lock) Actions.Add(action);
     }
 
-    internal static IReadOnlyList<GeneratedAction> All
+    public static IReadOnlyList<GeneratedAction> All
     {
         get { lock (Lock) return Actions.ToArray(); }
     }
+
+    public static T Resolve<T>(IServiceProvider services) =>
+        (T)(services.GetService(typeof(T)) ?? throw new InvalidOperationException(
+            $"No service for type '{typeof(T).FullName}' has been registered."));
+
+    public static T ResolveOrDefault<T>(IServiceProvider services, T defaultValue) =>
+        services.GetService(typeof(T)) is T value ? value : defaultValue;
 
     internal static ActionMetadata? Metadata<TInput, TResult>() where TInput : ActionInput<TResult> where TResult : class
     {

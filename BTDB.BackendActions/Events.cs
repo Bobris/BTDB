@@ -109,6 +109,7 @@ public class DelayedActionsDue : PureEvent
     public List<ActionKey> Actions { get; set; } = new();
 }
 
+[ManualEventHandler]
 sealed class BackendActionsEventHandler(BackendActions actions) :
     IEventHandler<ActionEnqueued, ActionEnqueuedResult>, IEventHandler<ActionCancelRequested, ActionCancelResult>,
     IEventHandler<CoordinatorActivated>, IEventHandler<ActionsStarted>, IEventHandler<ActionFinished>,
@@ -130,14 +131,10 @@ sealed class BackendActionsEventHandler(BackendActions actions) :
         return new() { TenantId = id.TenantId, ActionId = id.ActionId };
     }
 
-    public ActionCancelResult? Validate(ActionCancelRequested ev) => null;
-
     public ActionCancelResult Consume(ActionCancelRequested ev) =>
         new() { Found = actions.Cancel(new(ev.TenantId, ev.ActionId)) };
 
-    public void Validate(CoordinatorActivated ev) { }
     public void Consume(CoordinatorActivated ev) => actions.ActivateCoordinator(ev.Session);
-    public void Validate(ActionsStarted ev) { }
     public void Consume(ActionsStarted ev) => actions.Start(ev);
     public void Validate(ActionFinished ev) => BackendActions.CheckKind(ev);
     public void Consume(ActionFinished ev)
@@ -145,19 +142,14 @@ sealed class BackendActionsEventHandler(BackendActions actions) :
         UnreadableEventDataException.ThrowIfUnknownType(ev.Result, "The action result");
         actions.Finish(ev);
     }
-    public void Validate(ActionInterrupted ev) { }
     public void Consume(ActionInterrupted ev)
     {
         UnreadableEventDataException.ThrowIfUnknownType(ev.Progress, "The action progress");
         actions.Interrupt(ev);
     }
-    public void Validate(DelayedActionsDue ev) { }
     public void Consume(DelayedActionsDue ev) => actions.QueueDue(ev);
-    public void Validate(ScheduledActionStarted ev) { }
     public void Consume(ScheduledActionStarted ev) => actions.StartScheduled(ev);
-    public void Validate(ActionsSuspended ev) { }
     public void Consume(ActionsSuspended ev) => actions.Suspend(ev.Names, ev.TenantIds, ev.Suspended);
-    public void Validate(ActionsImported ev) { }
     public void Consume(ActionsImported ev)
     {
         foreach (var imported in ev.Actions) UnreadableEventDataException.ThrowIfUnknownType(imported.Input, "The imported action input");

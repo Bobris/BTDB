@@ -1,7 +1,10 @@
+using System.Collections.Concurrent;
+using BTDB.BackendActions;
 using BTDB.KVDBLayer;
 using BTDB.ODBLayer;
 using BTDB.Replication.EventLog;
 using BTDB.Replication.EventSourcing;
+using BTDB.Serialization;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Hosting;
@@ -27,6 +30,7 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IAsyncDispo
 
     readonly NodeSettings _settings;
     readonly IServiceProvider _services;
+    readonly ReplicationStatus _status;
     readonly TimeProvider _time;
     readonly ILogger<BTDBNode> _logger;
     readonly IHostApplicationLifetime _lifetime;
@@ -36,20 +40,22 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IAsyncDispo
     readonly Lock _progressLock = new();
     readonly CancellationTokenSource _stopping = new();
     readonly TaskCompletionSource<EventPublisher> _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    readonly ConcurrentDictionary<Type, object> _lateHandlers = new();
     ReplicationFileSet? _files;
     BTreeKeyValueDB? _db;
     ObjectDB? _objects;
     LeaderTrlProgress? _progress;
     EventPublisher? _publisher;
     Task? _application;
-    int _started, _checking;
+    int _started, _checking, _actionsRegistered;
     bool _schemaReady;
 
-    internal BTDBNode(NodeSettings settings, IServiceProvider services, TimeProvider time, ILogger<BTDBNode> logger,
-        IHostApplicationLifetime lifetime)
+    internal BTDBNode(NodeSettings settings, IServiceProvider services, ReplicationStatus status, TimeProvider time,
+        ILogger<BTDBNode> logger, IHostApplicationLifetime lifetime)
     {
         _settings = settings;
         _services = services;
+        _status = status;
         _time = time;
         _logger = logger;
         _lifetime = lifetime;
@@ -62,6 +68,15 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IAsyncDispo
 
     public string NodeId => _settings.NodeId;
 
+    /// <summary>This node's peer endpoint (<see cref="BTDBNodeHosting.SingleNode"/> on a single node).</summary>
+    public string Endpoint => _settings.Endpoint;
+
+    /// <summary>This node's peer URL in a cluster, or null on a single node.</summary>
+    public string? PeerUrl => _settings.IsCluster ? _settings.Endpoint : null;
+
+    /// <summary>True when running as part of a cluster; false in single-node mode.</summary>
+    public bool IsCluster => _settings.IsCluster;
+
     public ReplicationNodeRole Role { get; private set; } = ReplicationNodeRole.Restoring;
 
     /// <summary>The running publisher; completes once the startup replay is visible.</summary>
@@ -69,6 +84,23 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IAsyncDispo
 
     /// <summary>The running publisher, null until <see cref="Ready"/> completes.</summary>
     public EventPublisher? Publisher => Volatile.Read(ref _publisher);
+
+    /// <summary>True once startup replay is visible and replication is ready (not restoring, activating, detached,
+    /// restarting or stopping). HTTP requests that need the database answer 503 while false.</summary>
+    public bool IsReady => Publisher is { Completion.IsCompleted: false } && _status.Current.Ready &&
+                           !_stopping.IsCancellationRequested;
+
+    /// <summary>Opens a query scope when <see cref="IsReady"/> is true; returns false while the node is not ready.</summary>
+    public bool TryStartQuery(out Ambient.Scope scope)
+    {
+        if (IsReady && Publisher is { } publisher)
+        {
+            scope = publisher.StartQuery();
+            return true;
+        }
+        scope = default;
+        return false;
+    }
 
     public async ValueTask<IReadOnlyList<ActivationDatabase>> RestoreAsync(CancellationToken cancellation)
     {
@@ -92,7 +124,7 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IAsyncDispo
         }, cancellation);
         _objects = new ObjectDB();
         _objects.Open(_db, false, new DBOptions().WithoutAutoRegistrationOfRelations());
-        _services.GetRequiredService<BackendActions.BackendActions>().RegisterTypes(_objects);
+        Actions().RegisterTypes(_objects);
         _schemaReady = false;
         _logger.LogInformation(restored ? "Restored database {Database}" : "Starting new database {Database}", Database);
         if (restored)
@@ -134,14 +166,45 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IAsyncDispo
         try
         {
             if (_schemaReady) return true;
+            var relations = ResolveRelations();
             if (mayWrite)
-                await _objects!.InitializeRelations(_settings.Relations, _settings.ApplicationGeneration, _settings.Upgrade);
-            else if (!await _objects!.TryInitializeRelationsWithoutWriting(_settings.Relations, _settings.ApplicationGeneration))
+                await _objects!.InitializeRelations(relations, _settings.ApplicationGeneration, _settings.Upgrade);
+            else if (!await _objects!.TryInitializeRelationsWithoutWriting(relations, _settings.ApplicationGeneration))
                 return false;
             _schemaReady = true;
             return true;
         }
         finally { _schema.Release(); }
+    }
+
+    internal Type[] ResolveRelations()
+    {
+        var result = new List<Type>();
+        var seen = new HashSet<Type>();
+        void Add(Type type)
+        {
+            if (seen.Add(type)) result.Add(type);
+        }
+
+        if (_settings.Relations != null)
+            foreach (var type in _settings.Relations)
+                Add(type);
+
+        if (_settings.RelationNamespaces != null)
+        {
+            if (_settings.RelationNamespaces.Length > 0)
+                foreach (var type in ReflectionMetadata.FindRelationTypes(_settings.RelationNamespaces))
+                    Add(type);
+        }
+        else if (_settings.Relations == null)
+        {
+            foreach (var type in ReflectionMetadata.FindRelationTypes())
+                Add(type);
+        }
+
+        foreach (var type in BackendActions.BackendActions.RelationTypes)
+            Add(type);
+        return result.ToArray();
     }
 
     /// <summary>A restored node runs the application as soon as its history holds this build's schema: every node
@@ -171,8 +234,10 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IAsyncDispo
     {
         try
         {
-            var actions = _services.GetRequiredService<BackendActions.BackendActions>();
-            var dispatcher = _settings.Handlers(_services);
+            var actions = Actions();
+            var dispatcher = _settings.Handlers != null
+                ? _settings.Handlers(_services)
+                : new EventDispatcher().RegisterGenerated(ResolveEventHandler);
             actions.RegisterEvents(dispatcher);
             var publisher = new EventPublisher(_objects!, _services.GetRequiredService<IEventLog>().GetTopic(DataTopic),
                 _services.GetRequiredService<IVersionedBlob>(), dispatcher,
@@ -209,6 +274,32 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IAsyncDispo
             _ready.TrySetException(error);
             _lifetime.StopApplication();
         }
+    }
+
+    /// <summary>The backend actions; the node's own get every generated handler the first time, resolved from the
+    /// container once the instance exists, so a handler may depend on it.</summary>
+    BackendActions.BackendActions Actions()
+    {
+        var actions = _services.GetRequiredService<BackendActions.BackendActions>();
+        if (_settings.RegisterGeneratedActions && Interlocked.Exchange(ref _actionsRegistered, 1) == 0)
+            actions.RegisterGenerated(ResolveActionHandler);
+        return actions;
+    }
+
+    object ResolveEventHandler(Type type)
+    {
+        if (_services.GetService(type) is { } existing) return existing;
+        if (GeneratedEventHandlers.All.FirstOrDefault(h => h.HandlerType == type)?.CreateFromServices is { } factory)
+            return _lateHandlers.GetOrAdd(type, _ => factory(_services));
+        return _services.GetRequiredService(type);
+    }
+
+    object ResolveActionHandler(Type type)
+    {
+        if (_services.GetService(type) is { } existing) return existing;
+        if (GeneratedActions.All.FirstOrDefault(a => a.HandlerType == type)?.CreateFromServices is { } factory)
+            return _lateHandlers.GetOrAdd(type, _ => factory(_services));
+        return _services.GetRequiredService(type);
     }
 
     public LeaderCandidate CreateCandidate() => new(_settings.ClusterId, _settings.NodeId, Guid.NewGuid().ToString("N"),
@@ -264,6 +355,10 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IAsyncDispo
     public async ValueTask DisposeAsync()
     {
         await StopAsync(CancellationToken.None);
+        foreach (var handler in _lateHandlers.Values)
+            if (handler is IAsyncDisposable asyncDisposable) await asyncDisposable.DisposeAsync();
+            else if (handler is IDisposable disposable) disposable.Dispose();
+        _lateHandlers.Clear();
         _objects?.Dispose();
         _db?.Dispose();
         if (_files != null) await _files.DisposeAsync();
@@ -274,15 +369,17 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IAsyncDispo
 
 /// <summary>What <see cref="BTDBNodeHosting.AddBTDBNode"/> resolved from <see cref="BTDBNodeOptions"/>.</summary>
 sealed record NodeSettings(string ClusterId, string NodeId, string Endpoint, bool IsCluster, ulong ApplicationGeneration,
-    Type[] Relations, Action<IObjectDBTransaction, ulong> Upgrade, Func<IServiceProvider, EventDispatcher> Handlers,
-    string CacheDirectory, IBindableReplicationStorage Canonical, bool FlushToDisk, CheckpointPolicy Checkpoints,
-    TimeSpan DeletionDelay, Action<BackendActions.BackendActionsOptions>? ConfigureActions);
+    Type[]? Relations, string[]? RelationNamespaces, Action<IObjectDBTransaction, ulong> Upgrade,
+    Func<IServiceProvider, EventDispatcher>? Handlers, string CacheDirectory, IBindableReplicationStorage Canonical,
+    bool FlushToDisk, CheckpointPolicy Checkpoints, TimeSpan DeletionDelay,
+    Action<BackendActions.BackendActionsOptions>? ConfigureActions, bool RegisterGeneratedActions);
 
-/// <summary>Ready once the event loop runs: replication's own check passes earlier, when the application could not yet serve.</summary>
+/// <summary>Ready once the event loop runs and replication is ready: replication's own check passes earlier, when the
+/// application could not yet serve.</summary>
 sealed class BTDBNodeHealthCheck(BTDBNode node) : IHealthCheck
 {
     public Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default) =>
-        Task.FromResult(node.Publisher != null
+        Task.FromResult(node.IsReady
             ? HealthCheckResult.Healthy()
-            : HealthCheckResult.Unhealthy("The application has not started."));
+            : HealthCheckResult.Unhealthy("The application is not ready."));
 }

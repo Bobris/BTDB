@@ -7,8 +7,9 @@ using BTDB.Replication.EventSourcing;
 namespace BTDB.Replication.Node;
 
 /// <summary>
-/// What <see cref="BTDBNodeHosting.AddBTDBNode"/> needs from the application: its cluster's name, its relations and
-/// their generation, and its event handlers. Everything else has a default that suits a server.
+/// What <see cref="BTDBNodeHosting.AddBTDBNode"/> needs from the application: its cluster's name and application
+/// generation. Everything else has a default that suits a server; relations, event handlers and backend action handlers
+/// are discovered by the source generator unless overridden.
 /// </summary>
 public sealed class BTDBNodeOptions
 {
@@ -20,12 +21,22 @@ public sealed class BTDBNodeOptions
     /// nodes and publishes its schema, and older builds can never lead again.</summary>
     public required ulong ApplicationGeneration { get; init; }
 
-    /// <summary>Every relation of the database. <see cref="BackendActions.RelationTypes"/> are added when missing.</summary>
-    public required IReadOnlyList<Type> Relations { get; init; }
+    /// <summary>Relations of the database. <see cref="BackendActions.RelationTypes"/> are added when missing.
+    /// When omitted, every source-generated relation interface is registered (filtered by
+    /// <see cref="RelationNamespaces"/> when set).</summary>
+    public IReadOnlyList<Type>? Relations { get; init; }
+
+    /// <summary>Namespace prefixes (exact namespace or nested sub-namespaces) to include when discovering relations
+    /// automatically. When omitted alongside <see cref="Relations"/>, every registered relation interface is included.
+    /// When combined with <see cref="Relations"/>, both explicit and matching discovered relations are included.
+    /// <see cref="BackendActions.RelationTypes"/> are always added.</summary>
+    public IReadOnlyList<string>? RelationNamespaces { get; init; }
 
     /// <summary>The application's event handlers; the node adds those of <see cref="BackendActions"/> to the returned
-    /// dispatcher. Called once, when the application starts.</summary>
-    public required Func<IServiceProvider, EventDispatcher> Handlers { get; init; }
+    /// dispatcher. Called once, when the application starts. When omitted, every generated
+    /// <see cref="IEventHandler{TEvent}"/> and <see cref="IEventHandler{TEvent, TResult}"/> is registered from the
+    /// container.</summary>
+    public Func<IServiceProvider, EventDispatcher>? Handlers { get; init; }
 
     /// <summary>Moves the data of a generation to the next one in the leader's schema commit
     /// (<see cref="ObjectDB.InitializeRelations(IEnumerable{Type}, ulong, Action{IObjectDBTransaction, ulong})"/>).
@@ -42,8 +53,14 @@ public sealed class BTDBNodeOptions
     /// <summary>False only for development and tests: local writes then survive a crash of the process, not of the machine.</summary>
     public bool FlushToDisk { get; init; } = true;
 
-    /// <summary>Options of the EventLog, such as retention of topics other than the database's "data" topic, which is
-    /// kept forever because the database is rebuilt from it. Every node must give the same answers.</summary>
+    /// <summary>How long the EventLog keeps sealed objects of the database's "data" topic; defaults to 30 days.
+    /// Null keeps the whole history forever. Keep this well above the oldest database backup or offline node that may
+    /// replay from it. Overridden when <see cref="EventLog"/>'s <see cref="EventLogOptions.Retention"/> returns a
+    /// non-null policy for <see cref="BTDBNode.DataTopic"/>.</summary>
+    public TimeSpan? DataEventLogRetention { get; init; } = TimeSpan.FromDays(30);
+
+    /// <summary>Options of the EventLog, such as retention of additional topics. Every node must give the same
+    /// answers.</summary>
     public EventLogOptions? EventLog { get; init; }
 
     /// <summary>Adjusts the backend actions host after the node's defaults: a 10 s worker timeout, a 15 s lease, a 3 s poll,

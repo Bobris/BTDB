@@ -264,6 +264,7 @@ public class SourceGenerator : IIncrementalGenerator
         gen = gen.SelectMany((g, _) => g!.Nested.IsEmpty ? Enumerable.Repeat(g, 1) : [g, ..g.Nested])!;
         context.RegisterSourceOutput(gen.Collect(), GenerateCode!);
         BackendActionsGeneration.Register(context);
+        EventHandlersGeneration.Register(context);
     }
 
     static bool HasGenerateAttribute(ISymbol symbol)
@@ -2172,6 +2173,18 @@ public class SourceGenerator : IIncrementalGenerator
                 Purpose.OnBeforeRemove, GenericHookOwner(methodSymbol, symbol)));
         }
 
+        // ActionInput<TResult> results travel in ActionFinished.Result (object?); discover TResult automatically so
+        // callers need not mark every result class with [Generate].
+        if (FindActionResultType(symbol) is { } actionResultType &&
+            !HasGenerateAttribute(actionResultType) &&
+            !actionResultType.AllInterfaces.Any(HasGenerateAttribute) &&
+            !HasGenerateAttributeOnBaseTypeHierarchy(actionResultType.BaseType) &&
+            !actionResultType.GetAttributes().Any(a =>
+                a.AttributeClass is { Name: GenerateForName } attr && attr.InBTDBNamespace()))
+        {
+            GatherCollection(model, actionResultType, collections, nested, processed);
+        }
+
         // No IOC and no metadata => no generation
         if (fields.Length == 0 && parameters == null) return null;
 
@@ -2202,6 +2215,21 @@ public class SourceGenerator : IIncrementalGenerator
             propertyInfos, parentDeclarations, dispatchers.ToArray(), fields, methods.ToArray(), implements,
             collections.ToArray(), genericParameters,
             nested.ToArray(), null) { RegistrationNameOverride = RegistrationNameOverride(symbol), Warnings = warnings };
+    }
+
+    static INamedTypeSymbol? FindActionResultType(INamedTypeSymbol symbol)
+    {
+        for (var baseType = symbol.BaseType; baseType != null; baseType = baseType.BaseType)
+        {
+            if (baseType is { Name: "ActionInput", Arity: 1, ContainingNamespace: var ns } &&
+                ns.ToDisplayString() == "BTDB.BackendActions" &&
+                baseType.TypeArguments[0] is INamedTypeSymbol resultType)
+            {
+                return resultType;
+            }
+        }
+
+        return null;
     }
 
     // Generated registrations are file classes in the namespace of the type, which hide a type of the same name in the

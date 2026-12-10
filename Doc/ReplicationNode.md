@@ -25,54 +25,60 @@ backend actions.
 
 ```csharp
 var builder = WebApplication.CreateBuilder(args);
-builder.Services.AddSingleton<ClearCompletedHandler>(); // backend action handlers come from the container
 builder.AddBTDBNode(new BTDBNodeOptions
 {
     ClusterId = "todo",
-    ApplicationGeneration = 1,
-    Relations = [typeof(ITodoTable)],
-    Handlers = services => new EventDispatcher()
-        .Register(new TodoAddedHandler())
-        .Register(new TodoRemovedHandler()),
-    Cluster = builder.Configuration.GetSection("Cluster").Get<NodeClusterOptions>()
-});
+    ApplicationGeneration = 1
+}, builder.Configuration.GetSection("Todo"));
 var app = builder.Build();
 app.UseBTDBNode();
-app.MapHealthChecks("/health/ready", new HealthCheckOptions { Predicate = check => check.Tags.Contains("ready") });
-app.MapPost("/api/todos", async (NewTodo todo, BTDBNode node, CancellationToken cancellation) =>
-{
-    var publisher = await node.Ready.WaitAsync(cancellation);
-    using (publisher.StartQuery())
-        return await Ambient.PublishAndWaitEventAsync(new TodoAdded { Title = todo.Title }, cancellation);
-});
+app.MapBTDBHealthChecks();
+app.MapPost("/api/todos", async (NewTodo todo, CancellationToken cancellation) =>
+    await Ambient.PublishAndWaitEventAsync(new TodoAdded { Title = todo.Title }, cancellation))
+    .WithBTDBQuery();
 app.Run();
 ```
 
 Without `Cluster` the node needs no peers and no HTTP routes of its own: it keeps everything in `DataDirectory`
-(`data` under the content root by default) and leads at once. `AddBTDBNode` works with any `IHostApplicationBuilder`,
+(`data` under the content root by default) and leads at once. Passing an `IConfiguration` section to `AddBTDBNode`
+binds `DataDirectory`, `FlushToDisk`, `DataEventLogRetention` and `Cluster` from configuration so the application does
+not need to duplicate those settings in its own options class. `AddBTDBNode` works with any `IHostApplicationBuilder`,
 so a worker without a web server can host a single node too.
 
-`Handlers` is called once, when the application starts, with the host's service provider. It returns the application's
-dispatcher; the node adds the handlers of `BackendActions` to it. `BackendActions` registers every generated action
-handler, resolved from the container, unless the application registered its own `BackendActions` singleton before
-`AddBTDBNode`. `BackendActions.RelationTypes` are added to `Relations` when missing.
+Relations, event handlers (`IEventHandler<TEvent>`, `IEventHandler<TEvent, TResult>`) and backend action handlers
+(`IActionHandler<TInput, TResult>`, `IConsumeActionHandler<TInput>`) are discovered by `BTDB.SourceGenerator`
+automatically. When neither `Relations` nor `RelationNamespaces` is set, every source-generated relation interface is
+initialized; set `RelationNamespaces` (exact namespace or nested sub-namespaces, e.g. `["MyApp.Domain"]`) to scope
+discovery, or `Relations` for an explicit list (setting both combines them). `BackendActions.RelationTypes` are always
+added. Handlers are registered in the DI container automatically using source-generated AOT-safe factories (existing
+registrations in the container win). Setting `Handlers` overrides event handler discovery with a custom
+`EventDispatcher`, and registering a custom `BackendActions` singleton before `AddBTDBNode` overrides action handler
+discovery. Action handlers may take `BackendActions` in their constructor, for example to enqueue a follow-up from
+`OnFinished`.
 
 ### Serving requests
 
-`BTDBNode.Ready` completes with the running `EventPublisher` once the startup replay is visible; until then, and while a
-node of a newer generation takes over, requests wait on it. `Publisher` is the same publisher, or null before that. Use
-`publisher.StartQuery()` for reads and `Ambient.PublishAndWaitEventAsync` for writes, as in
-[typed event publishing](ReplicationEventSourcing.md). Enqueue backend actions with
-`BackendActions.EnqueueAsync` inside a query scope, or with `Enqueue` inside a handler's `Consume`.
+`BTDBNode.IsReady` is true once the startup replay is visible and replication is ready (not restoring, activating,
+detached during a rolling upgrade, restarting or stopping). `UseBTDBNode()` automatically answers `503 Service
+Unavailable` while `IsReady` is false so a reverse proxy configured to retry on 503 immediately forwards the request to
+a ready node. Peer routes, health checks (`MapBTDBHealthChecks()`) and endpoints marked with `.AllowWhenNotReady()`
+stay reachable while not ready.
 
-`NodeId`, `Role` (`Restoring`, `Follower`, `Activating`, `Leader`, ...) and `Canonical` describe the node.
+Add `.WithBTDBQuery()` to an endpoint or route group to open a BTDB query scope automatically (and answer 503 when not
+ready), then use `Ambient.Relation<T>()` for reads, `Ambient.PublishAndWaitEventAsync` for writes and
+`BackendActions.EnqueueAsync` for actions directly inside the handler. For background services or manual control,
+`BTDBNode.Ready` completes with the running `EventPublisher` once startup replay is visible, `Publisher` returns the
+same publisher (or null before that), and `TryStartQuery(out var scope)` opens a query scope only while `IsReady`.
+
+`NodeId`, `Endpoint`, `PeerUrl` (null on a single node), `IsCluster`, `Role` (`Restoring`, `Follower`, `Activating`,
+`Leader`, ...) and `Canonical` describe the node.
 
 ## What it registers
 
 | Part | Registration |
 | --- | --- |
 | Replication | `AddBTDBReplicationSingleNode`, or `AddBTDBReplication` in a cluster: a 100 ms poll, a 250 ms lease retry, 2 s requests, 1 s confirmation, 1000 ppm clock drift and a 250 ms safety margin. |
-| EventLog | `AddBTDBEventLogSingleNode`, or `AddBTDBEventLog(PeerUrl, PeerKey)` in a cluster, with `BTDBNodeOptions.EventLog`. |
+| EventLog | `AddBTDBEventLogSingleNode`, or `AddBTDBEventLog(PeerUrl, PeerKey)` in a cluster, with `BTDBNodeOptions.EventLog` and `DataEventLogRetention` (30 days by default for the `data` topic; `null` keeps it forever). |
 | The node | `BTDBNode` as `IReplicationNodeHost` and as a hosted service, registered after replication so it stops first. |
 | Backend actions | `BackendActions` and a hosted `BackendActionsHost`: a 10 s worker timeout, a 15 s lease, a 3 s poll and 100 CPU units per core (at least 1000); `ConfigureActions` adjusts them. |
 | Readiness | The health check `btdb-node`, tagged `ready`, healthy once the event publisher runs. |
@@ -109,11 +115,11 @@ A cluster node needs an identity, its peer address and the shared key, usually b
   rest, so whoever reads the container cannot forge a cookie without the vault too.
 - `SharedDirectory` replaces `Azure` for nodes of one process, such as tests. It is relative to the content root.
 
-`UseBTDBNode()` maps the peer routes under `/_btdb` (replication and the EventLog). Nodes call each other directly, so
-it answers 404 to any request for them that came through a reverse proxy, recognised by `X-Forwarded-For`, which a
-proxy always adds and a client cannot remove. Pass the application's own peer-only prefixes too, such as
-`app.UseBTDBNode("/internal")`. The peer key stays the actual authentication. Call it before `UseForwardedHeaders`,
-which consumes that header. On a single node it does nothing.
+`UseBTDBNode()` installs the 503 readiness gate (active on both single-node and cluster hosts) and, in a cluster, maps
+the peer routes under `/_btdb` (replication and the EventLog). Nodes call each other directly, so it answers 404 to any
+request for them that came through a reverse proxy, recognised by `X-Forwarded-For`, which a proxy always adds and a
+client cannot remove. Pass the application's own peer-only prefixes too, such as `app.UseBTDBNode("/internal")`. The
+peer key stays the actual authentication. Call it before `UseForwardedHeaders`, which consumes that header.
 
 `AddBTDBNode` rejects a cluster without `NodeId`, `PeerUrl` and `PeerKey`, Azure options with both or neither way to
 connect, a cluster without `Azure` or `SharedDirectory`, and a second node in one host.
@@ -126,7 +132,7 @@ relative keys in either storage:
 | Key | Content |
 | --- | --- |
 | `cluster/leader.json` (Azure) or `leader/` (local) | The leader document and lease (15 s). |
-| `eventlog/` | The EventLog; the `data` topic is kept forever, because the database is rebuilt from it. |
+| `eventlog/` | The EventLog; sealed objects of the `data` topic are kept for `DataEventLogRetention` (30 days by default; `null` keeps the whole history forever). |
 | `events/data.layer2` | The Layer2 metadata of the events' types. |
 | `db/main/` | The canonical database files. |
 | `dataprotection/keys.xml` (Azure) or `keys/` (local) | The Data Protection key ring. |

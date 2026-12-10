@@ -20,6 +20,7 @@ internal sealed class ActionType
     internal required Func<IActionInput, IActionContext, Task<(ActionResultKind Kind, object? Result)>> Execute { get; init; }
     internal required Action<IActionInput, ActionOutcomeKind, ulong, object?, ActionError?> Finished { get; init; }
     internal required Action<IActionInput>? BeforeStart { get; init; }
+    internal bool ConsumeOnly { get; init; }
     internal ActionScheduleAttribute? Schedule { get; init; }
     /// <summary>A new input for a scheduled start.</summary>
     internal Func<IActionInput>? Create { get; init; }
@@ -62,13 +63,56 @@ public sealed partial class BackendActions
         where TInput : ActionInput<TResult> where TResult : class =>
         Register(handler, GeneratedActions.Metadata<TInput, TResult>() ?? ActionMetadata.Reflect<TInput>());
 
+    /// <summary>Registers a consume-only action type and its handler; its <see cref="IConsumeActionHandler{TInput}.Consume"/>
+    /// runs directly inside the consume when due or enqueued, without a worker round-trip.</summary>
+    public BackendActions Register<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicParameterlessConstructor)]
+        TInput>(IConsumeActionHandler<TInput> handler)
+        where TInput : ActionInput =>
+        Register(handler, GeneratedActions.Metadata<TInput, EmptyActionResult>() ?? ActionMetadata.Reflect<TInput>());
+
     /// <summary>Registers every handler the source generator found in the loaded assemblies, or those whose type
     /// <paramref name="include"/> accepts. Handlers come from <paramref name="handlers"/>, for example an IOC container's
     /// resolve; without it each handler needs a parameterless constructor.</summary>
     public BackendActions RegisterGenerated(Func<Type, object>? handlers = null, Func<Type, bool>? include = null)
     {
+        var instances = new Dictionary<Type, object>();
         foreach (var action in GeneratedActions.All)
-            if (include?.Invoke(action.HandlerType) ?? true) action.RegisterTo(this, handlers);
+            if (include?.Invoke(action.HandlerType) ?? true) action.RegisterTo(this, handlers, instances);
+        return this;
+    }
+
+    internal BackendActions Register<TInput>(IConsumeActionHandler<TInput> handler, ActionMetadata metadata)
+        where TInput : ActionInput
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        if (_frozen) throw new InvalidOperationException("Register action types before registering events.");
+        if (metadata.Cpu < 0 || metadata.MaxConcurrent < 0 || !Enum.IsDefined(metadata.Priority))
+            throw new ArgumentException($"Invalid limits of action {typeof(TInput).FullName}.");
+        if (metadata.Schedule != null && metadata.Create == null)
+            throw new ArgumentException($"Scheduled action {typeof(TInput).FullName} needs a parameterless constructor.");
+        var type = new ActionType
+        {
+            Name = metadata.Name ?? typeof(TInput).FullName!,
+            InputType = typeof(TInput),
+            Cpu = metadata.Cpu,
+            MaxConcurrent = metadata.MaxConcurrent,
+            ConcurrencyGroup = metadata.ConcurrencyGroup,
+            SingleRunningPerTenant = metadata.SingleRunningPerTenant,
+            Priority = metadata.Priority,
+            Execute = static (_, _) => Task.FromResult((ActionResultKind.Completed, (object?)null)),
+            Finished = (input, kind, _, _, _) =>
+            {
+                if (kind == ActionOutcomeKind.Completed) handler.Consume((TInput)input);
+            },
+            BeforeStart = null,
+            ConsumeOnly = true,
+            Schedule = metadata.Schedule,
+            Create = metadata.Schedule == null ? null : metadata.Create,
+            Gate = handler as IScheduledActionGate
+        };
+        if (_byName.ContainsKey(type.Name)) throw new ArgumentException($"Action name {type.Name} is already registered.");
+        _byInput.Add(typeof(TInput), type);
+        _byName.Add(type.Name, type);
         return this;
     }
 
@@ -436,6 +480,12 @@ public sealed partial class BackendActions
     QualifiedActionId Queue(string name, ulong tenantId, ulong actionId, object? input, ActionPriority priority, Event ev,
         ulong runAttempts = 0, DateTime? queuedAt = null)
     {
+        if (TypeOf(name) is { ConsumeOnly: true })
+        {
+            actionId = Allocate(actionId, input);
+            OnFinished(new(tenantId, actionId), name, input, ActionOutcomeKind.Completed, runAttempts, null, null);
+            return new(tenantId, actionId);
+        }
         var queued = Ambient.Relation<IQueuedActions>();
         var key = (input as IActionInputUnificator)?.GetUniqueKey();
         if (key != null)

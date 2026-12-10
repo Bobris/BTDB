@@ -11,6 +11,12 @@ public class Todo
     public string Title { get; set; } = "";
     public bool Done { get; set; }
     public DateTime CreatedAt { get; set; }
+
+    /// <summary>When this done todo goes away by itself; null while it is not done, or when done todos stay.</summary>
+    public DateTime? RemoveAt { get; set; }
+
+    /// <summary>The delayed <see cref="RemoveDoneTodo"/> action that removes it; 0 without one.</summary>
+    public ulong RemovalAction { get; set; }
 }
 
 public interface ITodoTable : IRelation<Todo>
@@ -52,6 +58,10 @@ public class TodoChanged : EventWithResult<TodoResult>
     public ulong Id { get; set; }
     public string? Title { get; set; }
     public bool? Done { get; set; }
+
+    /// <summary>How long the todo stays once done; zero keeps it. The publishing node sets it from its configuration,
+    /// so every node that consumes the event schedules the same removal.</summary>
+    public TimeSpan KeepDoneFor { get; set; }
 }
 
 public class TodoRemoved : EventWithResult<TodoResult>
@@ -60,58 +70,36 @@ public class TodoRemoved : EventWithResult<TodoResult>
 }
 
 /// <summary>Removes every done todo. Long work runs as a backend action: the leader gives it to some node's worker, and
-/// its outcome is consumed on every node, so every node removes the same todos.</summary>
+/// its outcome is consumed on every node, so every node removes the same todos. Repeated clicks before it runs merge
+/// into one action.</summary>
 [BackendAction(MaxConcurrent = 1)]
-public class ClearCompleted : ActionInput<ClearCompletedResult>, IActionInputAggregator
+public class ClearCompleted : ActionInput<ClearCompletedResult>, IActionInputUnificator
 {
-    /// <summary>Clicks before it runs merge into one action.</summary>
-    public byte[]? GetUniqueKey() => "clear-completed"u8.ToArray();
-
-    public bool TryAggregate(IActionInputAggregator other) => true;
+    public byte[]? GetUniqueKey() => [];
 }
 
-[BTDB.Generate]
 public class ClearCompletedResult
 {
     public string Node { get; set; } = "";
 }
 
-/// <summary>Tells this node's live clients that the todos changed, once a consumed batch is visible.</summary>
-public sealed class TodoSignals
+/// <summary>Removes one todo a while after it was done. Enqueued delayed when the todo is checked and cancelled when it
+/// is unchecked or removed before; runs directly in the consume once due, without a worker.</summary>
+public class RemoveDoneTodo : ActionInput
 {
-    readonly Lock _lock = new();
-    TaskCompletionSource _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    long _version;
-
-    public long Version => Interlocked.Read(ref _version);
-
-    public void Changed()
-    {
-        TaskCompletionSource changed;
-        lock (_lock)
-        {
-            _version++;
-            changed = _changed;
-            _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        }
-        changed.TrySetResult();
-    }
-
-    /// <summary>Completes once <see cref="Version"/> moved past <paramref name="seen"/>.</summary>
-    public Task WaitAsync(long seen, CancellationToken cancellation)
-    {
-        lock (_lock) return Version != seen ? Task.CompletedTask : _changed.Task.WaitAsync(cancellation);
-    }
-
-    /// <summary>Signals after the consuming batch commits; replay at startup signals nothing.</summary>
-    internal void AfterCommit() => Ambient.RegisterPostCommit(Changed);
+    public ulong TodoId { get; set; }
 }
 
-public sealed class TodoAddedHandler(TodoSignals signals) : IEventHandler<TodoAdded, TodoResult>
+public sealed class TodoHandlers(BackendActions actions) :
+    IEventHandler<TodoAdded, TodoResult>,
+    IEventHandler<TodoChanged, TodoResult>,
+    IEventHandler<TodoRemoved, TodoResult>
 {
+    public const int MaxTitleLength = 200;
+
     public TodoResult? Validate(TodoAdded ev)
     {
-        TodoDomain.CheckTitle(ev.Title);
+        CheckTitle(ev.Title);
         return null;
     }
 
@@ -119,16 +107,12 @@ public sealed class TodoAddedHandler(TodoSignals signals) : IEventHandler<TodoAd
     {
         var todo = new Todo { Id = Ambient.AllocateId(), Title = ev.Title.Trim(), CreatedAt = ev.When };
         Ambient.Relation<ITodoTable>().Insert(todo);
-        signals.AfterCommit();
         return new() { Id = todo.Id };
     }
-}
 
-public sealed class TodoChangedHandler(TodoSignals signals) : IEventHandler<TodoChanged, TodoResult>
-{
     public TodoResult? Validate(TodoChanged ev)
     {
-        if (ev.Title != null) TodoDomain.CheckTitle(ev.Title);
+        if (ev.Title != null) CheckTitle(ev.Title);
         return null;
     }
 
@@ -137,27 +121,49 @@ public sealed class TodoChangedHandler(TodoSignals signals) : IEventHandler<Todo
         var todos = Ambient.Relation<ITodoTable>();
         if (todos.FindByIdOrDefault(ev.Id) is not { } todo) return new() { Id = ev.Id, NotFound = true };
         if (ev.Title != null) todo.Title = ev.Title.Trim();
-        if (ev.Done is { } done) todo.Done = done;
+        if (ev.Done is { } done && done != todo.Done)
+        {
+            todo.Done = done;
+            CancelRemoval(actions, todo);
+            if (done) ScheduleRemoval(todo, ev.When, ev.KeepDoneFor);
+        }
         todos.Update(todo);
-        signals.AfterCommit();
         return new() { Id = todo.Id };
     }
-}
-
-public sealed class TodoRemovedHandler(TodoSignals signals) : IEventHandler<TodoRemoved, TodoResult>
-{
-    public TodoResult? Validate(TodoRemoved ev) => null;
 
     public TodoResult Consume(TodoRemoved ev)
     {
-        if (!Ambient.Relation<ITodoTable>().RemoveById(ev.Id)) return new() { Id = ev.Id, NotFound = true };
-        signals.AfterCommit();
+        var todos = Ambient.Relation<ITodoTable>();
+        if (todos.FindByIdOrDefault(ev.Id) is not { } todo) return new() { Id = ev.Id, NotFound = true };
+        CancelRemoval(actions, todo);
+        todos.RemoveById(ev.Id);
         return new() { Id = ev.Id };
+    }
+
+    void ScheduleRemoval(Todo todo, DateTime now, TimeSpan keepDoneFor)
+    {
+        if (keepDoneFor <= TimeSpan.Zero) return;
+        todo.RemoveAt = now + keepDoneFor;
+        todo.RemovalAction = actions.Enqueue(new RemoveDoneTodo { TodoId = todo.Id }, startAt: todo.RemoveAt).ActionId;
+    }
+
+    internal static void CancelRemoval(BackendActions actions, Todo todo)
+    {
+        if (todo.RemovalAction != 0) actions.Cancel(new(0, todo.RemovalAction));
+        todo.RemovalAction = 0;
+        todo.RemoveAt = null;
+    }
+
+    static void CheckTitle(string title)
+    {
+        if (string.IsNullOrWhiteSpace(title)) throw new ArgumentException("A todo needs a title.");
+        if (title.Trim().Length > MaxTitleLength) throw new ArgumentException($"A title has at most {MaxTitleLength} characters.");
     }
 }
 
 /// <summary>Runs on whichever node's worker the leader picks; <see cref="OnFinished"/> runs on every node.</summary>
-public sealed class ClearCompletedHandler(BTDBNode node, TodoSignals signals) : IActionHandler<ClearCompleted, ClearCompletedResult>
+public sealed class ClearCompletedHandler(BTDBNode node, BackendActions actions)
+    : IActionHandler<ClearCompleted, ClearCompletedResult>
 {
     public async Task<ActionResult<ClearCompletedResult>> ExecuteAsync(ClearCompleted input, IActionContext context)
     {
@@ -169,33 +175,26 @@ public sealed class ClearCompletedHandler(BTDBNode node, TodoSignals signals) : 
     {
         if (outcome.Kind != ActionOutcomeKind.Completed) return;
         var todos = Ambient.Relation<ITodoTable>();
-        var done = todos.Where(todo => todo.Done).Select(todo => todo.Id).ToList();
-        foreach (var id in done) todos.RemoveById(id);
+        var done = todos.Where(todo => todo.Done).ToList();
+        foreach (var todo in done)
+        {
+            TodoHandlers.CancelRemoval(actions, todo);
+            todos.RemoveById(todo.Id);
+        }
         Ambient.Relation<ICleanupTable>().Upsert(new Cleanup
         {
             Id = 1, Node = outcome.Result?.Node ?? "", Removed = done.Count, At = Ambient.CurrentEvent!.When
         });
-        signals.AfterCommit();
     }
 }
 
-public static class TodoDomain
+/// <summary>Runs directly inside the consume once the delayed action is due, on every node, without a worker.</summary>
+public sealed class RemoveDoneTodoHandler : IConsumeActionHandler<RemoveDoneTodo>
 {
-    /// <summary>Raise this with every change to persisted relations.</summary>
-    public const ulong ApplicationGeneration = 1;
-
-    public const int MaxTitleLength = 200;
-
-    public static readonly Type[] Relations = [typeof(ITodoTable), typeof(ICleanupTable)];
-
-    public static EventDispatcher CreateDispatcher(TodoSignals signals) => new EventDispatcher()
-        .Register(new TodoAddedHandler(signals))
-        .Register(new TodoChangedHandler(signals))
-        .Register(new TodoRemovedHandler(signals));
-
-    internal static void CheckTitle(string title)
+    public void Consume(RemoveDoneTodo input)
     {
-        if (string.IsNullOrWhiteSpace(title)) throw new ArgumentException("A todo needs a title.");
-        if (title.Trim().Length > MaxTitleLength) throw new ArgumentException($"A title has at most {MaxTitleLength} characters.");
+        var todos = Ambient.Relation<ITodoTable>();
+        if (todos.FindByIdOrDefault(input.TodoId) is not { Done: true } todo || todo.RemovalAction != input.ActionId) return;
+        todos.RemoveById(todo.Id);
     }
 }

@@ -50,6 +50,8 @@ public sealed class BTDB.BackendActions.ActionInfo : IEquatable<ActionInfo>
   property ActionState State { get; init; }
   override method string ToString()
   property string WorkerNode { get; init; }
+public abstract class BTDB.BackendActions.ActionInput : ActionInput<EmptyActionResult>, IActionInput
+  protected ctor()
 public class BTDB.BackendActions.ActionInputIndex
   ctor()
   property ulong ActionId { get; set; }
@@ -104,6 +106,7 @@ public enum BTDB.BackendActions.ActionPriority
   Idle = 16
 public static class BTDB.BackendActions.ActionResult
   static property ActionEnd Cancelled { get; }
+  static property ActionEnd Completed { get; }
   static property ActionEnd Interrupted { get; }
   static method ActionResult<TResult> InterruptedWith<TResult>(TResult progress)
 public enum BTDB.BackendActions.ActionResultKind
@@ -176,6 +179,7 @@ public sealed class BTDB.BackendActions.BackendActions
   property Action<QualifiedActionId, ActionOutcomeKind, Exception>? OnFinishedFailed { get; set; }
   property Action<string, Exception>? OnScheduledStartFailed { get; set; }
   method BackendActions Register<TInput, TResult>(IActionHandler<TInput, TResult> handler)
+  method BackendActions Register<TInput>(IConsumeActionHandler<TInput> handler)
   method void RegisterEvents(EventDispatcher dispatcher)
   method BackendActions RegisterGenerated(Func<Type, object>? handlers = null, Func<Type, bool>? include = null)
   method void RegisterTypes(IObjectDB database)
@@ -230,14 +234,22 @@ public class BTDB.BackendActions.DelayedAction
 public class BTDB.BackendActions.DelayedActionsDue : PureEvent
   ctor()
   property List<ActionKey> Actions { get; set; }
+public sealed class BTDB.BackendActions.EmptyActionResult
+  ctor()
 public abstract class BTDB.BackendActions.GeneratedAction
+  property Func<IServiceProvider, object>? CreateFromServices { get; }
   property Func<object>? CreateHandler { get; }
   property Type HandlerType { get; }
   property Type InputType { get; }
 public sealed class BTDB.BackendActions.GeneratedAction<TInput, TResult> : GeneratedAction
-  ctor(Type handlerType, string? name, int cpu, int maxConcurrent, string? concurrencyGroup, bool singleRunningPerTenant, ActionPriority priority, ActionScheduleAttribute? schedule, Func<TInput>? createInput, Func<object>? createHandler)
+  ctor(Type handlerType, string? name, int cpu, int maxConcurrent, string? concurrencyGroup, bool singleRunningPerTenant, ActionPriority priority, ActionScheduleAttribute? schedule, Func<TInput>? createInput, Func<object>? createHandler, Func<IServiceProvider, object>? createFromServices = null)
 public static class BTDB.BackendActions.GeneratedActions
   static method void Add(GeneratedAction action)
+  static property IReadOnlyList<GeneratedAction> All { get; }
+  static method T? Resolve<T>(IServiceProvider services)
+  static method T? ResolveOrDefault<T>(IServiceProvider services, T? defaultValue)
+public sealed class BTDB.BackendActions.GeneratedConsumeAction<TInput> : GeneratedAction
+  ctor(Type handlerType, string? name, int cpu, int maxConcurrent, string? concurrencyGroup, bool singleRunningPerTenant, ActionPriority priority, ActionScheduleAttribute? schedule, Func<TInput>? createInput, Func<object>? createHandler, Func<IServiceProvider, object>? createFromServices = null)
 public interface BTDB.BackendActions.IActionContext
   method void AdjustResources(int cpuDelta)
   property ulong Attempt { get; }
@@ -268,6 +280,8 @@ public interface BTDB.BackendActions.IBackendActionsStates : ICovariantRelation<
   method BackendActionsState? FindByIdOrDefault(ulong id)
   method void Insert(BackendActionsState item)
   method void Update(BackendActionsState item)
+public interface BTDB.BackendActions.IConsumeActionHandler<TInput>
+  method void Consume(TInput input)
 public interface BTDB.BackendActions.IDelayedActions : ICovariantRelation<DelayedAction>, IEnumerable, IEnumerable<DelayedAction>, IReadOnlyCollection<DelayedAction>, IRelation, IRelation<DelayedAction>
   method IEnumerable<DelayedAction> FindById(ulong tenantId)
   method DelayedAction? FindByIdOrDefault(ulong tenantId, ulong actionId)

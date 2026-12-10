@@ -1,56 +1,39 @@
 using BTDB.Replication.Node;
-using Microsoft.AspNetCore.Diagnostics.HealthChecks;
-using Microsoft.Extensions.FileProviders;
 using TodoDemo;
 
-var builder = WebApplication.CreateBuilder(args);
-var options = builder.Configuration.GetSection("Todo").Get<TodoOptions>() ?? new TodoOptions();
+var builder = WebApplication.CreateBuilder(new WebApplicationOptions { Args = args, WebRootPath = "web/dist" });
+var todoConfig = builder.Configuration.GetSection("Todo");
 
-builder.Services.AddSingleton<TodoSignals>();
-builder.Services.AddSingleton<ClearCompletedHandler>(); // generated action handlers come from the container
+builder.Services.AddSingleton(todoConfig.Get<TodoOptions>() ?? new TodoOptions());
 // One replicated database, the EventLog, backend actions, storage on disk or in Azure Blob Storage, readiness and the
-// shared Data Protection key ring.
+// shared Data Protection key ring. Relations, event handlers and backend action handlers are discovered by
+// BTDB.SourceGenerator.
 builder.AddBTDBNode(new BTDBNodeOptions
 {
     ClusterId = "todo",
-    ApplicationGeneration = TodoDomain.ApplicationGeneration,
-    Relations = TodoDomain.Relations,
-    Handlers = services => TodoDomain.CreateDispatcher(services.GetRequiredService<TodoSignals>()),
-    DataDirectory = options.DataDirectory,
-    Cluster = options.Cluster,
-    FlushToDisk = options.FlushToDisk
-});
+    // Raise this with every change to persisted relations.
+    ApplicationGeneration = 2
+}, todoConfig);
 
 var app = builder.Build();
-app.UseBTDBNode(); // in a cluster: the peer routes, kept from proxied requests
-// Liveness runs no checks: a node that is restoring or catching up must not be killed for it.
-app.MapHealthChecks("/health/live", new HealthCheckOptions { Predicate = _ => false });
-app.MapHealthChecks("/health/ready", new HealthCheckOptions { Predicate = check => check.Tags.Contains("ready") });
+app.UseBTDBNode(); // peer routes (hidden from proxied requests) and 503 while the node is not ready
+app.MapBTDBHealthChecks();
 app.MapTodoEndpoints();
-var webRoot = Path.GetFullPath(options.WebRoot, builder.Environment.ContentRootPath);
-if (File.Exists(Path.Combine(webRoot, "index.html")))
+if (app.Environment.WebRootPath is { } webRoot && File.Exists(Path.Combine(webRoot, "index.html")))
 {
     // The built frontend; in development Vite serves it instead and proxies /api here.
-    var files = new PhysicalFileProvider(webRoot);
-    app.UseStaticFiles(new StaticFileOptions { FileProvider = files });
-    app.MapFallbackToFile("index.html", new StaticFileOptions { FileProvider = files });
+    app.UseStaticFiles();
+    app.MapFallbackToFile("index.html");
 }
 app.Run();
 
 namespace TodoDemo
 {
-    /// <summary>The "Todo" configuration section.</summary>
+    /// <summary>Application settings in the "Todo" configuration section; node settings (DataDirectory, FlushToDisk,
+    /// Cluster) are bound directly by <see cref="BTDBNodeHosting.AddBTDBNode"/>.</summary>
     public sealed class TodoOptions
     {
-        /// <summary>This node's own directory, relative to the content root.</summary>
-        public string DataDirectory { get; set; } = "data";
-
-        public bool FlushToDisk { get; set; } = true;
-
-        /// <summary>Unset for a single node.</summary>
-        public NodeClusterOptions? Cluster { get; set; }
-
-        /// <summary>The built frontend.</summary>
-        public string WebRoot { get; set; } = "web/dist";
+        /// <summary>How long a todo stays once done; zero keeps done todos until "Clear completed".</summary>
+        public TimeSpan KeepDoneFor { get; set; } = TimeSpan.FromDays(1);
     }
 }

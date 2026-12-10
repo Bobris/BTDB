@@ -31,6 +31,17 @@ public sealed class EventDispatcher : IEventDispatcher
         return this;
     }
 
+    /// <summary>Registers every handler the source generator found in the loaded assemblies, or those whose type
+    /// <paramref name="include"/> accepts. Handlers come from <paramref name="handlers"/>, for example a DI container's
+    /// resolve; without it each handler needs a parameterless constructor.</summary>
+    public EventDispatcher RegisterGenerated(Func<Type, object>? handlers = null, Func<Type, bool>? include = null)
+    {
+        var instances = new Dictionary<Type, object>();
+        foreach (var handler in GeneratedEventHandlers.All)
+            if (include?.Invoke(handler.HandlerType) ?? true) handler.RegisterTo(this, handlers, instances);
+        return this;
+    }
+
     void Add(Type type, Entry entry)
     {
         if (_frozen) throw new InvalidOperationException("Register handlers before constructing the publisher.");

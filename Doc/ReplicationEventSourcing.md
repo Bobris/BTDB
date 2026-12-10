@@ -42,11 +42,14 @@ public class IncrementHandler : IEventHandler<Increment, Incremented>
 }
 ```
 
-For events without a result derive from `PureEvent`, implement `IEventHandler<TEvent>` with synchronous `void Validate`
-and `void Consume`, and register with `EventDispatcher.Register<TEvent>`. For results register with
-`Register<TEvent, TResult>`. Registration is per dispatcher and frozen when a publisher is constructed, so isolated
-nodes in the same process do not share a global handler table. Applications with their own generated dispatchers can
-implement `IEventDispatcher` instead.
+For events without a result derive from `PureEvent`, implement `IEventHandler<TEvent>` with synchronous `void Consume`
+(and optional `void Validate`), and register with `EventDispatcher.Register<TEvent>`. For results implement
+`IEventHandler<TEvent, TResult>` (where `Validate` defaults to returning `null`) and register with
+`Register<TEvent, TResult>`. `BTDB.SourceGenerator` also discovers every concrete public or internal event handler
+class (skip any with `[ManualEventHandler]`) and generates an AOT-safe `IServiceProvider` factory so
+`EventDispatcher.RegisterGenerated(...)` registers all of them without reflection. Registration is per dispatcher and
+frozen when a publisher is constructed, so isolated nodes in the same process do not share a global handler table.
+Applications with their own generated dispatchers can implement `IEventDispatcher` instead.
 
 Reference `BTDB.SourceGenerator` at the matching base version and set `AllowUnsafeBlocks` in the application project
 for the default BTDB metadata path. The generated `Event` base makes its subclasses eligible for metadata generation;

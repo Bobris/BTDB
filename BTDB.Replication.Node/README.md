@@ -8,13 +8,11 @@ Protection key ring, a readiness check and a storage report:
 builder.AddBTDBNode(new BTDBNodeOptions
 {
     ClusterId = "todo",
-    ApplicationGeneration = 1,
-    Relations = [typeof(ITodoTable)],
-    Handlers = services => new EventDispatcher().Register(new TodoAddedHandler()),
-    Cluster = builder.Configuration.GetSection("Cluster").Get<NodeClusterOptions>() // null: a single node
-});
+    ApplicationGeneration = 1
+}, builder.Configuration.GetSection("Todo"));
 var app = builder.Build();
-app.UseBTDBNode(); // in a cluster: the peer routes
+app.UseBTDBNode(); // peer routes in a cluster and 503 while not ready
+app.MapBTDBHealthChecks();
 ```
 
 Usage: [Doc/ReplicationNode.md](https://github.com/Bobris/BTDB/blob/master/Doc/ReplicationNode.md). A complete

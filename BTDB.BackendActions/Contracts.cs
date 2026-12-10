@@ -21,13 +21,19 @@ public interface IActionInput
     ulong ActionId { get; set; }
 }
 
-/// <summary>Base of inputs whose handler returns <typeparamref name="TResult"/>. Results travel in events, so mark
-/// the result class with <c>[BTDB.Generate]</c> unless the source generator already discovers it.</summary>
+/// <summary>Placeholder result of an <see cref="ActionInput"/> that returns no data.</summary>
+[Generate]
+public sealed class EmptyActionResult;
+
+/// <summary>Base of inputs whose handler returns <typeparamref name="TResult"/>.</summary>
 public abstract class ActionInput<TResult> : IActionInput where TResult : class
 {
     public ulong TenantId { get; set; }
     public ulong ActionId { get; set; }
 }
+
+/// <summary>Base of inputs whose handler returns no result, including consume-only delayed and scheduled actions.</summary>
+public abstract class ActionInput : ActionInput<EmptyActionResult>;
 
 /// <summary>An enqueued input with the same type, tenant and key as a queued action that has not started yet merges
 /// into it instead of creating another action.</summary>
@@ -234,6 +240,8 @@ public readonly struct ActionEnd
 
 public static class ActionResult
 {
+    /// <summary><c>return ActionResult.Completed;</c> for a handler that returns no result.</summary>
+    public static ActionEnd Completed => new(ActionResultKind.Completed);
     /// <summary><c>return ActionResult.Cancelled;</c> instead of throwing OperationCanceledException.</summary>
     public static ActionEnd Cancelled => new(ActionResultKind.Cancelled);
     /// <summary><c>return ActionResult.Interrupted;</c> instead of throwing OperationCanceledException.</summary>
@@ -258,7 +266,15 @@ public interface IActionHandler<in TInput, TResult> where TInput : ActionInput<T
 
     /// <summary>Runs inside the consume of the event that finishes the attempt, or that interrupts it with progress, on
     /// every replica, exactly once per outcome. Like any consume it must be deterministic.</summary>
-    void OnFinished(TInput input, ActionOutcome<TResult> outcome);
+    void OnFinished(TInput input, ActionOutcome<TResult> outcome) { }
+}
+
+/// <summary>An action with no off-transaction worker work: <see cref="Consume"/> runs directly inside the consume when
+/// the action becomes due (from a delayed enqueue or a schedule) or is enqueued immediately, on every replica, without
+/// round-tripping through a worker.</summary>
+public interface IConsumeActionHandler<in TInput> where TInput : ActionInput
+{
+    void Consume(TInput input);
 }
 
 /// <summary>Runs inside the consume that records the start, before execution. An exception finishes the attempt as

@@ -5,6 +5,8 @@ export type Todo = {
   title: string;
   done: boolean;
   createdAt: string;
+  /** When this done todo goes away by itself (a delayed backend action), if it does. */
+  removeAt: string | null;
 };
 
 export type NodeInfo = {

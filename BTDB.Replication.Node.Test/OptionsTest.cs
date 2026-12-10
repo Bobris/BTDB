@@ -1,3 +1,6 @@
+using BTDB.Replication.EventLog;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 
 namespace BTDB.Replication.Node.Test;
@@ -55,5 +58,149 @@ public class OptionsTest
         using var document = System.Text.Json.JsonDocument.Parse(NodeStorage.InitialLeaderJson("a\"b"));
         Assert.Equal("a\"b", document.RootElement.GetProperty("clusterId").GetString());
         Assert.Equal(0, document.RootElement.GetProperty("term").GetInt32());
+    }
+
+    [Fact]
+    public void AddBTDBNodeBindsDeploymentSettingsFromConfiguration()
+    {
+        using var root = new TempDirectory();
+        var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { ContentRootPath = root.Path, DisableDefaults = true });
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["App:DataDirectory"] = "custom-data",
+            ["App:FlushToDisk"] = "false",
+            ["App:Cluster:NodeId"] = "pod-0",
+            ["App:Cluster:PeerUrl"] = "http://127.0.0.1:5999",
+            ["App:Cluster:PeerKey"] = "secret-key",
+            ["App:Cluster:SharedDirectory"] = "cluster-shared"
+        });
+        builder.AddBTDBNode(new BTDBNodeOptions
+        {
+            ClusterId = "test",
+            ApplicationGeneration = 1,
+            Relations = [typeof(INoteTable)]
+        }, builder.Configuration.GetSection("App"));
+
+        using var host = builder.Build();
+        var node = host.Services.GetRequiredService<BTDBNode>();
+        var storage = host.Services.GetRequiredService<NodeStorage>();
+        Assert.Equal("pod-0", node.NodeId);
+        Assert.Equal(Path.Combine(root.Path, "cluster-shared"), storage.Directory);
+    }
+
+    [Fact]
+    public void RelationsAreDiscoveredAutomaticallyAndCanBeFilteredByNamespaces()
+    {
+        static Type[] Resolve(BTDBNodeOptions options)
+        {
+            using var root = new TempDirectory();
+            var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { ContentRootPath = root.Path, DisableDefaults = true });
+            builder.AddBTDBNode(options);
+            using var host = builder.Build();
+            return host.Services.GetRequiredService<BTDBNode>().ResolveRelations();
+        }
+
+        // Neither Relations nor RelationNamespaces: discovers every generated relation plus BackendActions.
+        var all = Resolve(new() { ClusterId = "test", ApplicationGeneration = 1, FlushToDisk = false });
+        Assert.Contains(typeof(INoteTable), all);
+        Assert.Contains(typeof(Sub.ISubNoteTable), all);
+        Assert.Contains(typeof(TestExtra.IExtraNoteTable), all);
+        Assert.Contains(typeof(OtherDomain.IOtherNoteTable), all);
+        foreach (var required in BackendActions.BackendActions.RelationTypes) Assert.Contains(required, all);
+
+        // RelationNamespaces only: matches exact namespace and sub-namespaces, not sibling prefixes.
+        var filtered = Resolve(new()
+        {
+            ClusterId = "test", ApplicationGeneration = 1, RelationNamespaces = ["BTDB.Replication.Node.Test"], FlushToDisk = false
+        });
+        Assert.Contains(typeof(INoteTable), filtered);
+        Assert.Contains(typeof(Sub.ISubNoteTable), filtered);
+        Assert.DoesNotContain(typeof(TestExtra.IExtraNoteTable), filtered);
+        Assert.DoesNotContain(typeof(OtherDomain.IOtherNoteTable), filtered);
+        foreach (var required in BackendActions.BackendActions.RelationTypes) Assert.Contains(required, filtered);
+
+        // Empty RelationNamespaces: discovers no application relations, still includes BackendActions.
+        var none = Resolve(new()
+        {
+            ClusterId = "test", ApplicationGeneration = 1, RelationNamespaces = [], FlushToDisk = false
+        });
+        Assert.DoesNotContain(typeof(INoteTable), none);
+        Assert.Equal(BackendActions.BackendActions.RelationTypes.Count, none.Length);
+
+        // Explicit Relations only: does not auto-discover others.
+        var explicitOnly = Resolve(new()
+        {
+            ClusterId = "test", ApplicationGeneration = 1, Relations = [typeof(INoteTable)], FlushToDisk = false
+        });
+        Assert.Contains(typeof(INoteTable), explicitOnly);
+        Assert.DoesNotContain(typeof(Sub.ISubNoteTable), explicitOnly);
+        Assert.DoesNotContain(typeof(OtherDomain.IOtherNoteTable), explicitOnly);
+
+        // Explicit Relations + RelationNamespaces: combines and deduplicates both.
+        var combined = Resolve(new()
+        {
+            ClusterId = "test", ApplicationGeneration = 1, Relations = [typeof(INoteTable)],
+            RelationNamespaces = ["BTDB.Replication.Node.OtherDomain"], FlushToDisk = false
+        });
+        Assert.Contains(typeof(INoteTable), combined);
+        Assert.Contains(typeof(OtherDomain.IOtherNoteTable), combined);
+        Assert.DoesNotContain(typeof(Sub.ISubNoteTable), combined);
+    }
+
+    [Fact]
+    public void DataEventLogRetentionDefaultsTo30DaysAndComposesWithEventLogOptions()
+    {
+        var defaults = BTDBNodeHosting.ResolveEventLogOptions(TestDomain.Options());
+        Assert.Equal(new EventLogRetention(MaxAge: TimeSpan.FromDays(30)), defaults.Retention?.Invoke(BTDBNode.DataTopic));
+        Assert.Null(defaults.Retention?.Invoke("other"));
+
+        var forever = BTDBNodeHosting.ResolveEventLogOptions(new()
+        {
+            ClusterId = "test", ApplicationGeneration = 1, DataEventLogRetention = null
+        });
+        Assert.Null(forever.Retention?.Invoke(BTDBNode.DataTopic));
+
+        var hostsRetention = new EventLogRetention(MaxAge: TimeSpan.FromDays(1));
+        var combined = BTDBNodeHosting.ResolveEventLogOptions(new()
+        {
+            ClusterId = "test", ApplicationGeneration = 1, DataEventLogRetention = TimeSpan.FromDays(14),
+            EventLog = new() { Retention = topic => topic == "hosts" ? hostsRetention : null }
+        });
+        Assert.Equal(hostsRetention, combined.Retention?.Invoke("hosts"));
+        Assert.Equal(new EventLogRetention(MaxAge: TimeSpan.FromDays(14)), combined.Retention?.Invoke(BTDBNode.DataTopic));
+        Assert.Null(combined.Retention?.Invoke("other"));
+
+        // An explicit policy for "data" in EventLog.Retention overrides DataEventLogRetention.
+        var overridden = BTDBNodeHosting.ResolveEventLogOptions(new()
+        {
+            ClusterId = "test", ApplicationGeneration = 1, DataEventLogRetention = TimeSpan.FromDays(14),
+            EventLog = new() { Retention = topic => topic == BTDBNode.DataTopic ? EventLogRetention.Forever : null }
+        });
+        Assert.Equal(EventLogRetention.Forever, overridden.Retention?.Invoke(BTDBNode.DataTopic));
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => BTDBNodeHosting.ResolveEventLogOptions(new()
+        {
+            ClusterId = "test", ApplicationGeneration = 1, DataEventLogRetention = TimeSpan.Zero
+        }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => BTDBNodeHosting.ResolveEventLogOptions(new()
+        {
+            ClusterId = "test", ApplicationGeneration = 1, DataEventLogRetention = TimeSpan.FromSeconds(-1)
+        }));
+    }
+
+    [Fact]
+    public void DataEventLogRetentionBindsFromConfiguration()
+    {
+        var customConfig = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["DataEventLogRetention"] = "7.00:00:00" })
+            .Build();
+        var bound = BTDBNodeHosting.BindConfiguration(TestDomain.Options(), customConfig);
+        Assert.Equal(TimeSpan.FromDays(7), bound.DataEventLogRetention);
+
+        var foreverConfig = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["DataEventLogRetention"] = "" })
+            .Build();
+        var boundForever = BTDBNodeHosting.BindConfiguration(TestDomain.Options(), foreverConfig);
+        Assert.Null(boundForever.DataEventLogRetention);
     }
 }

@@ -15,7 +15,7 @@ public class EventWithResult<TResult> : Event where TResult : class;
 
 public interface IEventHandler<in TEvent> where TEvent : PureEvent
 {
-    void Validate(TEvent ev);
+    void Validate(TEvent ev) { }
     void Consume(TEvent ev);
 }
 
@@ -23,9 +23,14 @@ public interface IEventHandler<in TEvent, out TResult>
     where TEvent : EventWithResult<TResult> where TResult : class
 {
     /// <summary>Null accepts the event; a result rejects publication and is returned to the caller.</summary>
-    TResult? Validate(TEvent ev);
+    TResult? Validate(TEvent ev) => default;
     TResult Consume(TEvent ev);
 }
+
+/// <summary>Excludes an event handler class from <see cref="EventDispatcher.RegisterGenerated"/>, when it is registered
+/// explicitly instead.</summary>
+[AttributeUsage(AttributeTargets.Class, Inherited = false)]
+public sealed class ManualEventHandlerAttribute : Attribute;
 
 public interface IEventPublisher
 {

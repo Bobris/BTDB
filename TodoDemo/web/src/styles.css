@@ -135,6 +135,12 @@ h1 {
   color: inherit;
 }
 
+.todo .removal {
+  font-size: 0.75rem;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
 .todo .remove {
   border: none;
   background: none;

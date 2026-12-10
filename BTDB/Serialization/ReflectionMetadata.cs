@@ -22,6 +22,7 @@ public static class ReflectionMetadata
     static readonly RefDictionary<nint, (Func<RelationInfo, Func<IObjectDBTransaction, IRelation>>, Type[])>
         RelationCreators =
             new();
+    static readonly List<Type> RelationTypes = new();
 
     //value type is actually delegate*<ref byte, ref nint, delegate*<ref byte, void>, void> but C# does not support it so replaced by simple pointer
     static readonly RefDictionary<nint, nint> StackAllocators = new();
@@ -193,7 +194,10 @@ public static class ReflectionMetadata
         _lock.StartWrite();
         try
         {
-            RelationCreators.TryAdd(type.TypeHandle.Value, (creator, loadTypes));
+            if (RelationCreators.TryAdd(type.TypeHandle.Value, (creator, loadTypes)))
+            {
+                RelationTypes.Add(type);
+            }
         }
         finally
         {
@@ -211,5 +215,66 @@ public static class ReflectionMetadata
         }
 
         return null;
+    }
+
+    /// <summary>Every relation interface registered with <see cref="RegisterRelation"/>, sorted by full name.
+    /// When <paramref name="namespaces"/> is non-empty, returns only relations whose namespace equals one of the
+    /// entries or is nested under it.</summary>
+    public static Type[] FindRelationTypes(params ReadOnlySpan<string> namespaces)
+    {
+        foreach (var ns in namespaces)
+        {
+            ArgumentNullException.ThrowIfNull(ns);
+        }
+
+        Type[] snapshot;
+        _lock.StartWrite();
+        try
+        {
+            snapshot = RelationTypes.ToArray();
+        }
+        finally
+        {
+            _lock.EndWrite();
+        }
+
+        if (!namespaces.IsEmpty)
+        {
+            var filtered = new List<Type>();
+            foreach (var type in snapshot)
+            {
+                if (MatchesNamespace(type, namespaces))
+                {
+                    filtered.Add(type);
+                }
+            }
+            snapshot = filtered.ToArray();
+        }
+
+        Array.Sort(snapshot, static (a, b) => StringComparer.Ordinal.Compare(a.FullName, b.FullName));
+        return snapshot;
+    }
+
+    static bool MatchesNamespace(Type type, ReadOnlySpan<string> namespaces)
+    {
+        var typeNs = type.Namespace;
+        foreach (var raw in namespaces)
+        {
+            var prefix = raw.AsSpan().TrimEnd('.');
+            if (prefix.IsEmpty)
+            {
+                if (string.IsNullOrEmpty(typeNs)) return true;
+                continue;
+            }
+
+            if (typeNs != null &&
+                typeNs.AsSpan().StartsWith(prefix, StringComparison.Ordinal) &&
+                (typeNs.Length == prefix.Length || typeNs[prefix.Length] == '.'))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 }
