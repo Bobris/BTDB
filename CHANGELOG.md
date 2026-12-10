@@ -2,6 +2,8 @@
 
 ## [unreleased]
 
+## 36.11.0
+
 ### Added
 
 - New package `BTDB.Replication.Node`: a ready-made replication node for ASP.NET Core. `AddBTDBNode(BTDBNodeOptions,
