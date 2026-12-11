@@ -2,6 +2,8 @@
 
 ## [unreleased]
 
+## 36.14.0
+
 ### Added
 
 - `BTDB.Replication.EventSourcing`: `EventPublisherOptions.OnUnreadableEvent(ulong eventId, Exception error)`, called once when the node meets an event it cannot read, before it waits for detachment or stops. `BTDB.Replication.Node` logs it as a warning, so the cause is in the log even when replication restarts the node first for a diverged native history.
