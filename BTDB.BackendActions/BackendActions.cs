@@ -21,6 +21,9 @@ internal sealed class ActionType
     internal required Action<IActionInput, ActionOutcomeKind, ulong, object?, ActionError?> Finished { get; init; }
     internal required Action<IActionInput>? BeforeStart { get; init; }
     internal bool ConsumeOnly { get; init; }
+    /// <summary>The handler takes no result (<see cref="ActionInput"/>): a result or progress an attempt reports, as an
+    /// earlier build of the type may have returned, is dropped unread.</summary>
+    internal bool NoResult { get; init; }
     internal ActionScheduleAttribute? Schedule { get; init; }
     /// <summary>A new input for a scheduled start.</summary>
     internal Func<IActionInput>? Create { get; init; }
@@ -112,6 +115,7 @@ public sealed partial class BackendActions
             },
             BeforeStart = null,
             ConsumeOnly = true,
+            NoResult = true,
             Schedule = metadata.Schedule,
             Create = metadata.Schedule == null ? null : metadata.Create,
             Gate = handler as IScheduledActionGate
@@ -149,6 +153,7 @@ public sealed partial class BackendActions
             Finished = (input, kind, attempt, result, error) =>
                 handler.OnFinished((TInput)input, new(kind, attempt, (TResult?)result, error)),
             BeforeStart = before == null ? null : input => before.OnBeforeStart((TInput)input),
+            NoResult = typeof(TResult) == typeof(EmptyActionResult),
             Schedule = metadata.Schedule,
             Create = metadata.Schedule == null ? null : metadata.Create,
             Gate = handler as IScheduledActionGate
@@ -183,9 +188,10 @@ public sealed partial class BackendActions
                 await handler.ExecuteAsync((TInput)input, context).ConfigureAwait(false);
                 return (ActionResultKind.Completed, null);
             },
-            Finished = (input, kind, attempt, result, error) =>
-                handler.OnFinished((TInput)input, new(kind, attempt, (EmptyActionResult?)result, error)),
+            Finished = (input, kind, attempt, _, error) =>
+                handler.OnFinished((TInput)input, new(kind, attempt, null, error)),
             BeforeStart = before == null ? null : input => before.OnBeforeStart((TInput)input),
+            NoResult = true,
             Schedule = metadata.Schedule,
             Create = metadata.Schedule == null ? null : metadata.Create,
             Gate = handler as IScheduledActionGate
@@ -442,7 +448,7 @@ public sealed partial class BackendActions
         if (queued.FindByIdOrDefault(ev.TenantId, ev.ActionId) is not { IsStarted: true } row ||
             row.RunAttempts != ev.Attempt)
             return; // a superseded attempt or an action that already finished
-        Complete(row, ev.Kind, ev.Attempt, ev.Result, ev.Error);
+        Complete(row, ev.Kind, ev.Attempt, Reported(row.Name, ev.Result, "The action result"), ev.Error);
     }
 
     internal void Interrupt(ActionInterrupted ev)
@@ -451,9 +457,9 @@ public sealed partial class BackendActions
         if (queued.FindByIdOrDefault(ev.TenantId, ev.ActionId) is not { IsStarted: true } row ||
             row.RunAttempts != ev.Attempt)
             return; // a superseded attempt, a repeated report or an action that already finished
-        if (ev.Progress != null)
+        if (Reported(row.Name, ev.Progress, "The action progress") is { } progress)
         {
-            OnFinished(row, ActionOutcomeKind.Progress, ev.Attempt, ev.Progress, null);
+            OnFinished(row, ActionOutcomeKind.Progress, ev.Attempt, progress, null);
             if (queued.FindByIdOrDefault(ev.TenantId, ev.ActionId) is not { IsStarted: true } current ||
                 current.RunAttempts != ev.Attempt)
                 return; // OnFinished finished the action itself
@@ -469,6 +475,18 @@ public sealed partial class BackendActions
         row.InterruptedAttempts++;
         queued.Update(row);
         Changed(new(row.TenantId, row.ActionId));
+    }
+
+    // What an attempt reported, as its type's OnFinished receives it. A type that takes no result drops it unread, even
+    // a type this build cannot load: an earlier build of the action may have returned one, and every build must write
+    // the same history for the event. Otherwise a stand-in for an unknown type makes the event unreadable, rather than
+    // reaching OnFinished; an unregistered type calls nothing, so its value is not read.
+    object? Reported(string name, object? value, string field)
+    {
+        if (TypeOf(name) is not { } type) return value;
+        if (type.NoResult) return null;
+        UnreadableEventDataException.ThrowIfUnknownType(value, field);
+        return value;
     }
 
     internal void QueueDue(DelayedActionsDue ev)

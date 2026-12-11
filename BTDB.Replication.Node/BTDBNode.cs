@@ -373,7 +373,11 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
                     TimeProvider = _time,
                     // An older build stops consuming at the newer generation's first unreadable event, lets
                     // running requests finish and restarts; waits for later consumes end with a timeout.
-                    Detachment = new EventDetachmentOptions(_services.GetRequiredService<ReplicationStatus>(), Database)
+                    Detachment = new EventDetachmentOptions(_services.GetRequiredService<ReplicationStatus>(), Database),
+                    // Logged at once: a follower's native history then diverges and replication may restart the node
+                    // before the publisher's own error surfaces.
+                    OnUnreadableEvent = (eventId, error) => _logger.LogWarning(error,
+                        "Event {EventId} cannot be read by this build; consumption stops before it: {Reason}", eventId, error.Message)
                 },
                 _capture);
             await publisher.StartAsync(_stopping.Token);

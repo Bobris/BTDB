@@ -137,16 +137,10 @@ sealed class BackendActionsEventHandler(BackendActions actions) :
     public void Consume(CoordinatorActivated ev) => actions.ActivateCoordinator(ev.Session);
     public void Consume(ActionsStarted ev) => actions.Start(ev);
     public void Validate(ActionFinished ev) => BackendActions.CheckKind(ev);
-    public void Consume(ActionFinished ev)
-    {
-        UnreadableEventDataException.ThrowIfUnknownType(ev.Result, "The action result");
-        actions.Finish(ev);
-    }
-    public void Consume(ActionInterrupted ev)
-    {
-        UnreadableEventDataException.ThrowIfUnknownType(ev.Progress, "The action progress");
-        actions.Interrupt(ev);
-    }
+    // The action's type decides whether a result or progress of a type this build cannot load makes the event
+    // unreadable: a type that takes no result drops it (BackendActions.Reported).
+    public void Consume(ActionFinished ev) => actions.Finish(ev);
+    public void Consume(ActionInterrupted ev) => actions.Interrupt(ev);
     public void Consume(DelayedActionsDue ev) => actions.QueueDue(ev);
     public void Consume(ScheduledActionStarted ev) => actions.StartScheduled(ev);
     public void Consume(ActionsSuspended ev) => actions.Suspend(ev.Names, ev.TenantIds, ev.Suspended);

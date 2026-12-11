@@ -2,6 +2,14 @@
 
 ## [unreleased]
 
+### Added
+
+- `BTDB.Replication.EventSourcing`: `EventPublisherOptions.OnUnreadableEvent(ulong eventId, Exception error)`, called once when the node meets an event it cannot read, before it waits for detachment or stops. `BTDB.Replication.Node` logs it as a warning, so the cause is in the log even when replication restarts the node first for a diverged native history.
+
+### Fixed
+
+- `BTDB.BackendActions`: an action that takes no result (`ActionInput`, `IActionHandler<TInput>` or a consume-only handler) drops the result of `ActionFinished` and the progress of `ActionInterrupted` unread, also when this build cannot load its type. Previously, after an action changed from `ActionInput<TResult>` to `ActionInput` and `TResult` was deleted, an `ActionFinished` reported by a worker of the earlier build was unreadable: a follower of the later build rolled the event back while the leader applied it, so its native history diverged and it restarted, and a replay of the history stopped at the event. A result or progress of a type the build cannot load is still unreadable for an action that takes a result, now checked only for an attempt that is still current.
+
 ## 36.13.0
 
 ### Added

@@ -36,6 +36,11 @@ public sealed record EventPublisherOptions
     /// <summary>Called with the event ID and reason for every event skipped by a leader.json decision.</summary>
     public Action<ulong, string>? OnEventSkipped { get; init; }
 
+    /// <summary>Called once with the event ID and the error when this node meets an event it cannot read (its type or
+    /// data names a type this build cannot load), before it waits for detachment or stops; the events before it are
+    /// applied. Log it: the node may restart before the publisher's error surfaces. Exceptions from it are ignored.</summary>
+    public Action<ulong, Exception>? OnUnreadableEvent { get; init; }
+
     /// <summary>Detects events whose consumption never completes and skips them on every node.</summary>
     public EventPoisonOptions? Poison { get; init; }
 
@@ -390,6 +395,7 @@ public sealed class EventPublisher : IEventPublisher, IAsyncDisposable
                                                                !_lifetime.IsCancellationRequested)
             {
                 // The events before it were consumed: the reader fails only after the records it delivered.
+                ReportUnreadable(unreadable);
                 await StopDetachedAsync(detachment, checked(unreadable.Offset + 1), unreadable.InnerException!)
                     .ConfigureAwait(false);
             }
@@ -400,7 +406,11 @@ public sealed class EventPublisher : IEventPublisher, IAsyncDisposable
         }
         catch (Exception error)
         {
-            if (error is UnreadableEventException unreadable) error = unreadable.InnerException!;
+            if (error is UnreadableEventException unreadable)
+            {
+                ReportUnreadable(unreadable);
+                error = unreadable.InnerException!;
+            }
             // Cancellation caused by an earlier fault (input reader) reports that root cause.
             Fail(error);
             ExceptionDispatchInfo.Throw(Volatile.Read(ref _fault)!);
@@ -447,6 +457,12 @@ public sealed class EventPublisher : IEventPublisher, IAsyncDisposable
         foreach (var pending in _pending.Values) pending.Completion.TrySetException(StoppedWait(stopped));
         await Task.Delay(detachment.DrainTimeout, _options.TimeProvider, _lifetime).ConfigureAwait(false);
         throw stopped;
+    }
+
+    void ReportUnreadable(UnreadableEventException unreadable)
+    {
+        try { _options.OnUnreadableEvent?.Invoke(checked(unreadable.Offset + 1), unreadable.InnerException!); }
+        catch (Exception) { } // only a report: it must not change how consumption stops
     }
 
     static TimeoutException StoppedWait(EventConsumptionStoppedException stopped) =>

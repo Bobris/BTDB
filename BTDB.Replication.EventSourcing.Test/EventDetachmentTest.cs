@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using BTDB.EventStoreLayer;
 using BTDB.KVDBLayer;
 using Xunit;
@@ -17,14 +18,24 @@ public class EventDetachmentTest
         public Type? ToType(string name) => name.Contains(nameof(AddPure)) ? null : _inner.ToType(name);
     }
 
-    static EventPublisher OlderBuild(TestDatabase db, Topics fixture, Task detached, TimeSpan drain) =>
+    static EventPublisher OlderBuild(TestDatabase db, Topics fixture, Task detached, TimeSpan drain,
+        Reports? reports = null) =>
         new(db.Objects, fixture.Data, fixture.Metadata, new Handler().Dispatcher(),
             new()
             {
                 TimeProvider = new FixedTime(), TypeNameMapper = new OlderBuildMapper(),
                 Detachment = new EventDetachmentOptions(cancellation => detached.WaitAsync(cancellation))
-                    { DrainTimeout = drain }
+                    { DrainTimeout = drain },
+                OnUnreadableEvent = reports == null ? null : reports.Add
             }, db.Capture);
+
+    // What OnUnreadableEvent reported, in order.
+    sealed class Reports
+    {
+        readonly ConcurrentQueue<(ulong EventId, Exception Error)> _reported = new();
+        public void Add(ulong eventId, Exception error) => _reported.Enqueue((eventId, error));
+        public (ulong EventId, Exception Error) Single() => Assert.Single(_reported);
+    }
 
     sealed record Topics(MemoryTopic Data, InMemoryVersionedBlob Metadata);
 
@@ -43,8 +54,9 @@ public class EventDetachmentTest
         using var older = await TestDatabase.OpenAsync(canonical);
         var fixture = new Topics(new MemoryTopic("data"), new InMemoryVersionedBlob());
         var detached = new TaskCompletionSource();
+        var reports = new Reports();
         await using var leader = newer.Publisher(fixture.Data, fixture.Metadata, new Handler());
-        var old = OlderBuild(older, fixture, detached.Task, TimeSpan.FromSeconds(1));
+        var old = OlderBuild(older, fixture, detached.Task, TimeSpan.FromSeconds(1), reports);
         await Task.WhenAll(leader.StartAsync(), old.StartAsync());
         await leader.PublishAndWaitAsync(new Add { Amount = 1 });
         await old.WaitForAppliedAsync(1).WaitAsync(Wait);
@@ -68,6 +80,10 @@ public class EventDetachmentTest
         var stopped = await Assert.ThrowsAsync<EventConsumptionStoppedException>(() => old.Completion).WaitAsync(Wait);
         Assert.Equal(2ul, stopped.EventId);
         Assert.IsType<BTDBException>(stopped.InnerException);
+        // Reported once, as soon as it was met, with the error the stop carries.
+        var report = reports.Single();
+        Assert.Equal(2ul, report.EventId);
+        Assert.Same(stopped.InnerException, report.Error);
         await DisposeFaulted(old);
     }
 
@@ -79,16 +95,19 @@ public class EventDetachmentTest
         using var older = await TestDatabase.OpenAsync(canonical);
         var fixture = new Topics(new MemoryTopic("data"), new InMemoryVersionedBlob());
         await using var leader = newer.Publisher(fixture.Data, fixture.Metadata, new Handler());
-        var old = OlderBuild(older, fixture, new TaskCompletionSource().Task, TimeSpan.FromMilliseconds(200));
+        var reports = new Reports();
+        var old = OlderBuild(older, fixture, new TaskCompletionSource().Task, TimeSpan.FromMilliseconds(200), reports);
         await Task.WhenAll(leader.StartAsync(), old.StartAsync());
         await leader.PublishAsync(new AddPure { Amount = 1 });
-        await Assert.ThrowsAsync<BTDBException>(() => old.Completion).WaitAsync(Wait);
+        var error = await Assert.ThrowsAsync<BTDBException>(() => old.Completion).WaitAsync(Wait);
         Assert.Equal(0ul, old.LastAppliedEventId);
+        Assert.Equal((1ul, (Exception)error), reports.Single());
         await DisposeFaulted(old);
     }
 
     // A handler meets data it cannot load, such as a newer build's type in a field declared as object.
-    static EventPublisher UnknownDataAt(int amount, TestDatabase db, Topics fixture, EventDetachmentOptions? detachment) =>
+    static EventPublisher UnknownDataAt(int amount, TestDatabase db, Topics fixture, EventDetachmentOptions? detachment,
+        Reports? reports = null) =>
         new(db.Objects, fixture.Data, fixture.Metadata,
             new Handler
             {
@@ -98,7 +117,11 @@ public class EventDetachmentTest
                         throw new UnreadableEventDataException("The result holds a type this build cannot load.");
                 }
             }.Dispatcher(),
-            new() { TimeProvider = new FixedTime(), Detachment = detachment }, db.Capture);
+            new()
+            {
+                TimeProvider = new FixedTime(), Detachment = detachment,
+                OnUnreadableEvent = reports == null ? null : reports.Add
+            }, db.Capture);
 
     [Fact]
     public async Task UnknownDataStopsConsumptionOfADetachedNodeLikeAnUnreadableEvent()
@@ -109,8 +132,10 @@ public class EventDetachmentTest
         var fixture = new Topics(new MemoryTopic("data"), new InMemoryVersionedBlob());
         var detached = new TaskCompletionSource();
         await using var leader = newer.Publisher(fixture.Data, fixture.Metadata, new Handler());
+        var reports = new Reports();
         var old = UnknownDataAt(2, older, fixture,
-            new EventDetachmentOptions(cancellation => detached.Task.WaitAsync(cancellation)) { DrainTimeout = TimeSpan.FromSeconds(1) });
+            new EventDetachmentOptions(cancellation => detached.Task.WaitAsync(cancellation)) { DrainTimeout = TimeSpan.FromSeconds(1) },
+            reports);
         await Task.WhenAll(leader.StartAsync(), old.StartAsync());
         await leader.PublishAsync(new AddPure { Amount = 1 });
         await leader.PublishAsync(new AddPure { Amount = 2 });
@@ -119,6 +144,7 @@ public class EventDetachmentTest
         var stopped = Assert.IsType<EventConsumptionStoppedException>(applied.InnerException);
         Assert.Equal(2ul, stopped.EventId);
         Assert.IsType<UnreadableEventDataException>(stopped.InnerException);
+        Assert.Equal((2ul, stopped.InnerException!), reports.Single());
         // The event before it is applied; the event's own writes are rolled back.
         Assert.Equal(1ul, old.LastAppliedEventId);
         Assert.Single(older.Read());
@@ -134,10 +160,12 @@ public class EventDetachmentTest
         using var older = await TestDatabase.OpenAsync(canonical);
         var fixture = new Topics(new MemoryTopic("data"), new InMemoryVersionedBlob());
         await using var leader = newer.Publisher(fixture.Data, fixture.Metadata, new Handler());
-        var old = UnknownDataAt(1, older, fixture, null);
+        var reports = new Reports();
+        var old = UnknownDataAt(1, older, fixture, null, reports);
         await Task.WhenAll(leader.StartAsync(), old.StartAsync());
         await leader.PublishAsync(new AddPure { Amount = 1 });
-        await Assert.ThrowsAsync<UnreadableEventDataException>(() => old.Completion).WaitAsync(Wait);
+        var error = await Assert.ThrowsAsync<UnreadableEventDataException>(() => old.Completion).WaitAsync(Wait);
+        Assert.Equal((1ul, (Exception)error), reports.Single());
         Assert.Equal(0ul, old.LastAppliedEventId);
         Assert.Empty(older.Read());
         await DisposeFaulted(old);
