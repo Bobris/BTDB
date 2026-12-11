@@ -5,9 +5,11 @@ namespace BTDB.BackendActions.Testing;
 /// <summary>
 /// An <see cref="IActionContext"/> for unit tests of <c>ExecuteAsync</c>, without a cluster. It records the events
 /// submitted as partial results, resource adjustments and the requested timeout; <see cref="Cancel"/> cancels with a
-/// chosen reason. Test <c>OnFinished</c> and the partial results' handlers through an EventPublisher, like any consume.
+/// chosen reason. When the handler under test reads or publishes through <see cref="Ambient"/>, wrap the call in
+/// <c>using (publisher.StartQuery())</c>. Test <c>OnFinished</c> and the partial results' handlers through an
+/// EventPublisher, like any consume.
 /// </summary>
-public sealed class TestActionContext(QualifiedActionId id = default, ulong attempt = 1, EventPublisher? publisher = null)
+public sealed class TestActionContext(QualifiedActionId id = default, ulong attempt = 1)
     : IActionContext
 {
     readonly CancellationTokenSource _cancel = new();
@@ -21,10 +23,6 @@ public sealed class TestActionContext(QualifiedActionId id = default, ulong atte
     public IReadOnlyList<PureEvent> Partials => _partials;
     public int CpuDelta { get; private set; }
     public TimeSpan? Timeout { get; private set; }
-
-    /// <summary>Needs the publisher passed to the constructor.</summary>
-    public Ambient.Scope StartQuery() => (publisher ?? throw new InvalidOperationException(
-        "Pass a publisher to the TestActionContext to open queries.")).StartQuery();
 
     public ValueTask SubmitPartialAsync(PureEvent ev)
     {

@@ -2,6 +2,24 @@
 
 ## [unreleased]
 
+### Added
+
+- `BTDB.Replication.Node`:
+  - `IBTDBNodeInitializer` (`AddBTDBNodeInitializer<T>()` and delegate overload): startup initializers run in registration order after replay and replication readiness, gating `BTDBNode.IsReady` and `BTDBNode.Ready` (including the 503 HTTP readiness gate and `btdb-node` health check).
+  - `BTDBNode.RunWhileLeaderAsync(Func<EventPublisher, CancellationToken, Task>, CancellationToken)`: waits for readiness and runs a leader callback once per activated leader session without requiring application code to inject `ReplicationLeadership`.
+  - `BTDBNode.WaitForAppliedAsync(ulong, CancellationToken)` (also added to `IEventPublisher` in `BTDB.Replication.EventSourcing`).
+  - `BTDBNodeInfo` and `AddBTDBNode(options, configuration, out BTDBNodeInfo info)` exposing the resolved `ClusterId`, `NodeId`, `IsCluster`, `PeerUrl` and `DataDirectory` before `builder.Build()` (and registering `BTDBNodeInfo` in DI).
+  - `NodeClusterStatusDto` (in `BTDBNodeJsonContext`) and `BTDBNode.GetClusterStatus()`, safe to read even before the node is ready.
+  - Optional `bool allowWhenNotReady = true` parameter on `MapBTDBStorageEndpoints(prefix, allowWhenNotReady)`.
+  - Additional node metrics on `BTDBNodeHosting.MeterName` from `ReplicationStatus`: `btdb.node.restore.attempts`, `btdb.node.restore.failures`, `btdb.node.leader.sessions`, `btdb.node.leader.lost_sessions`, and `btdb.node.replication.failed_steps`.
+- `BTDB.BackendActions` and `BTDB.SourceGenerator`:
+  - `IActionHandler<in TInput>` (for `ActionInput` worker actions returning no result, with `Task ExecuteAsync` and default empty `OnFinished`) with source-generator discovery (`GeneratedAction<TInput>`) and `BackendActions.Register<TInput>(IActionHandler<TInput>)`.
+  - Public `BackendActionsHost.MeterName` (`"BTDB.BackendActions"`) and `btdb.node.instance` / `btdb.node.id` meter tags on `BackendActionsMetrics`.
+
+### Removed
+
+- `BTDB.BackendActions`: removed `IActionContext.StartQuery()` and the `publisher` constructor parameter on `TestActionContext` (`IActionHandler.ExecuteAsync` already runs inside an ambient query scope, so `StartQuery()` was a misleading no-op that did not close the underlying read transaction; use `Ambient.Relation<T>()`, `Ambient.Publish*` and `Ambient.TemporaryCloseTransaction()` directly, or `using (publisher.StartQuery())` around `ExecuteAsync` in unit tests).
+
 ## 36.12.0
 
 ### Added

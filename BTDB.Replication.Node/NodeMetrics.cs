@@ -8,7 +8,7 @@ internal sealed class NodeMetrics : IDisposable
     readonly Meter _meter;
     internal string InstanceId { get; } = Guid.NewGuid().ToString("N");
 
-    public NodeMetrics(IMeterFactory factory, BTDBNode node)
+    public NodeMetrics(IMeterFactory factory, BTDBNode node, ReplicationStatus status)
     {
         _meter = factory.Create(new MeterOptions(BTDBNodeHosting.MeterName)
         {
@@ -27,6 +27,21 @@ internal sealed class NodeMetrics : IDisposable
         _meter.CreateObservableCounter("btdb.node.events.applied",
             () => (long)(node.Publisher?.LastAppliedEventId ?? 0),
             description: "Last event ID applied to this node's database.");
+        _meter.CreateObservableCounter("btdb.node.restore.attempts",
+            () => status.RestoreAttempts,
+            description: "Database restore attempts since this node started, including retries.");
+        _meter.CreateObservableCounter("btdb.node.restore.failures",
+            () => status.RestoreFailures,
+            description: "Retryable database restore failures since this node started.");
+        _meter.CreateObservableCounter("btdb.node.leader.sessions",
+            () => status.LeaderSessions,
+            description: "Leader sessions this node activated.");
+        _meter.CreateObservableCounter("btdb.node.leader.lost_sessions",
+            () => status.LostLeaderSessions,
+            description: "Activated leader sessions that ended while this node kept running.");
+        _meter.CreateObservableCounter("btdb.node.replication.failed_steps",
+            () => status.FailedSteps,
+            description: "Replication steps that failed with I/O or request timeout.");
     }
 
     public void Dispose() => _meter.Dispose();

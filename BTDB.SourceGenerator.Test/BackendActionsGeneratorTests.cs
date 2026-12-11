@@ -149,4 +149,27 @@ public class BackendActionsGeneratorTests : GeneratorTestsBase
             }
             """);
     }
+
+    [Fact]
+    public Task VerifyNoResultActionHandlersAreRegistered()
+    {
+        return VerifySourceGenerator("""
+            using System.Threading.Tasks;
+            using BTDB.BackendActions;
+
+            namespace TestNamespace;
+
+            [BackendAction(Name = "sync", MaxConcurrent = 1)]
+            [RepeatedlyScheduled(5)]
+            public class SyncGroups : ActionInput
+            {
+                public ulong GroupId { get; set; }
+            }
+
+            public sealed class SyncGroupsHandler : IActionHandler<SyncGroups>
+            {
+                public Task ExecuteAsync(SyncGroups input, IActionContext context) => Task.CompletedTask;
+            }
+            """);
+    }
 }

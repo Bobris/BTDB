@@ -63,6 +63,12 @@ public sealed partial class BackendActions
         where TInput : ActionInput<TResult> where TResult : class =>
         Register(handler, GeneratedActions.Metadata<TInput, TResult>() ?? ActionMetadata.Reflect<TInput>());
 
+    /// <summary>Registers a worker action type that returns no result and its handler.</summary>
+    public BackendActions Register<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicParameterlessConstructor)]
+        TInput>(IActionHandler<TInput> handler)
+        where TInput : ActionInput =>
+        Register(handler, GeneratedActions.Metadata<TInput, EmptyActionResult>() ?? ActionMetadata.Reflect<TInput>());
+
     /// <summary>Registers a consume-only action type and its handler; its <see cref="IConsumeActionHandler{TInput}.Consume"/>
     /// runs directly inside the consume when due or enqueued, without a worker round-trip.</summary>
     public BackendActions Register<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicParameterlessConstructor)]
@@ -142,6 +148,43 @@ public sealed partial class BackendActions
             },
             Finished = (input, kind, attempt, result, error) =>
                 handler.OnFinished((TInput)input, new(kind, attempt, (TResult?)result, error)),
+            BeforeStart = before == null ? null : input => before.OnBeforeStart((TInput)input),
+            Schedule = metadata.Schedule,
+            Create = metadata.Schedule == null ? null : metadata.Create,
+            Gate = handler as IScheduledActionGate
+        };
+        if (_byName.ContainsKey(type.Name)) throw new ArgumentException($"Action name {type.Name} is already registered.");
+        _byInput.Add(typeof(TInput), type);
+        _byName.Add(type.Name, type);
+        return this;
+    }
+
+    internal BackendActions Register<TInput>(IActionHandler<TInput> handler, ActionMetadata metadata)
+        where TInput : ActionInput
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        if (_frozen) throw new InvalidOperationException("Register action types before registering events.");
+        if (metadata.Cpu < 0 || metadata.MaxConcurrent < 0 || !Enum.IsDefined(metadata.Priority))
+            throw new ArgumentException($"Invalid limits of action {typeof(TInput).FullName}.");
+        if (metadata.Schedule != null && metadata.Create == null)
+            throw new ArgumentException($"Scheduled action {typeof(TInput).FullName} needs a parameterless constructor.");
+        var before = handler as IActionWithBeforeStart<TInput>;
+        var type = new ActionType
+        {
+            Name = metadata.Name ?? typeof(TInput).FullName!,
+            InputType = typeof(TInput),
+            Cpu = metadata.Cpu,
+            MaxConcurrent = metadata.MaxConcurrent,
+            ConcurrencyGroup = metadata.ConcurrencyGroup,
+            SingleRunningPerTenant = metadata.SingleRunningPerTenant,
+            Priority = metadata.Priority,
+            Execute = async (input, context) =>
+            {
+                await handler.ExecuteAsync((TInput)input, context).ConfigureAwait(false);
+                return (ActionResultKind.Completed, null);
+            },
+            Finished = (input, kind, attempt, result, error) =>
+                handler.OnFinished((TInput)input, new(kind, attempt, (EmptyActionResult?)result, error)),
             BeforeStart = before == null ? null : input => before.OnBeforeStart((TInput)input),
             Schedule = metadata.Schedule,
             Create = metadata.Schedule == null ? null : metadata.Create,

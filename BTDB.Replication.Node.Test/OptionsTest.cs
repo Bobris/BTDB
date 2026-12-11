@@ -80,13 +80,28 @@ public class OptionsTest
             ClusterId = "test",
             ApplicationGeneration = 1,
             Relations = [typeof(INoteTable)]
-        }, builder.Configuration.GetSection("App"));
+        }, builder.Configuration.GetSection("App"), out var info);
+
+        Assert.Equal("test", info.ClusterId);
+        Assert.Equal("pod-0", info.NodeId);
+        Assert.True(info.IsCluster);
+        Assert.Equal("http://127.0.0.1:5999", info.PeerUrl);
+        Assert.Equal(Path.Combine(root.Path, "custom-data"), info.DataDirectory);
 
         using var host = builder.Build();
         var node = host.Services.GetRequiredService<BTDBNode>();
         var storage = host.Services.GetRequiredService<NodeStorage>();
+        Assert.Same(info, host.Services.GetRequiredService<BTDBNodeInfo>());
         Assert.Equal("pod-0", node.NodeId);
         Assert.Equal(Path.Combine(root.Path, "cluster-shared"), storage.Directory);
+
+        using var singleRoot = new TempDirectory();
+        var singleBuilder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { ContentRootPath = singleRoot.Path, DisableDefaults = true });
+        singleBuilder.AddBTDBNode(TestDomain.Options(), null, out var singleInfo);
+        Assert.Equal(BTDBNodeHosting.SingleNode, singleInfo.NodeId);
+        Assert.False(singleInfo.IsCluster);
+        Assert.Null(singleInfo.PeerUrl);
+        Assert.Equal(Path.Combine(singleRoot.Path, "data"), singleInfo.DataDirectory);
     }
 
     [Fact]

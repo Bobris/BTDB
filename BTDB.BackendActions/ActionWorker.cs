@@ -165,12 +165,11 @@ internal sealed class ActionWorker(BackendActions actions, EventPublisher publis
         public CancellationToken Cancellation => _cancel.Token;
         public ActionCancellationReason CancellationReason => (ActionCancellationReason)Volatile.Read(ref _reason);
         internal int CpuDelta => Volatile.Read(ref _cpuDelta);
-        public Ambient.Scope StartQuery() => worker._publisher.StartQuery();
         internal Task Task { get; set; } = Task.CompletedTask;
 
         public ValueTask SubmitPartialAsync(PureEvent ev)
         {
-            using (StartQuery())
+            using (worker._publisher.StartQuery())
                 return Ambient.PublishEventAsync(ev, _cancel.Token);
         }
 
@@ -217,7 +216,7 @@ internal sealed class ActionWorker(BackendActions actions, EventPublisher publis
                 IActionInput input;
                 DateTime queuedAt;
                 ActionType? type;
-                using (StartQuery())
+                using (worker._publisher.StartQuery())
                 {
                     var row = Ambient.Relation<IQueuedActions>().FindByIdOrDefault(id.TenantId, id.ActionId);
                     if (row is not { IsStarted: true } || row.RunAttempts != attempt) return; // superseded meanwhile
@@ -234,7 +233,7 @@ internal sealed class ActionWorker(BackendActions actions, EventPublisher publis
                 try
                 {
                     _cancel.Token.ThrowIfCancellationRequested();
-                    using (StartQuery())
+                    using (worker._publisher.StartQuery())
                     {
                         var (kind, result) = await type.Execute(input, this).ConfigureAwait(false);
                         if (kind == ActionResultKind.Completed)

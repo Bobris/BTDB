@@ -335,6 +335,11 @@ public class ActionHostTest : IAsyncLifetime
     {
         StartHost();
         var host = _host!;
+        Assert.Equal("BTDB.BackendActions", BackendActionsHost.MeterName);
+        Assert.Equal(BackendActionsHost.MeterName, host.Metrics.Meter.Name);
+        var meterTags = host.Metrics.Meter.Tags!.ToDictionary(t => t.Key, t => t.Value?.ToString());
+        Assert.Equal(host.NodeId, meterTags["btdb.node.id"]);
+        Assert.Equal(host.Metrics.InstanceId, meterTags["btdb.node.instance"]);
         var finished = 0L;
         var waiting = new List<int>();
         using var listener = new System.Diagnostics.Metrics.MeterListener();
@@ -528,16 +533,11 @@ public class ActionHostTest : IAsyncLifetime
 
         public async Task<ActionResult<OrderResult>> ExecuteAsync(AmbientProbeInput input, IActionContext context)
         {
-            // Ambient query scope is already open without calling context.StartQuery().
+            // Ambient query scope is already open inside ExecuteAsync.
             Assert.True(Ambient.IsQuery);
             var row = Ambient.Relation<IQueuedActions>().FindByIdOrDefault(context.Id.TenantId, context.Id.ActionId);
             Assert.NotNull(row);
             SeenId = new(row.TenantId, row.ActionId);
-
-            // Re-entrant StartQuery() stays valid and does not close the outer scope.
-            using (context.StartQuery())
-                Assert.True(Ambient.IsQuery);
-            Assert.True(Ambient.IsQuery);
 
             // SubmitPartialAsync refreshes the ambient query snapshot so subsequent reads see the applied event.
             Assert.DoesNotContain("probe-suspend", Ambient.Relation<IBackendActionsStates>().FindByIdOrDefault(0)?.Suspended ?? []);
@@ -562,5 +562,52 @@ public class ActionHostTest : IAsyncLifetime
             FinishedWhen = Ambient.When;
             Finished.TrySetResult(outcome);
         }
+    }
+
+    [Fact]
+    public async Task NoResultActionHandlerCompletesAndAcknowledgesCancellation()
+    {
+        var handler = new FireAndForgetHandler();
+        await _node.DisposeAsync();
+        _node = await Node.StartAsync(_data, _metadata, _time, register: (actions, _) => actions.Register(handler));
+        StartHost();
+
+        var first = await Enqueue(new FireAndForgetInput { Label = "run" });
+        await UntilAsync(() => handler.Outcomes.Count == 1);
+        Assert.Equal((first, ActionOutcomeKind.Completed, (EmptyActionResult?)null),
+            (handler.Outcomes[0].Id, handler.Outcomes[0].Outcome.Kind, handler.Outcomes[0].Outcome.Result));
+        Assert.Equal(["run"], handler.Executed);
+
+        var second = await Enqueue(new FireAndForgetInput { Label = "wait" });
+        await handler.Waiting.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await _node.Query(a => a.CancelAsync(second));
+        await UntilAsync(() => handler.Outcomes.Count == 2);
+        Assert.Equal((second, ActionOutcomeKind.Cancelled), (handler.Outcomes[1].Id, handler.Outcomes[1].Outcome.Kind));
+    }
+
+    public sealed class FireAndForgetInput : ActionInput
+    {
+        public string Label { get; set; } = "";
+    }
+
+    sealed class FireAndForgetHandler : IActionHandler<FireAndForgetInput>
+    {
+        public readonly List<string> Executed = [];
+        public readonly List<(QualifiedActionId Id, ActionOutcome<EmptyActionResult> Outcome)> Outcomes = [];
+        public readonly TaskCompletionSource Waiting = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async Task ExecuteAsync(FireAndForgetInput input, IActionContext context)
+        {
+            Assert.True(Ambient.IsQuery);
+            Executed.Add(input.Label);
+            if (input.Label == "wait")
+            {
+                Waiting.TrySetResult();
+                await Task.Delay(Timeout.Infinite, context.Cancellation);
+            }
+        }
+
+        public void OnFinished(FireAndForgetInput input, ActionOutcome<EmptyActionResult> outcome) =>
+            Outcomes.Add((new(input.TenantId, input.ActionId), outcome));
     }
 }

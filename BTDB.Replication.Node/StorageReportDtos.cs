@@ -47,9 +47,15 @@ public sealed record StorageVersionsDto(bool Supported, StorageVersionGroupDto[]
 public sealed record StorageVersionGroupDto(string Prefix, long Current, long CurrentLength, long Versions, long VersionsLength,
     long Deleted, long DeletedLength);
 
-/// <summary>Source-generated JSON metadata for the node's storage report DTOs, registered automatically by
-/// <see cref="BTDBNodeHosting.AddBTDBNode"/>.</summary>
+/// <summary>Snapshot of this node's replication role, readiness, applied event cursor and cluster membership, safe to
+/// read even while the node is not ready (no storage or peer I/O).</summary>
+public sealed record NodeClusterStatusDto(string NodeId, string Role, bool Ready, string? LeaderNodeId,
+    string[] LiveNodeIds, bool Settling, ulong LastAppliedEventId);
+
+/// <summary>Source-generated JSON metadata for the node's storage report and cluster status DTOs, registered
+/// automatically by <see cref="BTDBNodeHosting.AddBTDBNode"/>.</summary>
 [JsonSourceGenerationOptions(JsonSerializerDefaults.Web)]
 [JsonSerializable(typeof(StorageReportDto))]
 [JsonSerializable(typeof(StorageVersionsDto))]
+[JsonSerializable(typeof(NodeClusterStatusDto))]
 public sealed partial class BTDBNodeJsonContext : JsonSerializerContext;

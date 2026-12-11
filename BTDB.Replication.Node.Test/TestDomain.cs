@@ -83,6 +83,22 @@ public sealed class RemoveNoteHandler : IConsumeActionHandler<RemoveNote>
     public void Consume(RemoveNote input) => Ambient.Relation<INoteTable>().RemoveById(input.NoteId);
 }
 
+public class PingAction : ActionInput
+{
+    public string Message { get; set; } = "";
+}
+
+public sealed class PingActionHandler : IActionHandler<PingAction>
+{
+    public readonly TaskCompletionSource<string> Ran = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public Task ExecuteAsync(PingAction input, IActionContext context)
+    {
+        Ran.TrySetResult(input.Message);
+        return Task.CompletedTask;
+    }
+}
+
 static class TestDomain
 {
     public const ulong Generation = 1;

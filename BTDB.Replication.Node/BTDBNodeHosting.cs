@@ -50,6 +50,14 @@ public static class BTDBNodeHosting
     /// </summary>
     public static TBuilder AddBTDBNode<TBuilder>(this TBuilder builder, BTDBNodeOptions options,
         IConfiguration? configuration = null)
+        where TBuilder : IHostApplicationBuilder =>
+        AddBTDBNode(builder, options, configuration, out _);
+
+    /// <summary>Same as <see cref="AddBTDBNode{TBuilder}(TBuilder, BTDBNodeOptions, IConfiguration?)"/> and also outputs
+    /// the resolved <see cref="BTDBNodeInfo"/> (<c>NodeId</c>, <c>IsCluster</c>, <c>PeerUrl</c>, <c>DataDirectory</c>)
+    /// before the host is built.</summary>
+    public static TBuilder AddBTDBNode<TBuilder>(this TBuilder builder, BTDBNodeOptions options,
+        IConfiguration? configuration, out BTDBNodeInfo nodeInfo)
         where TBuilder : IHostApplicationBuilder
     {
         ArgumentNullException.ThrowIfNull(builder);
@@ -89,17 +97,20 @@ public static class BTDBNodeHosting
         InitializeDomainModules(domainAssemblies, resolvedOptions.Upgrade, explicitRelations);
 
         var contentRoot = builder.Environment.ContentRootPath;
+        var dataDirectory = Path.GetFullPath(resolvedOptions.DataDirectory, contentRoot);
         var storage = NodeStorage.Create(resolvedOptions, contentRoot);
         var nodeId = cluster?.NodeId ?? SingleNode;
         var endpoint = cluster?.PeerUrl ?? SingleNode;
+        nodeInfo = new(resolvedOptions.ClusterId, nodeId, cluster != null, cluster?.PeerUrl, dataDirectory);
         var ownActions = !services.Any(service => service.ServiceType == typeof(BackendActions.BackendActions));
         var settings = new NodeSettings(resolvedOptions.ClusterId, nodeId, endpoint, cluster != null, resolvedOptions.ApplicationGeneration,
             explicitRelations, relationNamespaces, resolvedOptions.Upgrade ?? NoUpgrade, resolvedOptions.Handlers,
-            Path.Combine(Path.GetFullPath(resolvedOptions.DataDirectory, contentRoot), "cache"), storage.Canonical,
+            Path.Combine(dataDirectory, "cache"), storage.Canonical,
             resolvedOptions.FlushToDisk, resolvedOptions.Checkpoints, resolvedOptions.DeletionDelay,
             resolvedOptions.ActionWorkerCpu, resolvedOptions.ConfigureActions, ownActions);
 
         services.TryAddSingleton(TimeProvider.System);
+        services.AddSingleton(nodeInfo);
         services.AddSingleton(storage.Leader);
         services.AddSingleton(storage.EventLog);
         services.AddSingleton(storage.EventMetadata);
@@ -298,15 +309,46 @@ public static class BTDBNodeHosting
         return app;
     }
 
-    /// <summary>Maps the storage report endpoints (<c>GET {prefix}</c> and <c>GET {prefix}/versions</c>), allowed while
-    /// the node is not ready. Returns the route group so the application can attach administrator authorization or
-    /// filters.</summary>
+    /// <summary>Registers a startup initializer that runs after event replay and replication readiness, before
+    /// <see cref="BTDBNode.IsReady"/> becomes true and <see cref="BTDBNode.Ready"/> completes.</summary>
+    public static IServiceCollection AddBTDBNodeInitializer<TInitializer>(this IServiceCollection services)
+        where TInitializer : class, IBTDBNodeInitializer
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        services.AddSingleton<IBTDBNodeInitializer, TInitializer>();
+        return services;
+    }
+
+    /// <summary>Registers a delegate startup initializer that runs after event replay and replication readiness, before
+    /// <see cref="BTDBNode.IsReady"/> becomes true and <see cref="BTDBNode.Ready"/> completes.</summary>
+    public static IServiceCollection AddBTDBNodeInitializer(this IServiceCollection services,
+        Func<BTDBNode, EventPublisher, CancellationToken, Task> initialize)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentNullException.ThrowIfNull(initialize);
+        services.AddSingleton<IBTDBNodeInitializer>(new DelegateNodeInitializer(initialize));
+        return services;
+    }
+
+    sealed class DelegateNodeInitializer(Func<BTDBNode, EventPublisher, CancellationToken, Task> initialize)
+        : IBTDBNodeInitializer
+    {
+        public Task InitializeAsync(BTDBNode node, EventPublisher publisher, CancellationToken cancellation) =>
+            initialize(node, publisher, cancellation);
+    }
+
+    /// <summary>Maps the storage report endpoints (<c>GET {prefix}</c> and <c>GET {prefix}/versions</c>). When
+    /// <paramref name="allowWhenNotReady"/> is true (the default), both routes stay reachable while the node is not
+    /// ready; pass <c>false</c> when authorization on the returned group reads from the database (so requests receive
+    /// <c>503 Service Unavailable</c> until ready). Returns the route group so the application can attach administrator
+    /// authorization or filters.</summary>
     public static RouteGroupBuilder MapBTDBStorageEndpoints(this IEndpointRouteBuilder endpoints,
-        string prefix = "/storage")
+        string prefix = "/storage", bool allowWhenNotReady = true)
     {
         ArgumentNullException.ThrowIfNull(endpoints);
         ArgumentException.ThrowIfNullOrWhiteSpace(prefix);
-        var group = endpoints.MapGroup(prefix).AllowWhenNotReady();
+        var group = endpoints.MapGroup(prefix);
+        if (allowWhenNotReady) group.AllowWhenNotReady();
         group.MapGet("", (NodeStorageReport report, CancellationToken cancellation) => report.ReadAsync(cancellation));
         group.MapGet("/versions", (NodeStorageReport report, CancellationToken cancellation) => report.ReadVersionsAsync(cancellation));
         return group;

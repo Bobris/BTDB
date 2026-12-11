@@ -172,14 +172,17 @@ public class SingleNodeTest
             }
         });
         var slowPublishTask = publisher.PublishAndWaitAsync(new NoteAdded { Text = "via-interface" });
+        var waitAppliedBeforeStartup = publisher.WaitForAppliedAsync(1);
 
         await host.StartAsync();
         try
         {
             var slowId = await slowPathTask.WaitAsync(TestNode.Timeout);
             var interfaceResult = await slowPublishTask.WaitAsync(TestNode.Timeout);
+            await waitAppliedBeforeStartup.WaitAsync(TestNode.Timeout);
             Assert.True(node.IsReady);
             Assert.Same(node.Publisher, await node.WaitUntilReadyAsync());
+            await node.WaitForAppliedAsync(node.Publisher!.LastAppliedEventId);
 
             // Fast path: StartQueryAsync completes synchronously once Ready completed.
             var fastAwaitable = node.StartQueryAsync();
@@ -233,5 +236,92 @@ public class SingleNodeTest
         var applied = measurements[(instance, "btdb.node.events.applied")];
         Assert.True(applied.Value >= 1);
         Assert.Equal(BTDBNodeHosting.SingleNode, applied.NodeId);
+        Assert.True(measurements[(instance, "btdb.node.restore.attempts")].Value >= 1);
+        Assert.Equal(0L, measurements[(instance, "btdb.node.restore.failures")].Value);
+        Assert.True(measurements[(instance, "btdb.node.leader.sessions")].Value >= 1);
+        Assert.Equal(0L, measurements[(instance, "btdb.node.leader.lost_sessions")].Value);
+        Assert.Equal(0L, measurements[(instance, "btdb.node.replication.failed_steps")].Value);
+    }
+
+    [Fact]
+    public async Task NoResultActionHandlerRunsWithoutManualRegistration()
+    {
+        using var root = new TempDirectory();
+        await using var node = await TestNode.StartAsync(root.Path, TestDomain.Options());
+        var actions = node.Services.GetRequiredService<BackendActions.BackendActions>();
+        using (await node.Node.StartQueryAsync())
+            await actions.EnqueueAsync(new PingAction { Message = "pong" });
+        Assert.Equal("pong", await node.Services.GetRequiredService<PingActionHandler>().Ran.Task.WaitAsync(TestNode.Timeout));
+    }
+
+    [Fact]
+    public async Task InitializersRunInOrderAndGateReadiness()
+    {
+        using var root = new TempDirectory();
+        var order = new List<string>();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var builder = Microsoft.Extensions.Hosting.Host.CreateApplicationBuilder(new Microsoft.Extensions.Hosting.HostApplicationBuilderSettings
+        {
+            ContentRootPath = root.Path, DisableDefaults = true
+        });
+        builder.AddBTDBNode(TestDomain.Options());
+        builder.Services.AddBTDBNodeInitializer(async (node, publisher, cancellation) =>
+        {
+            order.Add("first");
+            Assert.False(node.IsReady);
+            entered.TrySetResult();
+            await release.Task.WaitAsync(cancellation);
+            await publisher.PublishAndWaitAsync(new NoteAdded { Text = "seeded" }, cancellation);
+        });
+        builder.Services.AddBTDBNodeInitializer((node, _, _) =>
+        {
+            order.Add("second");
+            Assert.False(node.IsReady);
+            return Task.CompletedTask;
+        });
+        using var host = builder.Build();
+        var node = host.Services.GetRequiredService<BTDBNode>();
+        await host.StartAsync();
+        try
+        {
+            await entered.Task.WaitAsync(TestNode.Timeout);
+            Assert.False(node.IsReady);
+            Assert.False(node.Ready.IsCompleted);
+
+            release.SetResult();
+            await node.WaitUntilReadyAsync().WaitAsync(TestNode.Timeout);
+            Assert.True(node.IsReady);
+            Assert.Equal(["first", "second"], order);
+            using (await node.StartQueryAsync())
+                Assert.Contains(Ambient.Relation<INoteTable>(), n => n.Text == "seeded");
+        }
+        finally
+        {
+            await host.StopAsync();
+        }
+    }
+
+    [Fact]
+    public async Task RunWhileLeaderAsyncRunsAfterReadyAndStopsCleanlyWithNode()
+    {
+        using var root = new TempDirectory();
+        await using var node = await TestNode.StartAsync(root.Path, TestDomain.Options());
+        var seeded = new TaskCompletionSource<ulong>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var stop = new CancellationTokenSource();
+        var leaderTask = node.Node.RunWhileLeaderAsync(async (publisher, leader) =>
+        {
+            var result = await publisher.PublishAndWaitAsync(new NoteAdded { Text = "from-leader" }, leader);
+            seeded.TrySetResult(result.Id);
+            try { await Task.Delay(Timeout.Infinite, leader); }
+            catch (OperationCanceledException) { cancelled.TrySetResult(); throw; }
+        }, stop.Token);
+
+        var id = await seeded.Task.WaitAsync(TestNode.Timeout);
+        Assert.Equal("from-leader", await node.FindNoteAsync(id));
+        await stop.CancelAsync();
+        await cancelled.Task.WaitAsync(TestNode.Timeout);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => leaderTask.WaitAsync(TestNode.Timeout));
     }
 }

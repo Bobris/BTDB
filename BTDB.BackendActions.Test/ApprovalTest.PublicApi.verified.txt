@@ -179,6 +179,7 @@ public sealed class BTDB.BackendActions.BackendActions
   property Action<QualifiedActionId, ActionOutcomeKind, Exception>? OnFinishedFailed { get; set; }
   property Action<string, Exception>? OnScheduledStartFailed { get; set; }
   method BackendActions Register<TInput, TResult>(IActionHandler<TInput, TResult> handler)
+  method BackendActions Register<TInput>(IActionHandler<TInput> handler)
   method BackendActions Register<TInput>(IConsumeActionHandler<TInput> handler)
   method void RegisterEvents(EventDispatcher dispatcher)
   method BackendActions RegisterGenerated(Func<Type, object>? handlers = null, Func<Type, bool>? include = null)
@@ -193,6 +194,7 @@ public sealed class BTDB.BackendActions.BackendActions
 public sealed class BTDB.BackendActions.BackendActionsHost
   ctor(BackendActions actions, EventPublisher publisher, ReplicationLeadership leadership, ReplicationLeaderChannel channel, BackendActionsOptions options)
   method Task<ActionsOverview> GetOverviewAsync(CancellationToken cancellation = default)
+  const field string MeterName
   property string NodeId { get; }
   method Task RunAsync(CancellationToken stopping)
 public sealed class BTDB.BackendActions.BackendActionsOptions
@@ -241,6 +243,8 @@ public abstract class BTDB.BackendActions.GeneratedAction
   property Func<object>? CreateHandler { get; }
   property Type HandlerType { get; }
   property Type InputType { get; }
+public sealed class BTDB.BackendActions.GeneratedAction<TInput> : GeneratedAction
+  ctor(Type handlerType, string? name, int cpu, int maxConcurrent, string? concurrencyGroup, bool singleRunningPerTenant, ActionPriority priority, ActionScheduleAttribute? schedule, Func<TInput>? createInput, Func<object>? createHandler, Func<IServiceProvider, object>? createFromServices = null)
 public sealed class BTDB.BackendActions.GeneratedAction<TInput, TResult> : GeneratedAction
   ctor(Type handlerType, string? name, int cpu, int maxConcurrent, string? concurrencyGroup, bool singleRunningPerTenant, ActionPriority priority, ActionScheduleAttribute? schedule, Func<TInput>? createInput, Func<object>? createHandler, Func<IServiceProvider, object>? createFromServices = null)
 public static class BTDB.BackendActions.GeneratedActions
@@ -257,8 +261,10 @@ public interface BTDB.BackendActions.IActionContext
   property CancellationToken Cancellation { get; }
   property ActionCancellationReason CancellationReason { get; }
   property QualifiedActionId Id { get; }
-  method Ambient.Scope StartQuery()
   method ValueTask SubmitPartialAsync(PureEvent ev)
+public interface BTDB.BackendActions.IActionHandler<TInput>
+  method Task ExecuteAsync(TInput input, IActionContext context)
+  method void OnFinished(TInput input, ActionOutcome<EmptyActionResult> outcome)
 public interface BTDB.BackendActions.IActionHandler<TInput, TResult>
   method Task<ActionResult<TResult>> ExecuteAsync(TInput input, IActionContext context)
   method void OnFinished(TInput input, ActionOutcome<TResult> outcome)
@@ -384,7 +390,7 @@ public class BTDB.BackendActions.StartedAction
   property string WorkerNode { get; set; }
   property Guid WorkerSession { get; set; }
 public sealed class BTDB.BackendActions.Testing.TestActionContext : IActionContext
-  ctor(QualifiedActionId id = default, ulong attempt = 1, EventPublisher? publisher = null)
+  ctor(QualifiedActionId id = default, ulong attempt = 1)
   method void AdjustResources(int cpuDelta)
   property ulong Attempt { get; }
   method void Cancel(ActionCancellationReason reason = Cancelled)
@@ -394,7 +400,6 @@ public sealed class BTDB.BackendActions.Testing.TestActionContext : IActionConte
   property int CpuDelta { get; }
   property QualifiedActionId Id { get; }
   property IReadOnlyList<PureEvent> Partials { get; }
-  method Ambient.Scope StartQuery()
   method ValueTask SubmitPartialAsync(PureEvent ev)
   property TimeSpan? Timeout { get; }
 public sealed class BTDB.BackendActions.WorkerOverview : IEquatable<WorkerOverview>

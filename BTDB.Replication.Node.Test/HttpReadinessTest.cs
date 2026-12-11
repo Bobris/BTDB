@@ -36,11 +36,13 @@ public class HttpReadinessTest
         app.UseBTDBNode("/internal");
         app.MapBTDBHealthChecks();
         app.MapBTDBStorageEndpoints("/api/storage");
+        app.MapBTDBStorageEndpoints("/api/protected-storage", allowWhenNotReady: false);
         app.MapHealthChecks("/health/manual-live", new HealthCheckOptions { Predicate = _ => false });
         app.MapGet("/api/ping", () => "pong");
         app.MapGet("/api/notes", () => Ambient.Relation<INoteTable>().Count).WithBTDBQuery();
         app.MapGet("/api/query-allowed", () => Ambient.Relation<INoteTable>().Count).WithBTDBQuery().AllowWhenNotReady();
         app.MapGet("/api/status", (BTDBNode node) => node.IsReady ? "ready" : "not-ready").AllowWhenNotReady();
+        app.MapGet("/api/cluster", (BTDBNode node) => node.GetClusterStatus()).AllowWhenNotReady();
         app.MapGet("/internal/ping", () => "peer-pong");
 
         await app.StartAsync();
@@ -73,6 +75,19 @@ public class HttpReadinessTest
             var versions = await versionsResponse.Content.ReadFromJsonAsync(BTDBNodeJsonContext.Default.StorageVersionsDto);
             Assert.NotNull(versions);
             Assert.False(versions.Supported);
+
+            // Storage endpoints mapped with allowWhenNotReady: false stay behind the 503 readiness gate.
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, (await client.GetAsync("/api/protected-storage")).StatusCode);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, (await client.GetAsync("/api/protected-storage/versions")).StatusCode);
+
+            // Cluster status works safely even while not ready and serializes through BTDBNodeJsonContext.
+            var clusterStatus = await client.GetFromJsonAsync("/api/cluster", BTDBNodeJsonContext.Default.NodeClusterStatusDto);
+            Assert.NotNull(clusterStatus);
+            Assert.Equal("node-1", clusterStatus.NodeId);
+            Assert.False(clusterStatus.Ready);
+            Assert.True(clusterStatus.Settling);
+            Assert.Empty(clusterStatus.LiveNodeIds);
+            Assert.Equal(0ul, clusterStatus.LastAppliedEventId);
 
             using var proxied = new HttpRequestMessage(HttpMethod.Post, "/_btdb/replication");
             proxied.Headers.Add("X-Forwarded-For", "203.0.113.9");
@@ -115,7 +130,9 @@ public class HttpReadinessTest
         app.UseBTDBNode("/internal");
         app.MapBTDBHealthChecks();
         app.MapBTDBStorageEndpoints("/api/storage");
+        app.MapBTDBStorageEndpoints("/api/protected-storage", allowWhenNotReady: false);
         app.MapGet("/api/ping", () => "pong");
+        app.MapGet("/api/cluster", (BTDBNode node) => node.GetClusterStatus());
         app.MapGet("/internal/ping", () => "peer-pong");
         var notes = app.MapGroup("/api/notes").WithBTDBQuery();
         notes.MapPost("", async (string text, CancellationToken cancellation) =>
@@ -140,11 +157,65 @@ public class HttpReadinessTest
             var storage = await client.GetFromJsonAsync("/api/storage", BTDBNodeJsonContext.Default.StorageReportDto);
             Assert.NotNull(storage);
             Assert.Equal(BTDBNodeHosting.SingleNode, storage.Node);
+            Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/protected-storage")).StatusCode);
 
             var post = await client.PostAsync("/api/notes?text=hello", null);
             Assert.Equal(HttpStatusCode.OK, post.StatusCode);
             var id = await post.Content.ReadFromJsonAsync<ulong>();
             Assert.Equal("hello", await client.GetStringAsync($"/api/notes/{id}"));
+
+            var clusterStatus = await client.GetFromJsonAsync("/api/cluster", BTDBNodeJsonContext.Default.NodeClusterStatusDto);
+            Assert.NotNull(clusterStatus);
+            Assert.Equal(BTDBNodeHosting.SingleNode, clusterStatus.NodeId);
+            Assert.Equal(ReplicationNodeRole.Leader.ToString(), clusterStatus.Role);
+            Assert.True(clusterStatus.Ready);
+            Assert.Equal(BTDBNodeHosting.SingleNode, clusterStatus.LeaderNodeId);
+            Assert.Equal([BTDBNodeHosting.SingleNode], clusterStatus.LiveNodeIds);
+            Assert.True(clusterStatus.LastAppliedEventId >= 1);
+        }
+        finally
+        {
+            await app.StopAsync();
+            await app.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task HttpGateReturns503UntilInitializersComplete()
+    {
+        using var root = new TempDirectory();
+        var url = TestNode.FreeLoopbackUrl();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { ContentRootPath = root.Path });
+        builder.Logging.ClearProviders();
+        builder.WebHost.UseUrls(url);
+        builder.AddBTDBNode(TestDomain.Options());
+        builder.Services.AddBTDBNodeInitializer(async (_, publisher, cancellation) =>
+        {
+            entered.TrySetResult();
+            await release.Task.WaitAsync(cancellation);
+            await publisher.PublishAndWaitAsync(new NoteAdded { Text = "initialized" }, cancellation);
+        });
+        var app = builder.Build();
+        app.UseBTDBNode();
+        app.MapBTDBHealthChecks();
+        app.MapGet("/api/notes", () => Ambient.Relation<INoteTable>().Select(n => n.Text).ToArray()).WithBTDBQuery();
+
+        await app.StartAsync();
+        try
+        {
+            await entered.Task.WaitAsync(TestNode.Timeout);
+            using var client = new HttpClient { BaseAddress = new(url) };
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, (await client.GetAsync("/api/notes")).StatusCode);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, (await client.GetAsync("/health/ready")).StatusCode);
+
+            release.SetResult();
+            await app.Services.GetRequiredService<BTDBNode>().WaitUntilReadyAsync().WaitAsync(TestNode.Timeout);
+            Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health/ready")).StatusCode);
+            var notes = await client.GetFromJsonAsync<string[]>("/api/notes");
+            Assert.NotNull(notes);
+            Assert.Equal(["initialized"], notes);
         }
         finally
         {

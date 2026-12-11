@@ -37,4 +37,6 @@ public interface IEventPublisher
     ValueTask PublishAsync(PureEvent ev, CancellationToken cancellation = default);
     Task<TResult> PublishAndWaitAsync<TResult>(EventWithResult<TResult> ev, CancellationToken cancellation = default)
         where TResult : class;
+    /// <summary>Completes once this node's database made <paramref name="eventId"/> visible.</summary>
+    Task WaitForAppliedAsync(ulong eventId, CancellationToken cancellation = default);
 }

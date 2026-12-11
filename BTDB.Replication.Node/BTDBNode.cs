@@ -48,7 +48,7 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
     LeaderTrlProgress? _progress;
     EventPublisher? _publisher;
     Task? _application;
-    int _started, _checking, _actionsRegistered;
+    int _started, _checking, _actionsRegistered, _initialized;
     bool _schemaReady;
 
     internal BTDBNode(NodeSettings settings, IServiceProvider services, ReplicationStatus status, TimeProvider time,
@@ -87,9 +87,11 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
     /// <summary>The running publisher, null until startup replay finishes.</summary>
     public EventPublisher? Publisher => Volatile.Read(ref _publisher);
 
-    /// <summary>True once startup replay is visible and replication is ready (not restoring, activating, detached,
-    /// restarting or stopping). HTTP requests that need the database answer 503 while false.</summary>
-    public bool IsReady => Publisher is { Completion.IsCompleted: false } && _status.Current.Ready &&
+    /// <summary>True once startup replay, replication readiness and all <see cref="IBTDBNodeInitializer"/>s have
+    /// completed and the node is currently ready (not restoring, activating, detached, restarting or stopping). HTTP
+    /// requests that need the database answer 503 while false.</summary>
+    public bool IsReady => Volatile.Read(ref _initialized) != 0 &&
+                           Publisher is { Completion.IsCompleted: false } && _status.Current.Ready &&
                            !_stopping.IsCancellationRequested;
 
     /// <summary>Waits until <see cref="IsReady"/> is currently true (returns immediately if ready, or awaits startup
@@ -179,6 +181,50 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
     {
         var publisher = await Ready.WaitAsync(cancellation).ConfigureAwait(false);
         return await publisher.PublishAndWaitAsync(ev, cancellation).ConfigureAwait(false);
+    }
+
+    /// <summary>Completes once this node's database made <paramref name="eventId"/> visible, awaiting
+    /// <see cref="Ready"/> first while the node is starting.</summary>
+    public Task WaitForAppliedAsync(ulong eventId, CancellationToken cancellation = default) =>
+        _ready.Task.IsCompletedSuccessfully
+            ? _ready.Task.Result.WaitForAppliedAsync(eventId, cancellation)
+            : WaitForAppliedWhenReadyAsync(eventId, cancellation);
+
+    async Task WaitForAppliedWhenReadyAsync(ulong eventId, CancellationToken cancellation)
+    {
+        var publisher = await Ready.WaitAsync(cancellation).ConfigureAwait(false);
+        await publisher.WaitForAppliedAsync(eventId, cancellation).ConfigureAwait(false);
+    }
+
+    /// <summary>Waits until this node is ready, then runs <paramref name="action"/> once per activated local leader
+    /// session until <paramref name="cancellation"/> is cancelled or the node stops. Cancels the callback's token on
+    /// fencing, lease expiry, handoff or shutdown. Normal callback completion waits for the next leader session;
+    /// callback failure faults the returned task.</summary>
+    public async Task RunWhileLeaderAsync(Func<EventPublisher, CancellationToken, Task> action,
+        CancellationToken cancellation = default)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        EventPublisher publisher;
+        try { publisher = await Ready.WaitAsync(cancellation).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (!cancellation.IsCancellationRequested && _stopping.IsCancellationRequested)
+        {
+            return;
+        }
+        var leadership = _services.GetRequiredService<ReplicationLeadership>();
+        await leadership.RunWhileLeaderAsync(leader => action(publisher, leader), cancellation).ConfigureAwait(false);
+    }
+
+    /// <summary>Snapshot of this node's role, readiness, applied event cursor and cluster membership. Performs no I/O
+    /// and works even while the node is starting or not ready.</summary>
+    public NodeClusterStatusDto GetClusterStatus()
+    {
+        if (Publisher is { } publisher)
+        {
+            var cluster = publisher.Cluster;
+            return new(NodeId, Role.ToString(), IsReady, cluster.LeaderNodeId, [.. cluster.LiveNodeIds],
+                cluster.Settling, publisher.LastAppliedEventId);
+        }
+        return new(NodeId, Role.ToString(), IsReady, null, [], true, 0);
     }
 
     public async ValueTask<IReadOnlyList<ActivationDatabase>> RestoreAsync(CancellationToken cancellation)
@@ -355,6 +401,15 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
                     return;
                 }
             }
+            foreach (var initializer in _services.GetServices<IBTDBNodeInitializer>())
+                await initializer.InitializeAsync(this, publisher, _stopping.Token);
+            if (publisher.Completion.IsCompleted)
+            {
+                await publisher.Completion;
+                _ready.TrySetCanceled();
+                return;
+            }
+            Volatile.Write(ref _initialized, 1);
             _ready.TrySetResult(publisher);
             _logger.LogInformation("Application started at event {EventId}", publisher.LastAppliedEventId);
             await publisher.Completion;
@@ -470,6 +525,19 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
         _cache.Dispose();
         if (Canonical is IDisposable canonical) canonical.Dispose();
     }
+}
+
+/// <summary>
+/// Runs once on node startup after the event publisher has replayed history and replication is ready, before
+/// <see cref="BTDBNode.IsReady"/> becomes true and <see cref="BTDBNode.Ready"/> completes. Use this for startup
+/// bootstrap or cleanup events (for example seeding initial records or expiring stale connections of this node) that
+/// must finish before HTTP requests or background services use the node. Use the supplied <c>publisher</c> directly
+/// (do not await <see cref="BTDBNode.Ready"/> or <see cref="BTDBNode.WaitUntilReadyAsync"/> inside an initializer,
+/// which would deadlock).
+/// </summary>
+public interface IBTDBNodeInitializer
+{
+    Task InitializeAsync(BTDBNode node, EventPublisher publisher, CancellationToken cancellation);
 }
 
 /// <summary>What <see cref="BTDBNodeHosting.AddBTDBNode"/> resolved from <see cref="BTDBNodeOptions"/>.</summary>

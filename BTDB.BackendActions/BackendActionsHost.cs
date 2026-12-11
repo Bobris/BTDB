@@ -11,6 +11,9 @@ namespace BTDB.BackendActions;
 /// </summary>
 public sealed class BackendActionsHost
 {
+    /// <summary>The <see cref="System.Diagnostics.Metrics.Meter"/> name for backend actions metrics.</summary>
+    public const string MeterName = "BTDB.BackendActions";
+
     readonly BackendActions _actions;
     readonly EventPublisher _publisher;
     readonly IBackendActionsCluster _cluster;
@@ -39,7 +42,7 @@ public sealed class BackendActionsHost
         ArgumentOutOfRangeException.ThrowIfNegative(options.WorkerCpu);
         if (options.PollTimeout <= TimeSpan.Zero || options.PollTimeout >= options.Planner.WorkerTimeout)
             throw new ArgumentException("The poll timeout must be positive and below the worker timeout.");
-        Metrics = new(() => Coordinator?.Overview());
+        Metrics = new(NodeId, () => Coordinator?.Overview());
         Worker = new(actions, publisher, cluster, options, NodeId, _generation, Metrics);
     }
 

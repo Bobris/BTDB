@@ -10,8 +10,16 @@ using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 namespace BTDB.SourceGenerator;
 
+enum BackendActionKind
+{
+    WithResult,
+    NoResult,
+    ConsumeOnly
+}
+
 /// One input a handler handles, with the values registration otherwise reads from the input's attributes.
 record BackendActionInfo(
+    BackendActionKind Kind,
     string InputType,
     string? ResultType,
     string? Name,
@@ -30,9 +38,10 @@ record BackendActionHandlerInfo(
     string? CreateFromServices,
     EquatableArray<BackendActionInfo> Actions);
 
-/// Registers every concrete class implementing BTDB.BackendActions.IActionHandler&lt;TInput, TResult&gt; or
-/// BTDB.BackendActions.IConsumeActionHandler&lt;TInput&gt; in a module initializer, with its inputs' [BackendAction]
-/// and schedule values and an AOT-safe DI factory, so BackendActions.RegisterGenerated needs no reflection.
+/// Registers every concrete class implementing BTDB.BackendActions.IActionHandler&lt;TInput, TResult&gt;,
+/// BTDB.BackendActions.IActionHandler&lt;TInput&gt; or BTDB.BackendActions.IConsumeActionHandler&lt;TInput&gt; in a
+/// module initializer, with its inputs' [BackendAction] and schedule values and an AOT-safe DI factory, so
+/// BackendActions.RegisterGenerated needs no reflection.
 static class BackendActionsGeneration
 {
     const string Namespace = "BTDB.BackendActions";
@@ -65,7 +74,11 @@ static class BackendActionsGeneration
         var actions = handler.AllInterfaces
             .Where(i => IsActionHandler(i) || IsConsumeActionHandler(i))
             .Where(i => !ImplementedByRegisteredBase(handler, i))
-            .Select(i => Action((INamedTypeSymbol)i.TypeArguments[0], i.Arity == 2 ? i.TypeArguments[1] : null))
+            .Select(i => Action(
+                IsConsumeActionHandler(i) ? BackendActionKind.ConsumeOnly
+                : i.Arity == 2 ? BackendActionKind.WithResult : BackendActionKind.NoResult,
+                (INamedTypeSymbol)i.TypeArguments[0],
+                i.Arity == 2 ? i.TypeArguments[1] : null))
             .ToArray();
         if (actions.Length == 0) return null;
         var name = handler.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
@@ -76,7 +89,7 @@ static class BackendActionsGeneration
 
     static bool IsActionHandler(INamedTypeSymbol type) => type is
     {
-        Name: "IActionHandler", Arity: 2, ContainingNamespace: var ns
+        Name: "IActionHandler", Arity: 1 or 2, ContainingNamespace: var ns
     } && ns.ToDisplayString() == Namespace;
 
     static bool IsConsumeActionHandler(INamedTypeSymbol type) => type is
@@ -174,7 +187,7 @@ static class BackendActionsGeneration
         return "static sp => new " + handlerName + "(" + string.Join(", ", args) + ")";
     }
 
-    static BackendActionInfo Action(INamedTypeSymbol input, ITypeSymbol? result)
+    static BackendActionInfo Action(BackendActionKind kind, INamedTypeSymbol input, ITypeSymbol? result)
     {
         string? name = null, group = null, schedule = null;
         int cpu = 100, maxConcurrent = 0;
@@ -199,7 +212,7 @@ static class BackendActionsGeneration
             else if (IsSchedule(attributeClass))
                 schedule = Construct(attribute);
         }
-        return new(input.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
+        return new(kind, input.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
             result?.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat), name, cpu, maxConcurrent, group, single,
             priority, schedule, HasDefaultConstructor(input));
     }
@@ -242,8 +255,11 @@ static class BackendActionsGeneration
         var factoryExpr = sharedFactory ? "createFromServices" : handler.CreateFromServices ?? "null";
         foreach (var action in handler.Actions)
         {
-            if (action.ResultType == null)
+            if (action.Kind == BackendActionKind.ConsumeOnly)
                 code.Append("        global::BTDB.BackendActions.GeneratedActions.Add(new global::BTDB.BackendActions.GeneratedConsumeAction<")
+                    .Append(action.InputType).Append(">(\n");
+            else if (action.Kind == BackendActionKind.NoResult)
+                code.Append("        global::BTDB.BackendActions.GeneratedActions.Add(new global::BTDB.BackendActions.GeneratedAction<")
                     .Append(action.InputType).Append(">(\n");
             else
                 code.Append("        global::BTDB.BackendActions.GeneratedActions.Add(new global::BTDB.BackendActions.GeneratedAction<")

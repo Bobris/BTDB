@@ -79,6 +79,21 @@ public sealed class GeneratedAction<TInput, TResult>(Type handlerType, string? n
 }
 
 [EditorBrowsable(EditorBrowsableState.Never)]
+public sealed class GeneratedAction<TInput>(Type handlerType, string? name, int cpu, int maxConcurrent,
+    string? concurrencyGroup, bool singleRunningPerTenant, ActionPriority priority, ActionScheduleAttribute? schedule,
+    Func<TInput>? createInput, Func<object>? createHandler, Func<IServiceProvider, object>? createFromServices = null)
+    : GeneratedAction(handlerType, typeof(TInput), createHandler, createFromServices)
+    where TInput : ActionInput
+{
+    internal override ActionMetadata Metadata { get; } = new(name, cpu, maxConcurrent, concurrencyGroup,
+        singleRunningPerTenant, priority, schedule, createInput == null ? null : () => createInput());
+
+    internal override void RegisterTo(BackendActions actions, Func<Type, object>? handlers,
+        Dictionary<Type, object> instances) =>
+        actions.Register((IActionHandler<TInput>)ResolveHandler(handlers, instances), Metadata);
+}
+
+[EditorBrowsable(EditorBrowsableState.Never)]
 public sealed class GeneratedConsumeAction<TInput>(Type handlerType, string? name, int cpu, int maxConcurrent,
     string? concurrencyGroup, bool singleRunningPerTenant, ActionPriority priority, ActionScheduleAttribute? schedule,
     Func<TInput>? createInput, Func<object>? createHandler, Func<IServiceProvider, object>? createFromServices = null)

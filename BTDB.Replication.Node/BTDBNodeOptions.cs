@@ -130,3 +130,8 @@ public sealed class NodeAzureOptions
     /// container.</summary>
     public string KeyVaultKey { get; set; } = "";
 }
+
+/// <summary>Identity and deployment mode resolved by <see cref="BTDBNodeHosting.AddBTDBNode"/>, available before the
+/// host is built (for example for telemetry resource attributes or configuration validation).</summary>
+public sealed record BTDBNodeInfo(string ClusterId, string NodeId, bool IsCluster, string? PeerUrl,
+    string DataDirectory);

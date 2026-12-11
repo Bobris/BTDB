@@ -3,14 +3,14 @@ using System.Diagnostics.Metrics;
 namespace BTDB.BackendActions;
 
 /// <summary>
-/// Instruments of meter <c>BTDB.BackendActions</c>, one meter per host. Every node counts its worker's attempts; only
-/// the node whose coordinator runs reports the queue gauges, so a sum across nodes is the cluster's. Instruments carry
-/// no node or action labels.
+/// Instruments of meter <see cref="BackendActionsHost.MeterName"/>, one meter per host, tagged with
+/// <c>btdb.node.instance</c> and <c>btdb.node.id</c>. Every node counts its worker's attempts; only the node whose
+/// coordinator runs reports the queue gauges, so a sum across nodes is the cluster's.
 /// </summary>
 internal sealed class BackendActionsMetrics : IDisposable
 {
-    internal const string MeterName = "BTDB.BackendActions";
-    internal Meter Meter { get; } = new(MeterName);
+    internal string InstanceId { get; } = Guid.NewGuid().ToString("N");
+    internal Meter Meter { get; }
     readonly Counter<long> _started;
     readonly Counter<long> _finished;
     readonly Histogram<double> _startDelay;
@@ -18,8 +18,16 @@ internal sealed class BackendActionsMetrics : IDisposable
     readonly Counter<long> _exchangeFailures;
     readonly Counter<long> _coordinatorRejections;
 
-    internal BackendActionsMetrics(Func<ActionsOverview?> overview)
+    internal BackendActionsMetrics(string nodeId, Func<ActionsOverview?> overview)
     {
+        Meter = new(new MeterOptions(BackendActionsHost.MeterName)
+        {
+            Tags =
+            [
+                new("btdb.node.instance", InstanceId),
+                new("btdb.node.id", nodeId)
+            ]
+        });
         _started = Meter.CreateCounter<long>("btdb.backend_actions.attempts.started", description:
             "Attempts this node's worker started.");
         _finished = Meter.CreateCounter<long>("btdb.backend_actions.attempts.finished", description:

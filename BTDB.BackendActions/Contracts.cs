@@ -118,10 +118,6 @@ public interface IActionContext
     /// returned result still completes it.</summary>
     CancellationToken Cancellation { get; }
     ActionCancellationReason CancellationReason { get; }
-    /// <summary>Opens a read-only snapshot of the worker's database; it already contains the event that started this
-    /// attempt. <c>ExecuteAsync</c> already runs inside a query scope, so this is a re-entrant no-op there and is only
-    /// needed after <see cref="ExecutionContext.SuppressFlow"/> or in unit tests with <c>TestActionContext</c>.</summary>
-    Replication.EventSourcing.Ambient.Scope StartQuery();
     /// <summary>Publishes the application's own event and returns after this node consumed it, so parts keep their
     /// order and a slow consumer slows the action down. The application's handler consumes it; nothing else happens,
     /// so put <see cref="Id"/> and <see cref="Attempt"/> in the event to tell parts of a superseded attempt apart.
@@ -271,6 +267,22 @@ public interface IActionHandler<in TInput, TResult> where TInput : ActionInput<T
     /// <summary>Runs inside the consume of the event that finishes the attempt, or that interrupts it with progress, on
     /// every replica, exactly once per outcome. Like any consume it must be deterministic.</summary>
     void OnFinished(TInput input, ActionOutcome<TResult> outcome) { }
+}
+
+/// <summary>A worker action handler that returns no result: <see cref="ExecuteAsync"/> completes on normal return and
+/// acknowledges cancellation or interruption by throwing OperationCanceledException.</summary>
+public interface IActionHandler<in TInput> where TInput : ActionInput
+{
+    /// <summary>Runs inside an ambient query scope on the assigned worker (so <c>Ambient.Relation&lt;T&gt;()</c>,
+    /// <c>Ambient.PublishEventAsync</c>, <c>Ambient.PublishAndWaitEventAsync</c> and
+    /// <c>Ambient.TemporaryCloseTransaction()</c> work directly); may run more than once for one action. Normal return
+    /// finishes the attempt as <see cref="ActionOutcomeKind.Completed"/>; throwing OperationCanceledException when
+    /// <see cref="IActionContext.Cancellation"/> fired acknowledges cancellation or interruption.</summary>
+    Task ExecuteAsync(TInput input, IActionContext context);
+
+    /// <summary>Runs inside the consume of the event that finishes the attempt, on every replica, exactly once per
+    /// outcome. Like any consume it must be deterministic.</summary>
+    void OnFinished(TInput input, ActionOutcome<EmptyActionResult> outcome) { }
 }
 
 /// <summary>An action with no off-transaction worker work: <see cref="Consume"/> runs directly inside the consume when

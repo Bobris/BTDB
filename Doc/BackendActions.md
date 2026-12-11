@@ -56,8 +56,10 @@ public class GenerateReportHandler : IActionHandler<GenerateReport, ReportResult
 * `ActionInput<TResult>` carries `TenantId` (0 means none; it scopes fairness, `SingleRunningPerTenant` and the
   per-tenant queries) and `ActionId`, assigned on enqueue. Input classes and their `TResult` types are discovered by
   `BTDB.SourceGenerator` automatically. For actions that return no data, derive from `ActionInput` (whose result is
-  `EmptyActionResult`) and return `ActionResult.Completed` from `ExecuteAsync`; `OnFinished` has a default empty
-  implementation when no consume-side follow-up is needed.
+  `EmptyActionResult`) and implement `IActionHandler<TInput>` (where `ExecuteAsync` returns `Task`, completing on normal
+  return and acknowledging cancellation via `OperationCanceledException`) or `IActionHandler<TInput, EmptyActionResult>`
+  (returning `ActionResult.Completed` / `Cancelled` / `Interrupted`); `OnFinished` has a default empty implementation
+  when no consume-side follow-up is needed.
 * Consume-only actions: for delayed or scheduled database work with no off-transaction worker work, derive the input
   from `ActionInput` and implement `IConsumeActionHandler<TInput>` with `void Consume(TInput input)`. The handler runs
   directly inside the consume when due (`DelayedActionsDue`, `ScheduledActionStarted`) or enqueued immediately, on
@@ -215,11 +217,11 @@ still counts.
   resumes from the committed progress, and a superseded attempt's parts can still arrive, so the consume can skip a
   part unless `FindAction(id)` is `Started` with `RunAttempts` equal to its attempt.
 * `AdjustResources(cpuDelta)`: changes the CPU the coordinator accounts to this attempt, never below 10.
-* `StartQuery()`: opens a query scope on the worker's database. `ExecuteAsync` already runs inside an ambient query
-  scope (so `Ambient.Relation<T>()`, `Ambient.PublishEventAsync`, `Ambient.PublishAndWaitEventAsync`,
-  `Ambient.TemporaryCloseTransaction()` and `actions.EnqueueAsync(...)` work directly without calling `StartQuery()`);
-  `StartQuery()` is a re-entrant no-op there and is only needed after `ExecutionContext.SuppressFlow()` or in direct
-  unit tests with `TestActionContext`.
+* Ambient query scope: `ExecuteAsync` already runs inside an ambient query scope on the worker's database (causally
+  after the event that started the attempt), so `Ambient.Relation<T>()`, `Ambient.PublishEventAsync`,
+  `Ambient.PublishAndWaitEventAsync`, `Ambient.TemporaryCloseTransaction()` and `actions.EnqueueAsync(...)` work
+  directly. Call `Ambient.TemporaryCloseTransaction()` before a long wait or external I/O, or to observe newer commits
+  in a polling loop.
 
 [The examples](BackendActionsExamples.md#how-an-attempt-ends) tabulate how each way of ending `ExecuteAsync` finishes
 the attempt for every cancellation reason, with recipes for timeouts, checkpoints and partial results.
@@ -260,10 +262,11 @@ Resume with `suspended: false`. Inside a consume, for example of an application 
 `actions.SuspendTenants([tenantId])` or `actions.Suspend([name])` suspends in that event's transaction. Tenant 0 holds the actions without a
 tenant, scheduled ones included. Suspended tenants are few by design: they are stored in one row.
 
-Meter `BTDB.BackendActions` counts each worker's started and finished attempts (`btdb.backend_actions.attempts.*`,
-finished by `kind`), records the start delay and attempt duration in seconds, and counts failed exchanges. The node
-whose coordinator runs also counts its events whose consume failed (`btdb.backend_actions.coordinator.rejected_events`)
-and reports the gauges `btdb.backend_actions.waiting`, `running` and `workers`.
+Meter `BTDB.BackendActions` (`BackendActionsHost.MeterName`, tagged with `btdb.node.instance` and `btdb.node.id`)
+counts each worker's started and finished attempts (`btdb.backend_actions.attempts.*`, finished by `kind`), records the
+start delay and attempt duration in seconds, and counts failed exchanges. The node whose coordinator runs also counts
+its events whose consume failed (`btdb.backend_actions.coordinator.rejected_events`) and reports the gauges
+`btdb.backend_actions.waiting`, `running` and `workers`.
 
 ## Migrating from another action system
 
@@ -295,5 +298,6 @@ replica before resuming delayed actions after cutover, so their due events prese
 ## Testing handlers
 
 `BTDB.BackendActions.Testing.TestActionContext` runs `ExecuteAsync` without a cluster. It records the events submitted
-as partial results, resource adjustments and the requested timeout, and `Cancel(reason)` cancels it. Test `OnFinished` through an
-`EventPublisher`, like any other consume.
+as partial results, resource adjustments and the requested timeout, and `Cancel(reason)` cancels it. When the handler
+under test reads through `Ambient`, wrap `ExecuteAsync` in `using (publisher.StartQuery())`. Test `OnFinished` through
+an `EventPublisher`, like any other consume.

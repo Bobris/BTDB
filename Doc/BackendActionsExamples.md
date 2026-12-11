@@ -229,10 +229,9 @@ public class ImportCustomersHandler(ICustomerSource source) : IActionHandler<Imp
 {
     public async Task<ActionResult<ImportResult>> ExecuteAsync(ImportCustomers input, IActionContext context)
     {
-        long done;
-        using (context.StartQuery())
-            done = Ambient.Relation<IImportCheckpoints>().FindByIdOrDefault(input.TenantId, input.ActionId)?.RowsDone
+        var done = Ambient.Relation<IImportCheckpoints>().FindByIdOrDefault(input.TenantId, input.ActionId)?.RowsDone
                    ?? 0;
+        Ambient.TemporaryCloseTransaction();
         try
         {
             await foreach (var batch in source.ReadAsync(input.BlobName, skip: done, context.Cancellation))
@@ -391,13 +390,9 @@ public class ExportOrdersHandler(IOrderReader orders) : IActionHandler<ExportOrd
     public async Task<ActionResult<ExportResult>> ExecuteAsync(ExportOrders input, IActionContext context)
     {
         // Resume after the last committed chunk, which a previous attempt may have left.
-        int index;
-        ulong after;
-        using (context.StartQuery())
-        {
-            var last = Ambient.Relation<IExportChunks>().FindById(input.TenantId, input.ActionId).LastOrDefault();
-            (index, after) = last is null ? (0, 0UL) : (last.Index + 1, last.LastOrderId);
-        }
+        var last = Ambient.Relation<IExportChunks>().FindById(input.TenantId, input.ActionId).LastOrDefault();
+        var (index, after) = last is null ? (0, 0UL) : (last.Index + 1, last.LastOrderId);
+        Ambient.TemporaryCloseTransaction();
         await foreach (var page in orders.ReadPagesAsync(input.TenantId, input.From, after, context.Cancellation))
         {
             await context.SubmitPartialAsync(new ExportChunk
@@ -682,7 +677,8 @@ public async Task SoftTimeoutReturnsWhatWasFound()
 [Fact]
 public async Task InterruptedImportCommitsItsProgress()
 {
-    var context = new TestActionContext(new QualifiedActionId(1, 8), publisher: publisher); // StartQuery needs it
+    using var query = publisher.StartQuery();
+    var context = new TestActionContext(new QualifiedActionId(1, 8));
     var run = new ImportCustomersHandler(source).ExecuteAsync(new ImportCustomers { TenantId = 1, ActionId = 8 },
         context);
     await source.FirstBatchRead;
