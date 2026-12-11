@@ -32,7 +32,9 @@ public class GenerateReportHandler : IActionHandler<GenerateReport, ReportResult
 {
     public async Task<ActionResult<ReportResult>> ExecuteAsync(GenerateReport input, IActionContext context)
     {
-        using (context.StartQuery()) { /* read-only snapshot that contains the event that started this attempt */ }
+        // ExecuteAsync runs inside an ambient query scope that already contains the event that started this attempt.
+        // Call Ambient.TemporaryCloseTransaction() before a long wait or to observe newer commits in a loop.
+        var report = Ambient.Relation<IReports>().FindByIdOrDefault(input.ReportId);
         if (context.Cancellation.IsCancellationRequested) // or let an awaited call throw OperationCanceledException
             return context.CancellationReason == ActionCancellationReason.Interrupted
                 ? ActionResult.Interrupted : ActionResult.Cancelled;
@@ -213,7 +215,11 @@ still counts.
   resumes from the committed progress, and a superseded attempt's parts can still arrive, so the consume can skip a
   part unless `FindAction(id)` is `Started` with `RunAttempts` equal to its attempt.
 * `AdjustResources(cpuDelta)`: changes the CPU the coordinator accounts to this attempt, never below 10.
-* `StartQuery()`: a snapshot of the worker's database.
+* `StartQuery()`: opens a query scope on the worker's database. `ExecuteAsync` already runs inside an ambient query
+  scope (so `Ambient.Relation<T>()`, `Ambient.PublishEventAsync`, `Ambient.PublishAndWaitEventAsync`,
+  `Ambient.TemporaryCloseTransaction()` and `actions.EnqueueAsync(...)` work directly without calling `StartQuery()`);
+  `StartQuery()` is a re-entrant no-op there and is only needed after `ExecutionContext.SuppressFlow()` or in direct
+  unit tests with `TestActionContext`.
 
 [The examples](BackendActionsExamples.md#how-an-attempt-ends) tabulate how each way of ending `ExecuteAsync` finishes
 the attempt for every cancellation reason, with recipes for timeouts, checkpoints and partial results.

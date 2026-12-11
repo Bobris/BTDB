@@ -99,5 +99,24 @@ public class ClusterTest(BlobStorageFixture azure) : IClassFixture<BlobStorageFi
         Assert.NotNull(node.Services.GetRequiredService<NodeStorage>().Container);
         node.Services.GetRequiredService<IDataProtectionProvider>().CreateProtector("test").Protect("secret");
         Assert.True(await node.Services.GetRequiredService<NodeStorage>().Container!.GetBlobClient("dataprotection/keys.xml").ExistsAsync());
+
+        // INodeBlobStore uses the same container under blobs/{sha256[..2]}/{sha256}.
+        var blobs = node.Services.GetRequiredService<INodeBlobStore>();
+        var payload = "azure content-addressed payload"u8.ToArray();
+        var (sha256, size) = await blobs.PutAsync(new MemoryStream(payload), 1024);
+        Assert.Equal(payload.Length, size);
+        Assert.True(await blobs.ExistsAsync(sha256));
+        Assert.True(await node.Services.GetRequiredService<NodeStorage>().Container!
+            .GetBlobClient($"{NodeStorage.BlobsPrefix}{sha256[..2]}/{sha256}").ExistsAsync());
+        await using (var stream = await blobs.OpenReadAsync(sha256))
+        {
+            Assert.NotNull(stream);
+            using var copy = new MemoryStream();
+            await stream.CopyToAsync(copy);
+            Assert.Equal(payload, copy.ToArray());
+        }
+        // Idempotent re-upload of the same content succeeds cleanly.
+        var (secondSha, _) = await blobs.PutAsync(new MemoryStream(payload), 1024);
+        Assert.Equal(sha256, secondSha);
     }
 }

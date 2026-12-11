@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Diagnostics.Metrics;
 using BTDB.BackendActions;
 using BTDB.Replication.EventSourcing;
 using Microsoft.AspNetCore.DataProtection;
@@ -40,12 +42,10 @@ public class SingleNodeTest
         using var root = new TempDirectory();
         await using var node = await TestNode.StartAsync(root.Path, TestDomain.Options());
         await node.ReadyAsync();
+        Assert.True(node.Node.IsReady);
         var health = node.Services.GetRequiredService<HealthCheckService>();
-        var report = await TestNode.EventuallyAsync(async () =>
-        {
-            var current = await health.CheckHealthAsync(check => check.Tags.Contains("ready"));
-            return current.Status == HealthStatus.Healthy ? current : null;
-        }, "a healthy node");
+        var report = await health.CheckHealthAsync(check => check.Tags.Contains("ready"));
+        Assert.Equal(HealthStatus.Healthy, report.Status);
         Assert.Contains("btdb-node", report.Entries.Keys);
     }
 
@@ -146,5 +146,92 @@ public class SingleNodeTest
         {
             await host.StopAsync();
         }
+    }
+
+    [Fact]
+    public async Task StartQueryAsyncWaitUntilReadyAndIEventPublisherWorkBeforeAndAfterStartup()
+    {
+        using var root = new TempDirectory();
+        var builder = Microsoft.Extensions.Hosting.Host.CreateApplicationBuilder(new Microsoft.Extensions.Hosting.HostApplicationBuilderSettings
+        {
+            ContentRootPath = root.Path, DisableDefaults = true
+        });
+        builder.AddBTDBNode(TestDomain.Options());
+        using var host = builder.Build();
+        var node = host.Services.GetRequiredService<BTDBNode>();
+        var publisher = host.Services.GetRequiredService<IEventPublisher>();
+        Assert.Same(node, publisher);
+
+        // Slow path: call StartQueryAsync BEFORE the host starts, verifying AsyncLocal flows back to the caller.
+        var slowPathTask = Task.Run(async () =>
+        {
+            using (await node.StartQueryAsync().ConfigureAwait(false))
+            {
+                Assert.True(Ambient.IsQuery);
+                return (await Ambient.PublishAndWaitEventAsync(new NoteAdded { Text = "slow-path" })).Id;
+            }
+        });
+        var slowPublishTask = publisher.PublishAndWaitAsync(new NoteAdded { Text = "via-interface" });
+
+        await host.StartAsync();
+        try
+        {
+            var slowId = await slowPathTask.WaitAsync(TestNode.Timeout);
+            var interfaceResult = await slowPublishTask.WaitAsync(TestNode.Timeout);
+            Assert.True(node.IsReady);
+            Assert.Same(node.Publisher, await node.WaitUntilReadyAsync());
+
+            // Fast path: StartQueryAsync completes synchronously once Ready completed.
+            var fastAwaitable = node.StartQueryAsync();
+            Assert.True(fastAwaitable.GetAwaiter().IsCompleted);
+            using (await fastAwaitable)
+            {
+                Assert.Equal("slow-path", Ambient.Relation<INoteTable>().FindByIdOrDefault(slowId)?.Text);
+                Assert.Equal("via-interface", Ambient.Relation<INoteTable>().FindByIdOrDefault(interfaceResult.Id)?.Text);
+            }
+        }
+        finally
+        {
+            await host.StopAsync();
+        }
+    }
+
+    [Fact]
+    public async Task NodeMetricsReportsLeaderReadyAndAppliedEventsWithNodeTags()
+    {
+        using var root = new TempDirectory();
+        var measurements = new ConcurrentDictionary<(string Instance, string Name), (long Value, string? NodeId)>();
+        using var listener = new MeterListener();
+        listener.InstrumentPublished = (instrument, meterListener) =>
+        {
+            if (instrument.Meter.Name == BTDBNodeHosting.MeterName)
+                meterListener.EnableMeasurementEvents(instrument);
+        };
+        void Record(Instrument instrument, long value)
+        {
+            string? instance = null, nodeId = null;
+            if (instrument.Meter.Tags != null)
+                foreach (var tag in instrument.Meter.Tags)
+                {
+                    if (tag.Key == "btdb.node.instance") instance = tag.Value?.ToString();
+                    else if (tag.Key == "btdb.node.id") nodeId = tag.Value?.ToString();
+                }
+            if (instance != null)
+                measurements[(instance, instrument.Name)] = (value, nodeId);
+        }
+        listener.SetMeasurementEventCallback<int>((instrument, value, _, _) => Record(instrument, value));
+        listener.SetMeasurementEventCallback<long>((instrument, value, _, _) => Record(instrument, value));
+        listener.Start();
+
+        await using var node = await TestNode.StartAsync(root.Path, TestDomain.Options());
+        await node.AddNoteAsync("measured");
+        var instance = node.Services.GetRequiredService<NodeMetrics>().InstanceId;
+        listener.RecordObservableInstruments();
+
+        Assert.Equal((1L, BTDBNodeHosting.SingleNode), measurements[(instance, "btdb.node.leader")]);
+        Assert.Equal((1L, BTDBNodeHosting.SingleNode), measurements[(instance, "btdb.node.ready")]);
+        var applied = measurements[(instance, "btdb.node.events.applied")];
+        Assert.True(applied.Value >= 1);
+        Assert.Equal(BTDBNodeHosting.SingleNode, applied.NodeId);
     }
 }

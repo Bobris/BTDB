@@ -84,6 +84,27 @@ public sealed class ReplicationStatus
         }
     }
 
+    /// <summary>Completes once <see cref="Current"/> reports <see cref="ReplicationNodeStatus.Ready"/>. Fails if the
+    /// node stops or requires a restart before becoming ready.</summary>
+    public async Task WaitForReadyAsync(CancellationToken cancellation = default)
+    {
+        while (true)
+        {
+            Task changed;
+            ReplicationNodeStatus current;
+            lock (_changeLock)
+            {
+                changed = _changed.Task;
+                current = _current;
+            }
+            if (Volatile.Read(ref _stopping) != 0 ||
+                current.Role is ReplicationNodeRole.Stopped or ReplicationNodeRole.RestartRequired)
+                throw new InvalidOperationException("The replication node stopped before becoming ready.");
+            if (current.Ready) return;
+            await changed.WaitAsync(cancellation).ConfigureAwait(false);
+        }
+    }
+
     /// <summary>Completes once the database is reported detached; otherwise only cancellation ends it.</summary>
     internal async Task WaitForDetachedAsync(string database, CancellationToken cancellation)
     {
@@ -121,5 +142,15 @@ public sealed class ReplicationStatus
     internal void LeaderSessionEnded() => Interlocked.Increment(ref _lostLeaderSessions);
     internal void StepFailed() => Interlocked.Increment(ref _failedSteps);
     // Sticky: late coordinator callbacks cannot make a stopping host ready again.
-    internal void Stop() => Interlocked.Exchange(ref _stopping, 1);
+    internal void Stop()
+    {
+        if (Interlocked.Exchange(ref _stopping, 1) != 0) return;
+        TaskCompletionSource changed;
+        lock (_changeLock)
+        {
+            changed = _changed;
+            _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+        changed.TrySetResult();
+    }
 }

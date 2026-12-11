@@ -2,6 +2,22 @@
 
 ## [unreleased]
 
+### Added
+
+- `BTDB.Replication.Node`:
+  - `BTDBPeerHttp`: shared peer `HttpClient` (3 s connect timeout, 1 min idle pooling, no redirects or cookies, infinite request timeout, automatic `Authorization: Bearer <PeerKey>` in cluster mode), constant-time `IsAuthorized(HttpContext)` and `BuildUri(peerUrl, pathAndQuery)`. `UseBTDBNode(peerOnlyPrefixes)` now automatically enforces peer-only access fail-closed: `404` when `X-Forwarded-For` is present or outside cluster mode, and `401` without a valid `Bearer <PeerKey>` in cluster mode, while keeping authenticated peer calls reachable when `!IsReady`.
+  - `INodeBlobStore` (`ExistsAsync`, `OpenReadAsync`, `PutVerifiedFileAsync`, `PutAsync`) and `BlobHash` (`IsValid`, `SpoolAsync`): content-addressed immutable SHA-256 blobs stored beside replicated state under `blobs/{sha256[..2]}/{sha256}` in local directory or Azure Blob Storage (`NodeStorage.BlobsPrefix`), registered automatically by `AddBTDBNode`.
+  - `BTDBNode` now implements `IEventPublisher` (also registered as `IEventPublisher` in DI), exposes `WaitUntilReadyAsync` and `StartQueryAsync` (zero-allocation fast path once started, preserving `AsyncLocal` query scope in the caller's execution context on the async path), and aligns `Ready` with `IsReady` so HTTP requests do not observe a `503` window after `await node.Ready`.
+  - `BTDBNodeOptions.DomainAssemblies` (automatically runs module initializers of domain assemblies, `Upgrade` and explicit `Relations` before handler/relation discovery) and `BTDBNodeOptions.ActionWorkerCpu` (bound from configuration in `BindConfiguration`).
+  - `BTDBNodeJsonContext` (source-generated JSON metadata for `StorageReportDto` and `StorageVersionsDto`, added to ASP.NET Core HTTP JSON options automatically) and `MapBTDBStorageEndpoints(prefix = "/storage")`.
+  - Node metrics on meter `BTDB.Replication.Node` (`BTDBNodeHosting.MeterName`) tagged with `btdb.node.instance` and `btdb.node.id`: `btdb.node.leader`, `btdb.node.ready`, and `btdb.node.events.applied`.
+- `BTDB.Replication`: `ReplicationStatus.WaitForReadyAsync(CancellationToken)` (unblocks immediately when stopping or restarting).
+- `BTDB.Replication.EventSourcing`: `Ambient.When` shorthand for `Ambient.CurrentEvent!.When` during event consumption.
+
+### Changed
+
+- `BTDB.BackendActions`: `IActionHandler.ExecuteAsync` now runs inside an ambient query scope automatically (`Ambient.Relation<T>()`, `Ambient.PublishEventAsync`, `Ambient.PublishAndWaitEventAsync` and `Ambient.TemporaryCloseTransaction()` work directly without calling `context.StartQuery()`, which remains a re-entrant no-op). `IActionContext.SubmitPartialAsync` now refreshes the active query scope's snapshot after the partial event is consumed.
+
 ## 36.11.0
 
 ### Added

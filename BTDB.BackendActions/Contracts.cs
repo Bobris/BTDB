@@ -118,7 +118,9 @@ public interface IActionContext
     /// returned result still completes it.</summary>
     CancellationToken Cancellation { get; }
     ActionCancellationReason CancellationReason { get; }
-    /// <summary>A read-only snapshot of the worker's database; it already contains the event that started this attempt.</summary>
+    /// <summary>Opens a read-only snapshot of the worker's database; it already contains the event that started this
+    /// attempt. <c>ExecuteAsync</c> already runs inside a query scope, so this is a re-entrant no-op there and is only
+    /// needed after <see cref="ExecutionContext.SuppressFlow"/> or in unit tests with <c>TestActionContext</c>.</summary>
     Replication.EventSourcing.Ambient.Scope StartQuery();
     /// <summary>Publishes the application's own event and returns after this node consumed it, so parts keep their
     /// order and a slow consumer slows the action down. The application's handler consumes it; nothing else happens,
@@ -259,8 +261,10 @@ public static class ActionResult
 
 public interface IActionHandler<in TInput, TResult> where TInput : ActionInput<TResult> where TResult : class
 {
-    /// <summary>Runs off-transaction on the assigned worker; may run more than once for one action. It acknowledges a
-    /// cancellation or interruption by returning <see cref="ActionResult.Cancelled"/> or
+    /// <summary>Runs inside an ambient query scope on the assigned worker (so <c>Ambient.Relation&lt;T&gt;()</c>,
+    /// <c>Ambient.PublishEventAsync</c>, <c>Ambient.PublishAndWaitEventAsync</c> and
+    /// <c>Ambient.TemporaryCloseTransaction()</c> work directly); may run more than once for one action. It acknowledges
+    /// a cancellation or interruption by returning <see cref="ActionResult.Cancelled"/> or
     /// <see cref="ActionResult.Interrupted"/>, or by throwing OperationCanceledException.</summary>
     Task<ActionResult<TResult>> ExecuteAsync(TInput input, IActionContext context);
 

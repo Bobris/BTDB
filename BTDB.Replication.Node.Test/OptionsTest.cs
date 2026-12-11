@@ -1,4 +1,5 @@
 using BTDB.Replication.EventLog;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -202,5 +203,57 @@ public class OptionsTest
             .Build();
         var boundForever = BTDBNodeHosting.BindConfiguration(TestDomain.Options(), foreverConfig);
         Assert.Null(boundForever.DataEventLogRetention);
+    }
+
+    [Fact]
+    public void ActionWorkerCpuAndDomainAssembliesBindAndValidate()
+    {
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["ActionWorkerCpu"] = "2500" })
+            .Build();
+        var options = new BTDBNodeOptions
+        {
+            ClusterId = "test", ApplicationGeneration = 1, DomainAssemblies = [typeof(OptionsTest).Assembly], FlushToDisk = false
+        };
+        var bound = BTDBNodeHosting.BindConfiguration(options, config);
+        Assert.Equal(2500, bound.ActionWorkerCpu);
+        Assert.Equal(options.DomainAssemblies, bound.DomainAssemblies);
+
+        using var root = new TempDirectory();
+        var badCpuBuilder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { ContentRootPath = root.Path, DisableDefaults = true });
+        Assert.Throws<ArgumentOutOfRangeException>(() => badCpuBuilder.AddBTDBNode(new BTDBNodeOptions
+        {
+            ClusterId = "test", ApplicationGeneration = 1, ActionWorkerCpu = 0, FlushToDisk = false
+        }));
+
+        var nullAssemblyBuilder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { ContentRootPath = root.Path, DisableDefaults = true });
+        Assert.Throws<ArgumentNullException>(() => nullAssemblyBuilder.AddBTDBNode(new BTDBNodeOptions
+        {
+            ClusterId = "test", ApplicationGeneration = 1, DomainAssemblies = [null!], FlushToDisk = false
+        }));
+    }
+
+    [Fact]
+    public void PeerHttpBuildsUrisAndAuthorizesClusterRequestsOnly()
+    {
+        Assert.Equal(new Uri("https://pod-0:8443/internal/live?id=1"),
+            BTDBPeerHttp.BuildUri("https://pod-0:8443/", "/internal/live?id=1"));
+        Assert.Equal(new Uri("http://127.0.0.1:5080/internal/rpc"),
+            BTDBPeerHttp.BuildUri("http://127.0.0.1:5080", "internal/rpc"));
+
+        using var single = new BTDBPeerHttp(null);
+        var http = new DefaultHttpContext();
+        http.Request.Headers.Authorization = "Bearer anything";
+        Assert.False(single.IsAuthorized(http));
+        Assert.Null(single.Client.DefaultRequestHeaders.Authorization);
+
+        using var cluster = new BTDBPeerHttp("secret-key");
+        Assert.Equal("Bearer", cluster.Client.DefaultRequestHeaders.Authorization?.Scheme);
+        Assert.Equal("secret-key", cluster.Client.DefaultRequestHeaders.Authorization?.Parameter);
+        Assert.False(cluster.IsAuthorized(http));
+        http.Request.Headers.Authorization = "Bearer secret-key";
+        Assert.True(cluster.IsAuthorized(http));
+        http.Request.Headers.Authorization = "Basic secret-key";
+        Assert.False(cluster.IsAuthorized(http));
     }
 }

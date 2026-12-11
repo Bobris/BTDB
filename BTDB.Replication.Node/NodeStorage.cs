@@ -14,8 +14,8 @@ namespace BTDB.Replication.Node;
 /// "data" topic's events), the canonical database files and the Data Protection key ring, which every node must share
 /// to read a cookie another node made. Local directories for a single node or several nodes of one process; one Azure
 /// Blob container for a real cluster, laid out as <c>cluster/leader.json</c>, <c>eventlog/</c>,
-/// <c>events/data.layer2</c>, <c>db/main/</c> and <c>dataprotection/keys.xml</c>. The application may keep its own
-/// objects beside them, in <see cref="Container"/> or <see cref="Directory"/>, under another prefix.
+/// <c>events/data.layer2</c>, <c>db/main/</c>, <c>blobs/</c> and <c>dataprotection/keys.xml</c>. The application may
+/// keep its own objects beside them, in <see cref="Container"/> or <see cref="Directory"/>, under another prefix.
 /// </summary>
 public sealed record NodeStorage(
     Func<IServiceProvider, IReplicationLeaderStorage> Leader,
@@ -47,6 +47,7 @@ public sealed record NodeStorage(
     public const string DatabasePrefix = "db/" + BTDBNode.Database + "/";
     public const string EventLogPrefix = "eventlog/";
     public const string EventMetadataKey = "events/" + BTDBNode.DataTopic + ".layer2";
+    public const string BlobsPrefix = "blobs/";
 
     /// <summary>The leader document of a new cluster.</summary>
     public static string InitialLeaderJson(string clusterId) =>

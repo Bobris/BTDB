@@ -18,7 +18,7 @@ sealed class NodeActionsService(BTDBNode node, BackendActions.BackendActions act
             var publisher = await node.Ready.WaitAsync(stopping);
             var options = new BackendActionsOptions
             {
-                WorkerCpu = Math.Max(Environment.ProcessorCount * 100, 1000),
+                WorkerCpu = settings.ActionWorkerCpu ?? Math.Max(Environment.ProcessorCount * 100, 1000),
                 // A node that goes takes its running actions with it: another node starts them again after the worker
                 // timeout, or after the lease when the leader went too, since a new leader never heard from that worker.
                 // Workers report every poll.

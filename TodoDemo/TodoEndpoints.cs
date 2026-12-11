@@ -42,10 +42,7 @@ public static class TodoEndpoints
         api.MapGet("/events", (BTDBNode node, CancellationToken cancellation) =>
             TypedResults.ServerSentEvents(ChangesAsync(node.Publisher!, cancellation)));
         // A real application lets only its admins read these.
-        api.MapGet("/storage", (NodeStorageReport report, CancellationToken cancellation) => report.ReadAsync(cancellation))
-            .AllowWhenNotReady();
-        api.MapGet("/storage/versions", (NodeStorageReport report, CancellationToken cancellation) => report.ReadVersionsAsync(cancellation))
-            .AllowWhenNotReady();
+        api.MapBTDBStorageEndpoints();
     }
 
     static TodoDto[] List() =>
@@ -83,8 +80,8 @@ public static class TodoEndpoints
     static NodeInfo GetNode(BTDBNode node, NodeStorage storage)
     {
         CleanupDto? cleanup = null;
-        if (node.Publisher is { } publisher)
-            using (publisher.StartQuery())
+        if (node.TryStartQuery(out var query))
+            using (query)
                 if (Ambient.Relation<ICleanupTable>().FindByIdOrDefault(1) is { } last)
                     cleanup = new(last.Node, last.Removed, last.At);
         return new(node.NodeId, node.Role.ToString(), node.IsReady, storage.Kind, storage.Location, cleanup);

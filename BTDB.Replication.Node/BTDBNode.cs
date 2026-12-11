@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using BTDB.BackendActions;
 using BTDB.KVDBLayer;
 using BTDB.ODBLayer;
@@ -22,7 +23,7 @@ namespace BTDB.Replication.Node;
 /// restart to restore them. Once detached, an older build stops consuming at the first event it cannot read, lets
 /// running requests finish and restarts (<see cref="EventDetachmentOptions"/>).
 /// </summary>
-public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IAsyncDisposable
+public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPublisher, IAsyncDisposable
 {
     public const string Database = "main";
     public const string DataTopic = "data";
@@ -77,18 +78,63 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IAsyncDispo
     /// <summary>True when running as part of a cluster; false in single-node mode.</summary>
     public bool IsCluster => _settings.IsCluster;
 
-    public ReplicationNodeRole Role { get; private set; } = ReplicationNodeRole.Restoring;
+    public ReplicationNodeRole Role => _status.Current.Role;
 
-    /// <summary>The running publisher; completes once the startup replay is visible.</summary>
+    /// <summary>The running publisher; completes once startup replay is visible and <see cref="IsReady"/> has become
+    /// true (so the node serves requests without 503).</summary>
     public Task<EventPublisher> Ready => _ready.Task;
 
-    /// <summary>The running publisher, null until <see cref="Ready"/> completes.</summary>
+    /// <summary>The running publisher, null until startup replay finishes.</summary>
     public EventPublisher? Publisher => Volatile.Read(ref _publisher);
 
     /// <summary>True once startup replay is visible and replication is ready (not restoring, activating, detached,
     /// restarting or stopping). HTTP requests that need the database answer 503 while false.</summary>
     public bool IsReady => Publisher is { Completion.IsCompleted: false } && _status.Current.Ready &&
                            !_stopping.IsCancellationRequested;
+
+    /// <summary>Waits until <see cref="IsReady"/> is currently true (returns immediately if ready, or awaits startup
+    /// and recovery after a transient non-ready state). Fails if startup fails or the node stops.</summary>
+    public async Task<EventPublisher> WaitUntilReadyAsync(CancellationToken cancellation = default)
+    {
+        var publisher = await _ready.Task.WaitAsync(cancellation).ConfigureAwait(false);
+        if (IsReady) return publisher;
+        if (_stopping.IsCancellationRequested || publisher.Completion.IsCompleted)
+        {
+            if (publisher.Completion.IsFaulted) await publisher.Completion.ConfigureAwait(false);
+            throw new InvalidOperationException("The BTDB node is no longer running.");
+        }
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation, _stopping.Token);
+        var waitReady = _status.WaitForReadyAsync(linked.Token);
+        if (!waitReady.IsCompleted)
+        {
+            var finished = await Task.WhenAny(waitReady, publisher.Completion).ConfigureAwait(false);
+            if (ReferenceEquals(finished, publisher.Completion))
+            {
+                await linked.CancelAsync().ConfigureAwait(false);
+                await publisher.Completion.ConfigureAwait(false);
+                throw new InvalidOperationException("The BTDB node is no longer running.");
+            }
+        }
+        try { await waitReady.ConfigureAwait(false); }
+        catch (OperationCanceledException) when (!cancellation.IsCancellationRequested && _stopping.IsCancellationRequested)
+        {
+            throw new InvalidOperationException("The BTDB node is no longer running.");
+        }
+        if (_stopping.IsCancellationRequested || publisher.Completion.IsCompleted)
+            throw new InvalidOperationException("The BTDB node is no longer running.");
+        return publisher;
+    }
+
+    /// <summary>Opens a query scope immediately once <see cref="Ready"/> completed, otherwise awaits <see cref="Ready"/>
+    /// first and opens the scope in the caller's execution context. Zero-allocation fast path once started.</summary>
+    public QueryScopeAwaitable StartQueryAsync(CancellationToken cancellation = default)
+    {
+        if (cancellation.IsCancellationRequested)
+            return new(Task.FromCanceled<EventPublisher>(cancellation));
+        if (_ready.Task.IsCompletedSuccessfully)
+            return new(_ready.Task.Result);
+        return new(Ready.WaitAsync(cancellation));
+    }
 
     /// <summary>Opens a query scope when <see cref="IsReady"/> is true; returns false while the node is not ready.</summary>
     public bool TryStartQuery(out Ambient.Scope scope)
@@ -100,6 +146,39 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IAsyncDispo
         }
         scope = default;
         return false;
+    }
+
+    /// <summary>Publishes with the node's publisher, awaiting <see cref="Ready"/> first while the node is starting.</summary>
+    public ValueTask PublishAsync(PureEvent ev, CancellationToken cancellation = default)
+    {
+        ArgumentNullException.ThrowIfNull(ev);
+        return _ready.Task.IsCompletedSuccessfully
+            ? _ready.Task.Result.PublishAsync(ev, cancellation)
+            : PublishWhenReadyAsync(ev, cancellation);
+    }
+
+    async ValueTask PublishWhenReadyAsync(PureEvent ev, CancellationToken cancellation)
+    {
+        var publisher = await Ready.WaitAsync(cancellation).ConfigureAwait(false);
+        await publisher.PublishAsync(ev, cancellation).ConfigureAwait(false);
+    }
+
+    /// <summary>Publishes with the node's publisher and returns the consume's result, awaiting <see cref="Ready"/> first
+    /// while the node is starting.</summary>
+    public Task<TResult> PublishAndWaitAsync<TResult>(EventWithResult<TResult> ev,
+        CancellationToken cancellation = default) where TResult : class
+    {
+        ArgumentNullException.ThrowIfNull(ev);
+        return _ready.Task.IsCompletedSuccessfully
+            ? _ready.Task.Result.PublishAndWaitAsync(ev, cancellation)
+            : PublishAndWaitWhenReadyAsync(ev, cancellation);
+    }
+
+    async Task<TResult> PublishAndWaitWhenReadyAsync<TResult>(EventWithResult<TResult> ev,
+        CancellationToken cancellation) where TResult : class
+    {
+        var publisher = await Ready.WaitAsync(cancellation).ConfigureAwait(false);
+        return await publisher.PublishAndWaitAsync(ev, cancellation).ConfigureAwait(false);
     }
 
     public async ValueTask<IReadOnlyList<ActivationDatabase>> RestoreAsync(CancellationToken cancellation)
@@ -253,6 +332,29 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IAsyncDispo
                 _capture);
             await publisher.StartAsync(_stopping.Token);
             Volatile.Write(ref _publisher, publisher);
+            using (var readyCts = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token))
+            {
+                var waitReady = _status.WaitForReadyAsync(readyCts.Token);
+                if (!waitReady.IsCompleted)
+                {
+                    var finished = await Task.WhenAny(waitReady, publisher.Completion);
+                    if (ReferenceEquals(finished, publisher.Completion))
+                        await readyCts.CancelAsync();
+                }
+                if (publisher.Completion.IsCompleted)
+                {
+                    await publisher.Completion;
+                    _ready.TrySetCanceled();
+                    return;
+                }
+                try { await waitReady; }
+                catch (InvalidOperationException) when (_stopping.IsCancellationRequested ||
+                                                        _lifetime.ApplicationStopping.IsCancellationRequested)
+                {
+                    _ready.TrySetCanceled();
+                    return;
+                }
+            }
             _ready.TrySetResult(publisher);
             _logger.LogInformation("Application started at event {EventId}", publisher.LastAppliedEventId);
             await publisher.Completion;
@@ -327,7 +429,6 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IAsyncDispo
 
     public void ReportStatus(ReplicationNodeRole role)
     {
-        Role = role;
         if (role is ReplicationNodeRole.Follower or ReplicationNodeRole.Activating or ReplicationNodeRole.Leader &&
             Volatile.Read(ref _started) == 0)
             _ = StartWithSchemaAsync();
@@ -338,7 +439,11 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IAsyncDispo
     public ValueTask<ulong> CaptureInitializationCursorAsync(string database, CancellationToken cancellation) =>
         ValueTask.FromResult(0ul);
 
-    public Task StartAsync(CancellationToken cancellation) => Task.CompletedTask;
+    public Task StartAsync(CancellationToken cancellation)
+    {
+        _ = _services.GetRequiredService<NodeMetrics>(); // instantiate node metrics with the hosted service
+        return Task.CompletedTask;
+    }
 
     /// <summary>Stops the application while the EventLog and replication still run. Registered as a hosted service
     /// after them, so it stops first: the container disposes singletons in reverse creation order, and this node is
@@ -371,8 +476,56 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IAsyncDispo
 sealed record NodeSettings(string ClusterId, string NodeId, string Endpoint, bool IsCluster, ulong ApplicationGeneration,
     Type[]? Relations, string[]? RelationNamespaces, Action<IObjectDBTransaction, ulong> Upgrade,
     Func<IServiceProvider, EventDispatcher>? Handlers, string CacheDirectory, IBindableReplicationStorage Canonical,
-    bool FlushToDisk, CheckpointPolicy Checkpoints, TimeSpan DeletionDelay,
+    bool FlushToDisk, CheckpointPolicy Checkpoints, TimeSpan DeletionDelay, int? ActionWorkerCpu,
     Action<BackendActions.BackendActionsOptions>? ConfigureActions, bool RegisterGeneratedActions);
+
+/// <summary>
+/// Awaitable returned by <see cref="BTDBNode.StartQueryAsync"/>. Opens the <see cref="Ambient.Scope"/> inside the
+/// caller's <see cref="ExecutionContext"/> when awaited so <see cref="AsyncLocal{T}"/> flows to the caller.
+/// </summary>
+public readonly struct QueryScopeAwaitable
+{
+    readonly EventPublisher? _publisher;
+    readonly Task<EventPublisher>? _waiting;
+    readonly bool _continueOnCapturedContext;
+
+    internal QueryScopeAwaitable(EventPublisher publisher)
+    {
+        _publisher = publisher;
+        _continueOnCapturedContext = true;
+    }
+
+    internal QueryScopeAwaitable(Task<EventPublisher> waiting, bool continueOnCapturedContext = true)
+    {
+        _waiting = waiting;
+        _continueOnCapturedContext = continueOnCapturedContext;
+    }
+
+    public QueryScopeAwaitable ConfigureAwait(bool continueOnCapturedContext) =>
+        _publisher != null ? this : new(_waiting!, continueOnCapturedContext);
+
+    public Awaiter GetAwaiter() => new(_publisher, _waiting, _continueOnCapturedContext);
+
+    public readonly struct Awaiter : ICriticalNotifyCompletion
+    {
+        readonly EventPublisher? _publisher;
+        readonly ConfiguredTaskAwaitable<EventPublisher>.ConfiguredTaskAwaiter _inner;
+
+        internal Awaiter(EventPublisher? publisher, Task<EventPublisher>? waiting, bool continueOnCapturedContext)
+        {
+            _publisher = publisher;
+            _inner = waiting != null ? waiting.ConfigureAwait(continueOnCapturedContext).GetAwaiter() : default;
+        }
+
+        public bool IsCompleted => _publisher != null || _inner.IsCompleted;
+
+        public void OnCompleted(Action continuation) => _inner.OnCompleted(continuation);
+
+        public void UnsafeOnCompleted(Action continuation) => _inner.UnsafeOnCompleted(continuation);
+
+        public Ambient.Scope GetResult() => (_publisher ?? _inner.GetResult()).StartQuery();
+    }
+}
 
 /// <summary>Ready once the event loop runs and replication is ready: replication's own check passes earlier, when the
 /// application could not yet serve.</summary>

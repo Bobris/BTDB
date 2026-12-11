@@ -295,12 +295,19 @@ public class EventPublisherTest
         {
             Assert.False(Ambient.IsQuery);
             Assert.Equal(Ambient.CurrentEvent!.EventId, Ambient.EventId);
+            Assert.Equal(Ambient.CurrentEvent!.When, Ambient.When);
             Assert.Throws<InvalidOperationException>(() => Ambient.PublishEventAsync(new AddPure()));
         };
         await ap.PublishAsync(new AddPure { Amount = 1 });
-        await Task.WhenAll(Task.Run(() => { using var scope = ap.StartQuery(); Assert.Single(Ambient.Relation<IEntries>()); }),
+        await Task.WhenAll(Task.Run(() =>
+            {
+                using var scope = ap.StartQuery();
+                Assert.Single(Ambient.Relation<IEntries>());
+                Assert.Throws<InvalidOperationException>(() => Ambient.When);
+            }),
             Task.Run(() => { using var scope = bp.StartQuery(); Assert.Empty(Ambient.Relation<IEntries>()); }));
         Assert.Throws<InvalidOperationException>(() => Ambient.Relation<IEntries>());
+        Assert.Throws<InvalidOperationException>(() => Ambient.When);
     }
 
     [Fact]

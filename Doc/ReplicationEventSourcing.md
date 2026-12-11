@@ -156,7 +156,7 @@ and `PublishAndWaitEventAsync` forward to that scope's publisher and, once this 
 scope's snapshot, so later reads in the scope see it. Different publishers and their databases remain
 isolated even in one process.
 
-During consumption the wrapper installs the event's writer, `CurrentEvent`, `EventId`, `IsQuery = false` and
+During consumption the wrapper installs the event's writer, `CurrentEvent`, `EventId`, `When`, `IsQuery = false` and
 `IsReplay`. `Ambient.Transaction` is borrowed: never commit or dispose it. `AllocateId` increments ObjectDB user Ulong
 slot 2 inside the transaction; reserve that slot for this allocator. `ReserveIdsUpTo(id)` raises it, never lowers
 it, so later IDs stay above IDs imported from elsewhere. The context closes at the end of the handler.

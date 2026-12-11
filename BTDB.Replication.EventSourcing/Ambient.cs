@@ -22,6 +22,8 @@ public static class Ambient
     public static bool IsReplay => GetContext().Replay;
     public static Event? CurrentEvent => GetContext().Event;
     public static ulong EventId => GetContext().Event?.EventId ?? 0;
+    /// <summary>UTC timestamp of the event currently being consumed.</summary>
+    public static DateTime When => GetContext().Event?.When ?? throw new InvalidOperationException("Not consuming an event.");
     public static EventClusterSnapshot Cluster => GetContext().Publisher.Cluster;
 
     /// <summary>Run after the complete batch becomes visible, in registration order with a fresh query scope.

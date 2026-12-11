@@ -1,3 +1,6 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
 namespace BTDB.Replication.Node;
 
 /// <summary>
@@ -43,3 +46,10 @@ public sealed record StorageVersionsDto(bool Supported, StorageVersionGroupDto[]
 /// of its blobs and its soft-deleted blobs, each as a count and a summed length.</summary>
 public sealed record StorageVersionGroupDto(string Prefix, long Current, long CurrentLength, long Versions, long VersionsLength,
     long Deleted, long DeletedLength);
+
+/// <summary>Source-generated JSON metadata for the node's storage report DTOs, registered automatically by
+/// <see cref="BTDBNodeHosting.AddBTDBNode"/>.</summary>
+[JsonSourceGenerationOptions(JsonSerializerDefaults.Web)]
+[JsonSerializable(typeof(StorageReportDto))]
+[JsonSerializable(typeof(StorageVersionsDto))]
+public sealed partial class BTDBNodeJsonContext : JsonSerializerContext;

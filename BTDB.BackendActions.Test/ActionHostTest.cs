@@ -1,4 +1,5 @@
 using BTDB.Replication;
+using BTDB.Replication.EventSourcing;
 using Xunit;
 
 namespace BTDB.BackendActions.Test;
@@ -495,5 +496,71 @@ public class ActionHostTest : IAsyncLifetime
         Assert.Equal((id, ActionOutcomeKind.Completed, 2ul, "done 2"),
             (Outcomes[0].Id, Outcomes[0].Kind, Outcomes[0].Attempt, Outcomes[0].Result));
         Assert.Equal([(id, 1ul), (id, 2ul)], _node.Recorder.Started);
+    }
+
+    [Fact]
+    public async Task ExecuteAsyncRunsInsideAnAmbientQueryScope()
+    {
+        var probe = new AmbientProbeHandler();
+        await _node.DisposeAsync();
+        _node = await Node.StartAsync(_data, _metadata, _time, register: (actions, _) => actions.Register(probe));
+        StartHost();
+        var id = await Enqueue(new AmbientProbeInput());
+        await UntilAsync(() => probe.Finished.Task.IsCompleted);
+        var outcome = await probe.Finished.Task;
+        Assert.Equal(ActionOutcomeKind.Completed, outcome.Kind);
+        Assert.Equal("ok", outcome.Result?.Text);
+        Assert.Equal(id, probe.SeenId);
+        Assert.True(probe.SawPartialInSameScope);
+        Assert.True(probe.SawFollowUpAfterPublish);
+        Assert.True(probe.FinishedWhen > DateTime.MinValue);
+    }
+
+    public sealed class AmbientProbeInput : ActionInput<OrderResult>;
+
+    sealed class AmbientProbeHandler : IActionHandler<AmbientProbeInput, OrderResult>
+    {
+        public readonly TaskCompletionSource<ActionOutcome<OrderResult>> Finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public QualifiedActionId SeenId;
+        public bool SawPartialInSameScope;
+        public bool SawFollowUpAfterPublish;
+        public DateTime FinishedWhen;
+
+        public async Task<ActionResult<OrderResult>> ExecuteAsync(AmbientProbeInput input, IActionContext context)
+        {
+            // Ambient query scope is already open without calling context.StartQuery().
+            Assert.True(Ambient.IsQuery);
+            var row = Ambient.Relation<IQueuedActions>().FindByIdOrDefault(context.Id.TenantId, context.Id.ActionId);
+            Assert.NotNull(row);
+            SeenId = new(row.TenantId, row.ActionId);
+
+            // Re-entrant StartQuery() stays valid and does not close the outer scope.
+            using (context.StartQuery())
+                Assert.True(Ambient.IsQuery);
+            Assert.True(Ambient.IsQuery);
+
+            // SubmitPartialAsync refreshes the ambient query snapshot so subsequent reads see the applied event.
+            Assert.DoesNotContain("probe-suspend", Ambient.Relation<IBackendActionsStates>().FindByIdOrDefault(0)?.Suspended ?? []);
+            await context.SubmitPartialAsync(new ActionsSuspended { Names = ["probe-suspend"], Suspended = true });
+            SawPartialInSameScope = Ambient.Relation<IBackendActionsStates>().FindByIdOrDefault(0)?.Suspended.Contains("probe-suspend") == true;
+            await context.SubmitPartialAsync(new ActionsSuspended { Names = ["probe-suspend"], Suspended = false });
+
+            // Ambient.PublishAndWaitEventAsync works directly inside ExecuteAsync and refreshes the snapshot.
+            var enqueued = await Ambient.PublishAndWaitEventAsync(new ActionEnqueued
+            {
+                Input = new ProcessOrder { Amount = 42 }, Priority = ActionPriority.Low
+            }, context.Cancellation);
+            SawFollowUpAfterPublish = Ambient.Relation<IQueuedActions>().FindByIdOrDefault(enqueued.TenantId, enqueued.ActionId) != null;
+
+            Ambient.TemporaryCloseTransaction();
+            Assert.NotNull(Ambient.Relation<IQueuedActions>().FindByIdOrDefault(context.Id.TenantId, context.Id.ActionId));
+            return new OrderResult { Text = "ok" };
+        }
+
+        public void OnFinished(AmbientProbeInput input, ActionOutcome<OrderResult> outcome)
+        {
+            FinishedWhen = Ambient.When;
+            Finished.TrySetResult(outcome);
+        }
     }
 }

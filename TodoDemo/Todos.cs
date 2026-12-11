@@ -183,7 +183,7 @@ public sealed class ClearCompletedHandler(BTDBNode node, BackendActions actions)
         }
         Ambient.Relation<ICleanupTable>().Upsert(new Cleanup
         {
-            Id = 1, Node = outcome.Result?.Node ?? "", Removed = done.Count, At = Ambient.CurrentEvent!.When
+            Id = 1, Node = outcome.Result?.Node ?? "", Removed = done.Count, At = Ambient.When
         });
     }
 }

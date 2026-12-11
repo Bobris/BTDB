@@ -1,3 +1,4 @@
+using System.Reflection;
 using Azure.Core;
 using BTDB.BackendActions;
 using BTDB.ODBLayer;
@@ -20,6 +21,10 @@ public sealed class BTDBNodeOptions
     /// <summary>Raise this with every change to persisted relations: a node of a higher generation takes over from older
     /// nodes and publishes its schema, and older builds can never lead again.</summary>
     public required ulong ApplicationGeneration { get; init; }
+
+    /// <summary>Assemblies containing source-generated BTDB relations, event handlers or backend action handlers.
+    /// Their module initializers are executed before discovery so separate domain projects work automatically.</summary>
+    public IReadOnlyList<Assembly>? DomainAssemblies { get; init; }
 
     /// <summary>Relations of the database. <see cref="BackendActions.RelationTypes"/> are added when missing.
     /// When omitted, every source-generated relation interface is registered (filtered by
@@ -62,6 +67,10 @@ public sealed class BTDBNodeOptions
     /// <summary>Options of the EventLog, such as retention of additional topics. Every node must give the same
     /// answers.</summary>
     public EventLogOptions? EventLog { get; init; }
+
+    /// <summary>Worker CPU capacity for backend actions (100 is one core); null defaults to 100 per processor
+    /// (at least 1000). Applied before <see cref="ConfigureActions"/>.</summary>
+    public int? ActionWorkerCpu { get; init; }
 
     /// <summary>Adjusts the backend actions host after the node's defaults: a 10 s worker timeout, a 15 s lease, a 3 s poll,
     /// 100 CPU units per core (at least 1000) and the host's <see cref="TimeProvider"/>.</summary>

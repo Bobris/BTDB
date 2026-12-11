@@ -168,7 +168,11 @@ internal sealed class ActionWorker(BackendActions actions, EventPublisher publis
         public Ambient.Scope StartQuery() => worker._publisher.StartQuery();
         internal Task Task { get; set; } = Task.CompletedTask;
 
-        public ValueTask SubmitPartialAsync(PureEvent ev) => worker._publisher.PublishAsync(ev, _cancel.Token);
+        public ValueTask SubmitPartialAsync(PureEvent ev)
+        {
+            using (StartQuery())
+                return Ambient.PublishEventAsync(ev, _cancel.Token);
+        }
 
         public void AdjustResources(int cpuDelta) => Interlocked.Add(ref _cpuDelta, cpuDelta);
 
@@ -230,16 +234,19 @@ internal sealed class ActionWorker(BackendActions actions, EventPublisher publis
                 try
                 {
                     _cancel.Token.ThrowIfCancellationRequested();
-                    var (kind, result) = await type.Execute(input, this).ConfigureAwait(false);
-                    if (kind == ActionResultKind.Completed)
+                    using (StartQuery())
                     {
-                        finished.Result = result;
-                        finished.Kind = ActionOutcomeKind.Completed;
-                    }
-                    else
-                    {
-                        if (kind == ActionResultKind.Interrupted) progress = result;
-                        Acknowledge(finished, kind == ActionResultKind.Interrupted);
+                        var (kind, result) = await type.Execute(input, this).ConfigureAwait(false);
+                        if (kind == ActionResultKind.Completed)
+                        {
+                            finished.Result = result;
+                            finished.Kind = ActionOutcomeKind.Completed;
+                        }
+                        else
+                        {
+                            if (kind == ActionResultKind.Interrupted) progress = result;
+                            Acknowledge(finished, kind == ActionResultKind.Interrupted);
+                        }
                     }
                 }
                 // Only the handler's OperationCanceledException or returned acknowledgement ends the attempt as
