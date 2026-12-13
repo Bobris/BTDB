@@ -64,13 +64,15 @@ public sealed class HttpEventLogPeerTransport : IEventLogPeerTransport, IDisposa
         {
             var request = EventLogWire.DecodeSubmit(body);
             var result = await handler.SubmitAsync(request, context.RequestAborted).ConfigureAwait(false);
-            await WriteAsync(response, EventLogWire.Encode(result), context.RequestAborted).ConfigureAwait(false);
+            await PeerHttpHandler.WriteOctetStreamAsync(response, EventLogWire.Encode(result), context.RequestAborted)
+                .ConfigureAwait(false);
         }));
         group.MapPost("/bounds", context => HandleAsync(context, async (body, response) =>
         {
             var (topic, _) = EventLogWire.DecodeTopic(body);
             var result = await handler.GetBoundsAsync(topic, context.RequestAborted).ConfigureAwait(false);
-            await WriteAsync(response, EventLogWire.Encode(result), context.RequestAborted).ConfigureAwait(false);
+            await PeerHttpHandler.WriteOctetStreamAsync(response, EventLogWire.Encode(result), context.RequestAborted)
+                .ConfigureAwait(false);
         }));
         group.MapPost("/subscribe", context => HandleAsync(context, async (body, response) =>
         {
@@ -87,13 +89,6 @@ public sealed class HttpEventLogPeerTransport : IEventLogPeerTransport, IDisposa
         }));
         IsMapped = true;
         return group;
-    }
-
-    static async Task WriteAsync(HttpResponse response, byte[] bytes, CancellationToken cancellation)
-    {
-        response.ContentType = "application/octet-stream";
-        response.ContentLength = bytes.Length;
-        await response.Body.WriteAsync(bytes, cancellation).ConfigureAwait(false);
     }
 
     bool Authenticated(HttpContext context)
@@ -121,8 +116,9 @@ public sealed class HttpEventLogPeerTransport : IEventLogPeerTransport, IDisposa
             // The server's own body limit (Kestrel: about 30 MB) would otherwise reject large submissions first.
             if (context.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } bodyLimit)
                 bodyLimit.MaxRequestBodySize = _maximumMessageBytes;
-            var body = await ReadBoundedAsync(context.Request.Body, context.Request.ContentLength, _maximumMessageBytes,
-                context.RequestAborted).ConfigureAwait(false);
+            var body = await PeerHttpHandler.ReadBoundedAsync(context.Request.Body, context.Request.ContentLength,
+                _maximumMessageBytes, "Event log message exceeds its size limit.", context.RequestAborted)
+                .ConfigureAwait(false);
             await handle(body, context.Response).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested) { context.Abort(); }
@@ -139,26 +135,6 @@ public sealed class HttpEventLogPeerTransport : IEventLogPeerTransport, IDisposa
                 context.Response.Clear();
                 context.Response.StatusCode = status;
             }
-        }
-    }
-
-    static async Task<byte[]> ReadBoundedAsync(Stream stream, long? length, int maximum, CancellationToken cancellation)
-    {
-        if (length is { } declared)
-        {
-            if (declared < 0 || declared > maximum) throw new IOException("Event log message exceeds its size limit.");
-            var exact = new byte[declared];
-            await stream.ReadExactlyAsync(exact, cancellation).ConfigureAwait(false);
-            return exact;
-        }
-        using var result = new MemoryStream();
-        var buffer = new byte[81920];
-        while (true)
-        {
-            var count = await stream.ReadAsync(buffer, cancellation).ConfigureAwait(false);
-            if (count == 0) return result.ToArray();
-            if (result.Length + count > maximum) throw new IOException("Event log message exceeds its size limit.");
-            result.Write(buffer, 0, count);
         }
     }
 
@@ -198,8 +174,8 @@ public sealed class HttpEventLogPeerTransport : IEventLogPeerTransport, IDisposa
     {
         using var response = await SendAsync(endpoint, operation, body, false, cancellation).ConfigureAwait(false);
         await using var stream = await response.Content.ReadAsStreamAsync(cancellation).ConfigureAwait(false);
-        return await ReadBoundedAsync(stream, response.Content.Headers.ContentLength, _maximumMessageBytes, cancellation)
-            .ConfigureAwait(false);
+        return await PeerHttpHandler.ReadBoundedAsync(stream, response.Content.Headers.ContentLength,
+            _maximumMessageBytes, "Event log message exceeds its size limit.", cancellation).ConfigureAwait(false);
     }
 
     public async ValueTask<EventLogSubmitResponse> SubmitAsync(string endpoint, EventLogSubmitRequest request,

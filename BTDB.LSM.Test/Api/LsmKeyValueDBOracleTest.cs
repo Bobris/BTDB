@@ -355,8 +355,9 @@ public class LsmKeyValueDBOracleTest(ITestOutputHelper output)
         foreach (var component in view.Components)
         {
             var found = component.TryGet(key, out var entry);
-            var seek = component.SeekGE(key, true, out var seekEntry);
-            parts.Add($"[{component.GetType().Name} get {found} {(found ? $"{entry.IsSet}/{entry.ExistsBelow}/{Hex(entry.Value.ToArray())}" : "")} seek {(seek ? Hex(seekEntry.Key) + "=" + Hex(seekEntry.Value.ToArray()) : "-")} covers {component.Tombstones.Covers(key)}]");
+            var cursor = component.CreateCursor();
+            var seek = cursor.SeekGE(key, true);
+            parts.Add($"[{component.GetType().Name} get {found} {(found ? $"{entry.IsSet}/{entry.ExistsBelow}/{Hex(entry.Value.ToArray())}" : "")} seek {(seek ? Hex(cursor.Current.Key) + "=" + Hex(cursor.Current.Value.ToArray()) : "-")} covers {component.Tombstones.Covers(key)}]");
         }
 
         return string.Join(" ", parts);

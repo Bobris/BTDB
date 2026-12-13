@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
-using System.Diagnostics.SymbolStore;
 using System.Linq;
 using System.Text;
 using Microsoft.CodeAnalysis;
@@ -118,9 +117,7 @@ public class SourceGenerator : IIncrementalGenerator
                         return null!;
                     if (syntaxContext.Node is DelegateDeclarationSyntax)
                     {
-                        if (!symbol.GetAttributes().Any(a =>
-                                a.AttributeClass is { Name: AttributeName } attr &&
-                                attr.InBTDBNamespace()))
+                        if (!HasGenerateAttribute(symbol))
                         {
                             return null!;
                         }
@@ -130,23 +127,23 @@ public class SourceGenerator : IIncrementalGenerator
                             return null!;
                         }
 
-                        var containingNamespace = symbol.ContainingNamespace;
-                        var namespaceName = containingNamespace.IsGlobalNamespace
-                            ? null
-                            : containingNamespace.ToDisplayString();
+                        var namespaceName = GetNamespaceName(symbol);
                         var delegateName = symbol.Name;
                         var returnType =
                             symbol.DelegateInvokeMethod!.ReturnType.ToDisplayString(
                                 SymbolDisplayFormat.FullyQualifiedFormat);
-                        var parameters = symbol.DelegateInvokeMethod!.Parameters.Select(p => new ParameterInfo(p.Name,
-                                p.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
-                                DetectDependencyName(p),
-                                p.Type.IsReferenceType,
-                                p.IsOptional || p.NullableAnnotation == NullableAnnotation.Annotated,
-                                p.HasExplicitDefaultValue
-                                    ? CSharpSyntaxUtilities.FormatLiteral(p.ExplicitDefaultValue, new(p.Type))
-                                    : null,
-                                GetEnumUnderlyingType(p.Type)))
+                        var parameters = symbol.DelegateInvokeMethod!.Parameters.Select(p =>
+                            {
+                                var typeName = p.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+                                return new ParameterInfo(p.Name,
+                                    typeName,
+                                    DetectDependencyName(p),
+                                    p.Type.IsReferenceType,
+                                    p.IsOptional || p.NullableAnnotation == NullableAnnotation.Annotated,
+                                    p.HasExplicitDefaultValue
+                                        ? CSharpSyntaxUtilities.FormatLiteral(p.ExplicitDefaultValue, typeName)
+                                        : null);
+                            })
                             .ToArray();
                         return new(GenerationType.Delegate, namespaceName, delegateName,
                             symbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat), null, false, false, false,
@@ -176,10 +173,7 @@ public class SourceGenerator : IIncrementalGenerator
                                 .Select(p => p.Modifiers + " " + p.Keyword.ValueText + " " + p.Identifier.Text +
                                              p.TypeParameterList)
                                 .ToArray();
-                            var containingNamespace = symbol.ContainingNamespace;
-                            var namespaceName = containingNamespace.IsGlobalNamespace
-                                ? null
-                                : containingNamespace.ToDisplayString();
+                            var namespaceName = GetNamespaceName(symbol);
                             var interfaceName = symbol.Name;
                             return new(GenerationType.Interface, namespaceName, interfaceName,
                                 symbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat), null, false, false,
@@ -192,7 +186,7 @@ public class SourceGenerator : IIncrementalGenerator
                         }
                     }
 
-                    if (syntaxContext.Node is ClassDeclarationSyntax classDeclarationSyntax)
+                    if (syntaxContext.Node is (ClassDeclarationSyntax or RecordDeclarationSyntax) and TypeDeclarationSyntax typeDeclarationSyntax)
                     {
                         if (symbol.IsGenericType)
                         {
@@ -205,9 +199,7 @@ public class SourceGenerator : IIncrementalGenerator
                         }
 
                         // If it has GenerateForAttribute then it has priority over GenerateAttribute
-                        if (symbol.GetAttributes().Any(a =>
-                                a.AttributeClass is { Name: GenerateForName } attr &&
-                                attr.InBTDBNamespace()))
+                        if (HasGenerateForAttribute(symbol))
                             return null;
                         if (!HasGenerateAttribute(symbol)
                             && !symbol.AllInterfaces.Any(HasGenerateAttribute)
@@ -216,41 +208,10 @@ public class SourceGenerator : IIncrementalGenerator
                             return null;
                         }
 
-                        var isPartial = classDeclarationSyntax.Modifiers
+                        var isPartial = typeDeclarationSyntax.Modifiers
                             .Any(m => m.ValueText == "partial");
 
-                        return GenerationInfoForClass(symbol, classDeclarationSyntax, isPartial, null, semanticModel,
-                            [], [], false);
-                    }
-
-                    if (syntaxContext.Node is RecordDeclarationSyntax recordDeclarationSyntax)
-                    {
-                        if (symbol.IsGenericType)
-                        {
-                            return null;
-                        }
-
-                        if (symbol.DeclaredAccessibility == Accessibility.Protected)
-                        {
-                            return null;
-                        }
-
-                        // If it has GenerateForAttribute then it has priority over GenerateAttribute
-                        if (symbol.GetAttributes().Any(a =>
-                                a.AttributeClass is { Name: GenerateForName } attr &&
-                                attr.InBTDBNamespace()))
-                            return null;
-                        if (!HasGenerateAttribute(symbol)
-                            && !symbol.AllInterfaces.Any(HasGenerateAttribute)
-                            && !HasGenerateAttributeOnBaseTypeHierarchy(symbol.BaseType))
-                        {
-                            return null;
-                        }
-
-                        var isPartial = recordDeclarationSyntax.Modifiers
-                            .Any(m => m.ValueText == "partial");
-
-                        return GenerationInfoForClass(symbol, recordDeclarationSyntax, isPartial, null, semanticModel,
+                        return GenerationInfoForClass(symbol, typeDeclarationSyntax, isPartial, null, semanticModel,
                             [], [], false);
                     }
 
@@ -267,10 +228,20 @@ public class SourceGenerator : IIncrementalGenerator
         EventHandlersGeneration.Register(context);
     }
 
+    static string? GetNamespaceName(ISymbol symbol) =>
+        symbol.ContainingNamespace.IsGlobalNamespace ? null : symbol.ContainingNamespace.ToDisplayString();
+
     static bool HasGenerateAttribute(ISymbol symbol)
     {
         return symbol.GetAttributes().Any(a =>
             a.AttributeClass is { Name: AttributeName } attr &&
+            attr.InBTDBNamespace());
+    }
+
+    static bool HasGenerateForAttribute(ISymbol symbol)
+    {
+        return symbol.GetAttributes().Any(a =>
+            a.AttributeClass is { Name: GenerateForName } attr &&
             attr.InBTDBNamespace());
     }
 
@@ -387,85 +358,28 @@ public class SourceGenerator : IIncrementalGenerator
 
             if (method.Name.StartsWith("FindBy", StringComparison.Ordinal))
             {
-                var (indexName, hasOrDefault) = StripVariant(secondaryKeys, method.Name, true);
-                if (method.ReturnType is INamedTypeSymbol
+                var (indexName, _) = StripVariant(secondaryKeys, method.Name, true);
+                var itemType = method.ReturnType is INamedTypeSymbol
                     {
                         TypeKind: TypeKind.Interface,
                         OriginalDefinition.SpecialType: SpecialType.System_Collections_Generic_IEnumerable_T
-                    } enumerableReturnType)
+                        or SpecialType.System_Collections_Generic_ICollection_T
+                        or SpecialType.System_Collections_Generic_IReadOnlyCollection_T
+                    } collectionReturnType
+                    ? collectionReturnType.TypeArguments.FirstOrDefault()
+                    : method.ReturnType;
+                if (itemType is not INamedTypeSymbol { TypeKind: TypeKind.Class })
                 {
-                    var itemType = enumerableReturnType.TypeArguments.FirstOrDefault();
-                    if (itemType is not INamedTypeSymbol { TypeKind: TypeKind.Class })
-                    {
-                        return GenerationError("BTDB0042",
-                            $"Return type of '{method.Name}' must be class or IEnumerable<T>/ICollection<T>/IReadOnlyCollection<T> where T is class",
-                            method.Locations[0]);
-                    }
-
-                    if (!SerializableType(itemType))
-                    {
-                        return GenerationError("BTDB0043",
-                            $"Return type of '{method.Name}' must use serializable class type",
-                            method.Locations[0]);
-                    }
+                    return GenerationError("BTDB0042",
+                        $"Return type of '{method.Name}' must be class or IEnumerable<T>/ICollection<T>/IReadOnlyCollection<T> where T is class",
+                        method.Locations[0]);
                 }
-                else if (method.ReturnType is INamedTypeSymbol
-                         {
-                             TypeKind: TypeKind.Interface,
-                             OriginalDefinition.SpecialType: SpecialType.System_Collections_Generic_ICollection_T
-                         } collectionReturnType)
-                {
-                    var itemType = collectionReturnType.TypeArguments.FirstOrDefault();
-                    if (itemType is not INamedTypeSymbol { TypeKind: TypeKind.Class })
-                    {
-                        return GenerationError("BTDB0042",
-                            $"Return type of '{method.Name}' must be class or IEnumerable<T>/ICollection<T>/IReadOnlyCollection<T> where T is class",
-                            method.Locations[0]);
-                    }
 
-                    if (!SerializableType(itemType))
-                    {
-                        return GenerationError("BTDB0043",
-                            $"Return type of '{method.Name}' must use serializable class type",
-                            method.Locations[0]);
-                    }
-                }
-                else if (method.ReturnType is INamedTypeSymbol
-                         {
-                             TypeKind: TypeKind.Interface,
-                             OriginalDefinition.SpecialType: SpecialType.System_Collections_Generic_IReadOnlyCollection_T
-                         } readOnlyCollectionReturnType)
+                if (!SerializableType(itemType))
                 {
-                    var itemType = readOnlyCollectionReturnType.TypeArguments.FirstOrDefault();
-                    if (itemType is not INamedTypeSymbol { TypeKind: TypeKind.Class })
-                    {
-                        return GenerationError("BTDB0042",
-                            $"Return type of '{method.Name}' must be class or IEnumerable<T>/ICollection<T>/IReadOnlyCollection<T> where T is class",
-                            method.Locations[0]);
-                    }
-
-                    if (!SerializableType(itemType))
-                    {
-                        return GenerationError("BTDB0043",
-                            $"Return type of '{method.Name}' must use serializable class type",
-                            method.Locations[0]);
-                    }
-                }
-                else
-                {
-                    if (method.ReturnType.TypeKind != TypeKind.Class)
-                    {
-                        return GenerationError("BTDB0042",
-                            $"Return type of '{method.Name}' must be class or IEnumerable<T>/ICollection<T>/IReadOnlyCollection<T> where T is class",
-                            method.Locations[0]);
-                    }
-
-                    if (!SerializableType(method.ReturnType))
-                    {
-                        return GenerationError("BTDB0043",
-                            $"Return type of '{method.Name}' must use serializable class type",
-                            method.Locations[0]);
-                    }
+                    return GenerationError("BTDB0043",
+                        $"Return type of '{method.Name}' must use serializable class type",
+                        method.Locations[0]);
                 }
 
                 var findByError = CheckParamsNamesAndTypes(method, indexName, itemGenInfo.Fields, primaryKeyFields,
@@ -484,7 +398,7 @@ public class SourceGenerator : IIncrementalGenerator
                         method.Locations[0]);
                 }
 
-                var (indexName, hasOrDefault) = StripVariant(secondaryKeys, method.Name, true);
+                var (indexName, _) = StripVariant(secondaryKeys, method.Name, true);
 
                 // Check if last parameter is IOrderer[]
                 var lastParameterIsIOrdererArray = CheckIfLastParameterIsIOrdererArray(method);
@@ -494,8 +408,9 @@ public class SourceGenerator : IIncrementalGenerator
 
                 if (constraintParamCount > 0)
                 {
-                    var validationError = ValidateFirstByConstraintParameters(method, indexName,
-                        itemGenInfo.Fields, primaryKeyFields, secondaryKeys, 0, constraintParamCount);
+                    var validationError = ValidateIndexConstraintParameters(method, indexName,
+                        itemGenInfo.Fields, primaryKeyFields, secondaryKeys, 0, constraintParamCount,
+                        "BTDB0028", $"Too many constraint parameters for index '{indexName}' in method '{method.Name}'");
                     if (validationError != null)
                         return validationError;
                 }
@@ -505,15 +420,16 @@ public class SourceGenerator : IIncrementalGenerator
 
             if (method.Name.StartsWith("ScanBy"))
             {
-                var (indexName, hasOrDefault) = StripVariant(secondaryKeys, method.Name, false);
+                var (indexName, _) = StripVariant(secondaryKeys, method.Name, false);
                 // Check if return type is IEnumerable<T>
                 if (!IsIEnumerableOfTWhereTIsClass(method.ReturnType))
                     return GenerationError("BTDB0019",
                         $"Return type of '{method.Name}' must be IEnumerable<T>",
                         method.Locations[0]);
 
-                var scanByError = CheckParamsNamesAndTypesScanBy(method, indexName, itemGenInfo.Fields,
-                    primaryKeyFields, uint.MaxValue, secondaryKeys, false);
+                var scanByError = ValidateIndexConstraintParameters(method, indexName, itemGenInfo.Fields,
+                    primaryKeyFields, secondaryKeys, 0, method.Parameters.Length,
+                    "BTDB0016", $"Too many parameters for index '{indexName}'");
                 if (scanByError != null) return scanByError;
                 continue;
             }
@@ -575,9 +491,9 @@ public class SourceGenerator : IIncrementalGenerator
                 // Validate the constraint parameters
                 if (constraintParamCount > 0)
                 {
-                    var validationError = ValidateGatherByConstraintParameters(method, indexName,
+                    var validationError = ValidateIndexConstraintParameters(method, indexName,
                         itemGenInfo.Fields, primaryKeyFields, secondaryKeys, 3, constraintParamCount,
-                        lastParameterIsIOrdererArray);
+                        "BTDB0026", $"Too many constraint parameters for index '{indexName}' in method '{method.Name}'");
                     if (validationError != null)
                         return validationError;
                 }
@@ -756,8 +672,9 @@ public class SourceGenerator : IIncrementalGenerator
                         method.Locations[0]);
                 }
 
-                var removeWithSizesError = ValidateFirstByConstraintParameters(method, "Id", itemGenInfo.Fields,
-                    primaryKeyFields, secondaryKeys, 0, method.Parameters.Length);
+                var removeWithSizesError = ValidateIndexConstraintParameters(method, "Id", itemGenInfo.Fields,
+                    primaryKeyFields, secondaryKeys, 0, method.Parameters.Length,
+                    "BTDB0028", $"Too many constraint parameters for index 'Id' in method '{method.Name}'");
                 if (removeWithSizesError != null) return removeWithSizesError;
                 continue;
             }
@@ -843,10 +760,7 @@ public class SourceGenerator : IIncrementalGenerator
             return null;
         }
 
-        var containingNamespace = symbol.ContainingNamespace;
-        var namespaceName = containingNamespace.IsGlobalNamespace
-            ? null
-            : containingNamespace.ToDisplayString();
+        var namespaceName = GetNamespaceName(symbol);
         var interfaceName = symbol.Name;
         var persistedName = ExtractPersistedName(symbol);
         var generationInfo = GenerationInfoForClass(namedRelationType, null, false, null, semanticModel,
@@ -865,6 +779,18 @@ public class SourceGenerator : IIncrementalGenerator
         var methodsList = new List<MethodInfo>(methods.Count);
         var variantsGenerationInfos = new List<GenerationInfo>();
         var loadTypes = new HashSet<TypeRef> { new(relationType) };
+
+        void AddVariant(ITypeSymbol type)
+        {
+            var variantInfo = GenerationInfoForClass((INamedTypeSymbol)type, null, false,
+                null, semanticModel, [], [], false);
+            if (variantInfo != null)
+            {
+                loadTypes.Add(new(type));
+                variantsGenerationInfos.Add(variantInfo);
+            }
+        }
+
         foreach (var method in methods)
         {
             methodsList.Add(new(method.Name, IfVoidNull(method.ReturnType),
@@ -896,14 +822,7 @@ public class SourceGenerator : IIncrementalGenerator
                         !SymbolEqualityComparer.Default.Equals(typeArgument, relationType) &&
                         SerializableType(typeArgument))
                     {
-                        var variantInfo = GenerationInfoForClass(
-                            (INamedTypeSymbol)typeArgument, null, false,
-                            null, semanticModel, [], [], false);
-                        if (variantInfo != null)
-                        {
-                            loadTypes.Add(new(typeArgument));
-                            variantsGenerationInfos.Add(variantInfo);
-                        }
+                        AddVariant(typeArgument);
                     }
                 }
                 // If return type is BTDB.ODBLayer.IOrderedDictionaryEnumerator<,>
@@ -915,27 +834,13 @@ public class SourceGenerator : IIncrementalGenerator
                     var valueType = methodReturnType.TypeArguments[1];
                     if (SerializableType(valueType))
                     {
-                        var variantInfo = GenerationInfoForClass(
-                            (INamedTypeSymbol)valueType, null, false,
-                            null, semanticModel, [], [], false);
-                        if (variantInfo != null)
-                        {
-                            loadTypes.Add(new(valueType));
-                            variantsGenerationInfos.Add(variantInfo);
-                        }
+                        AddVariant(valueType);
                     }
                 }
             }
             else if (method.Name == "IterateById")
             {
-                var valueType = method.Parameters[method.Parameters.Length - 1].Type;
-                var variantInfo = GenerationInfoForClass((INamedTypeSymbol)valueType, null, false,
-                    null, semanticModel, [], [], false);
-                if (variantInfo != null)
-                {
-                    loadTypes.Add(new(valueType));
-                    variantsGenerationInfos.Add(variantInfo);
-                }
+                AddVariant(method.Parameters[method.Parameters.Length - 1].Type);
             }
             else if (method.Name.StartsWith("FindBy") ||
                      method.Name.StartsWith("FirstBy") ||
@@ -943,14 +848,7 @@ public class SourceGenerator : IIncrementalGenerator
             {
                 if (methodReturnType != null && SerializableType(methodReturnType))
                 {
-                    var variantInfo = GenerationInfoForClass(
-                        methodReturnType, null, false,
-                        null, semanticModel, [], [], false);
-                    if (variantInfo != null)
-                    {
-                        loadTypes.Add(new(methodReturnType));
-                        variantsGenerationInfos.Add(variantInfo);
-                    }
+                    AddVariant(methodReturnType);
                 }
             }
             else if (method.Name.StartsWith("GatherBy"))
@@ -967,14 +865,7 @@ public class SourceGenerator : IIncrementalGenerator
                     var typeArgument = collectionType.TypeArguments.FirstOrDefault();
                     if (typeArgument != null && SerializableType(typeArgument))
                     {
-                        var variantInfo = GenerationInfoForClass(
-                            (INamedTypeSymbol)typeArgument, null, false,
-                            null, semanticModel, [], [], false);
-                        if (variantInfo != null)
-                        {
-                            loadTypes.Add(new(typeArgument));
-                            variantsGenerationInfos.Add(variantInfo);
-                        }
+                        AddVariant(typeArgument);
                     }
                 }
             }
@@ -1005,33 +896,14 @@ public class SourceGenerator : IIncrementalGenerator
         return false;
     }
 
-    static bool IsEnumerableOrCollectionOfTWhereTIsClass(ITypeSymbol methodReturnType)
-    {
-        if (IsIEnumerableOfTWhereTIsClass(methodReturnType))
+    static bool IsEnumerableOrCollectionOfTWhereTIsClass(ITypeSymbol methodReturnType) =>
+        methodReturnType is INamedTypeSymbol
         {
-            return true;
-        }
-
-        if (methodReturnType is INamedTypeSymbol
-            {
-                TypeKind: TypeKind.Interface,
-                OriginalDefinition.SpecialType: SpecialType.System_Collections_Generic_ICollection_T
-            } collectionReturnTypeSymbol)
-        {
-            return collectionReturnTypeSymbol.TypeArguments.FirstOrDefault()?.TypeKind == TypeKind.Class;
-        }
-
-        if (methodReturnType is INamedTypeSymbol
-            {
-                TypeKind: TypeKind.Interface,
-                OriginalDefinition.SpecialType: SpecialType.System_Collections_Generic_IReadOnlyCollection_T
-            } readOnlyCollectionReturnTypeSymbol)
-        {
-            return readOnlyCollectionReturnTypeSymbol.TypeArguments.FirstOrDefault()?.TypeKind == TypeKind.Class;
-        }
-
-        return false;
-    }
+            TypeKind: TypeKind.Interface,
+            OriginalDefinition.SpecialType: SpecialType.System_Collections_Generic_IEnumerable_T
+            or SpecialType.System_Collections_Generic_ICollection_T
+            or SpecialType.System_Collections_Generic_IReadOnlyCollection_T
+        } collectionReturnType && collectionReturnType.TypeArguments.FirstOrDefault()?.TypeKind == TypeKind.Class;
 
     static bool ImplementsICollectionOfT(ITypeSymbol typeSymbol)
     {
@@ -1065,23 +937,20 @@ public class SourceGenerator : IIncrementalGenerator
         return false;
     }
 
-    GenerationInfo? CheckParamsNamesAndTypesScanBy(IMethodSymbol method, string indexName,
-        EquatableArray<FieldsInfo> fields, uint[] primaryKeyFields, uint inKeyValueIndex,
-        (string Name, uint[] SecondaryKeyFields, uint ExplicitPrefixLength)[] secondaryKeys,
-        bool lastParameterIsIOrdererArray)
+    static GenerationInfo? ValidateIndexConstraintParameters(IMethodSymbol method, string indexName,
+        EquatableArray<FieldsInfo> fields, uint[] primaryKeyFields,
+        (string Name, uint[] SecondaryKeyFields, uint ExplicitPrefixLength)[] secondaryKeys, int startParamIndex,
+        int constraintParamCount, string tooManyErrorCode, string tooManyErrorMessage)
     {
-        if (ValidateIndexName(method, indexName, primaryKeyFields, inKeyValueIndex, secondaryKeys, out var fi,
+        if (ValidateIndexName(method, indexName, primaryKeyFields, uint.MaxValue, secondaryKeys, out var fi,
                 out var generationError))
             return generationError;
-        var paramCount = method.Parameters.Length - (lastParameterIsIOrdererArray ? 1 : 0);
-        if (paramCount > fi.Length)
+        if (constraintParamCount > fi.Length)
         {
-            return GenerationError("BTDB0016",
-                $"Too many parameters for index '{indexName}'",
-                method.Locations[0]);
+            return GenerationError(tooManyErrorCode, tooManyErrorMessage, method.Locations[0]);
         }
 
-        return ValidateConstraintParameters(method, indexName, fields, fi, 0, paramCount);
+        return ValidateConstraintParameters(method, indexName, fields, fi, startParamIndex, constraintParamCount);
     }
 
 
@@ -1154,48 +1023,6 @@ public class SourceGenerator : IIncrementalGenerator
         }
 
         return null;
-    }
-
-    static GenerationInfo? ValidateGatherByConstraintParameters(IMethodSymbol method, string indexName,
-        EquatableArray<FieldsInfo> fields, uint[] primaryKeyFields,
-        (string Name, uint[] SecondaryKeyFields, uint ExplicitPrefixLength)[] secondaryKeys, int startParamIndex,
-        int constraintParamCount, bool lastParameterIsIOrdererArray)
-    {
-        // Validate index name
-        if (ValidateIndexName(method, indexName, primaryKeyFields, uint.MaxValue, secondaryKeys, out var fi,
-                out var generationError))
-            return generationError;
-
-        // Validate constraint parameter count doesn't exceed index field count
-        if (constraintParamCount > fi.Length)
-        {
-            return GenerationError("BTDB0026",
-                $"Too many constraint parameters for index '{indexName}' in method '{method.Name}'",
-                method.Locations[0]);
-        }
-
-        return ValidateConstraintParameters(method, indexName, fields, fi, startParamIndex, constraintParamCount);
-    }
-
-    static GenerationInfo? ValidateFirstByConstraintParameters(IMethodSymbol method, string indexName,
-        EquatableArray<FieldsInfo> fields, uint[] primaryKeyFields,
-        (string Name, uint[] SecondaryKeyFields, uint ExplicitPrefixLength)[] secondaryKeys, int startParamIndex,
-        int constraintParamCount)
-    {
-        // Validate index name
-        if (ValidateIndexName(method, indexName, primaryKeyFields, uint.MaxValue, secondaryKeys, out var fi,
-                out var generationError))
-            return generationError;
-
-        // Validate constraint parameter count doesn't exceed index field count
-        if (constraintParamCount > fi.Length)
-        {
-            return GenerationError("BTDB0028",
-                $"Too many constraint parameters for index '{indexName}' in method '{method.Name}'",
-                method.Locations[0]);
-        }
-
-        return ValidateConstraintParameters(method, indexName, fields, fi, startParamIndex, constraintParamCount);
     }
 
     /// RemoveByIdPartial takes a primary key prefix and the maximum count of items to remove, and returns their count.
@@ -1530,29 +1357,8 @@ public class SourceGenerator : IIncrementalGenerator
         return result.IndexName.Length == 0 ? (name, false) : result;
     }
 
-    static bool IsInterfaceMethodWithImplementation(IMethodSymbol method)
-    {
-        if (method.ContainingType.TypeKind != TypeKind.Interface)
-        {
-            return false;
-        }
-
-        if (method.IsAbstract)
-        {
-            return false;
-        }
-
-        foreach (var syntaxRef in method.DeclaringSyntaxReferences)
-        {
-            if (syntaxRef.GetSyntax() is MethodDeclarationSyntax methodSyntax &&
-                (methodSyntax.Body != null || methodSyntax.ExpressionBody != null))
-            {
-                return true;
-            }
-        }
-
-        return !method.IsAbstract;
-    }
+    static bool IsInterfaceMethodWithImplementation(IMethodSymbol method) =>
+        method.ContainingType.TypeKind == TypeKind.Interface && !method.IsAbstract;
 
     /// <summary>
     /// Returns null if the return type is void, otherwise returns the fully qualified type name.
@@ -1589,7 +1395,8 @@ public class SourceGenerator : IIncrementalGenerator
             { Kind: TypedConstantKind.Type, Value: ITypeSymbol type } =>
                 $"typeof({type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)})",
             { Kind: TypedConstantKind.Primitive or TypedConstantKind.Enum, Type: { } keyType } =>
-                CSharpSyntaxUtilities.FormatLiteral(key.Value, new(keyType)),
+                CSharpSyntaxUtilities.FormatLiteral(key.Value,
+                    keyType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)),
             _ => null
         };
     }
@@ -1815,10 +1622,7 @@ public class SourceGenerator : IIncrementalGenerator
             }
         }
 
-        var containingNamespace = symbol.ContainingNamespace;
-        var namespaceName = containingNamespace.IsGlobalNamespace
-            ? null
-            : containingNamespace.ToDisplayString();
+        var namespaceName = GetNamespaceName(symbol);
         var className = symbol.Name;
         IMethodSymbol? constructor = null;
         var hasDefaultConstructor = false;
@@ -1853,16 +1657,18 @@ public class SourceGenerator : IIncrementalGenerator
 
         if (constructorParameters != null && constructor == null) return null;
 
-        var parameters = constructor?.Parameters.Select(p => new ParameterInfo(p.Name,
-                p.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
-                DetectDependencyName(p),
-                p.Type.IsReferenceType,
-                p.IsOptional || p.NullableAnnotation == NullableAnnotation.Annotated,
-                p.HasExplicitDefaultValue
-                    ? CSharpSyntaxUtilities.FormatLiteral(p.ExplicitDefaultValue,
-                        new(p.Type))
-                    : null,
-                GetEnumUnderlyingType(p.Type)))
+        var parameters = constructor?.Parameters.Select(p =>
+            {
+                var typeName = p.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+                return new ParameterInfo(p.Name,
+                    typeName,
+                    DetectDependencyName(p),
+                    p.Type.IsReferenceType,
+                    p.IsOptional || p.NullableAnnotation == NullableAnnotation.Annotated,
+                    p.HasExplicitDefaultValue
+                        ? CSharpSyntaxUtilities.FormatLiteral(p.ExplicitDefaultValue, typeName)
+                        : null);
+            })
             .ToArray();
 
         if (hasDefaultConstructor && parameters == null)
@@ -2160,14 +1966,17 @@ public class SourceGenerator : IIncrementalGenerator
 
             methods.Add(new(methodSymbol.Name,
                 methodSymbol.ReturnType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
-                methodSymbol.Parameters.Select(p => new ParameterInfo(p.Name,
-                    p.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
-                    DetectDependencyName(p),
-                    p.Type.IsReferenceType,
-                    p.NullableAnnotation == NullableAnnotation.Annotated, p.HasExplicitDefaultValue
-                        ? CSharpSyntaxUtilities.FormatLiteral(p.ExplicitDefaultValue, new(p.Type))
-                        : null,
-                    GetEnumUnderlyingType(p.Type))).ToArray(),
+                methodSymbol.Parameters.Select(p =>
+                {
+                    var typeName = p.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+                    return new ParameterInfo(p.Name,
+                        typeName,
+                        DetectDependencyName(p),
+                        p.Type.IsReferenceType,
+                        p.NullableAnnotation == NullableAnnotation.Annotated, p.HasExplicitDefaultValue
+                            ? CSharpSyntaxUtilities.FormatLiteral(p.ExplicitDefaultValue, typeName)
+                            : null);
+                }).ToArray(),
                 methodSymbol.DeclaredAccessibility is Accessibility.Public,
                 methodSymbol.ContainingType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
                 Purpose.OnBeforeRemove, GenericHookOwner(methodSymbol, symbol)));
@@ -2179,8 +1988,7 @@ public class SourceGenerator : IIncrementalGenerator
             !HasGenerateAttribute(actionResultType) &&
             !actionResultType.AllInterfaces.Any(HasGenerateAttribute) &&
             !HasGenerateAttributeOnBaseTypeHierarchy(actionResultType.BaseType) &&
-            !actionResultType.GetAttributes().Any(a =>
-                a.AttributeClass is { Name: GenerateForName } attr && attr.InBTDBNamespace()))
+            !HasGenerateForAttribute(actionResultType))
         {
             GatherCollection(model, actionResultType, collections, nested, processed);
         }
@@ -2195,17 +2003,7 @@ public class SourceGenerator : IIncrementalGenerator
 
         var privateConstructor =
             constructor?.DeclaredAccessibility is Accessibility.Private or Accessibility.Protected ||
-            GetAllMembersIncludingBase(symbol)
-                .OfType<IFieldSymbol>()
-                .Where(f => !f.IsStatic)
-                .Any(f =>
-                    f.IsRequired)
-            ||
-            GetAllMembersIncludingBase(symbol)
-                .OfType<IPropertySymbol>()
-                .Where(p => !p.IsStatic)
-                .Any(p =>
-                    p.IsRequired);
+            HandlerGenerationHelpers.HasRequiredMembers(symbol);
         return new GenerationInfo(GenerationType.Class, namespaceName, className,
             symbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat), persistedName, isPartial,
             privateConstructor,
@@ -2221,8 +2019,8 @@ public class SourceGenerator : IIncrementalGenerator
     {
         for (var baseType = symbol.BaseType; baseType != null; baseType = baseType.BaseType)
         {
-            if (baseType is { Name: "ActionInput", Arity: 1, ContainingNamespace: var ns } &&
-                ns.ToDisplayString() == "BTDB.BackendActions" &&
+            if (baseType is { Name: "ActionInput", Arity: 1 } &&
+                baseType.InNamespace("BTDB", "BackendActions") &&
                 baseType.TypeArguments[0] is INamedTypeSymbol resultType)
             {
                 return resultType;
@@ -2658,6 +2456,19 @@ public class SourceGenerator : IIncrementalGenerator
         }
     }
 
+    static string? TryMapCollectionInstance(string fullName, ReadOnlySpan<string> map)
+    {
+        for (var i = 0; i < map.Length; i += 2)
+        {
+            if (fullName.StartsWith(map[i], StringComparison.Ordinal))
+            {
+                return map[i + 1] + fullName.Substring(map[i].Length);
+            }
+        }
+
+        return null;
+    }
+
     static void GatherCollection(SemanticModel model, ITypeSymbol type, HashSet<CollectionInfo> collections,
         HashSet<GenerationInfo> nested, HashSet<string> processed)
     {
@@ -2666,7 +2477,7 @@ public class SourceGenerator : IIncrementalGenerator
             // ignore types like object or string
             if (!namedTypeSymbol.IsGenericType && type.ContainingNamespace.Name == "System") return;
             var fullName = namedTypeSymbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
-            ReadOnlySpan<string> collectionToInstance =
+            var instance = TryMapCollectionInstance(fullName,
             [
                 "global::System.Collections.Generic.List<", "global::System.Collections.Generic.List<",
                 "global::System.Collections.Generic.IList<", "global::System.Collections.Generic.List<",
@@ -2677,29 +2488,19 @@ public class SourceGenerator : IIncrementalGenerator
                 "global::System.Collections.Generic.IEnumerable<", "global::System.Collections.Generic.List<",
                 "global::BTDB.ODBLayer.IOrderedSet<", "global::System.Collections.Generic.HashSet<",
                 "global::BTDB.ODBLayer.OrderedSet<", "global::System.Collections.Generic.HashSet<"
-            ];
-            string? instance = null;
-            for (var i = 0; i < collectionToInstance.Length; i += 2)
-            {
-                if (fullName.StartsWith(collectionToInstance[i], StringComparison.Ordinal))
-                {
-                    instance = collectionToInstance[i + 1] + fullName.Substring(collectionToInstance[i].Length);
-                    break;
-                }
-            }
+            ]);
 
             if (instance != null)
             {
                 var elementType = namedTypeSymbol.TypeArguments[0];
                 var collectionInfo = new CollectionInfo(fullName, instance,
-                    elementType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
-                    elementType.IsReferenceType, null, null);
+                    elementType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat), null);
                 if (collections.Add(collectionInfo))
                     GatherCollection(model, elementType, collections, nested, processed);
             }
             else
             {
-                ReadOnlySpan<string> collectionToInstance2 =
+                instance = TryMapCollectionInstance(fullName,
                 [
                     "global::System.Collections.Generic.Dictionary<", "global::System.Collections.Generic.Dictionary<",
                     "global::System.Collections.Generic.IDictionary<", "global::System.Collections.Generic.Dictionary<",
@@ -2707,16 +2508,7 @@ public class SourceGenerator : IIncrementalGenerator
                     "global::System.Collections.Generic.Dictionary<",
                     "global::BTDB.ODBLayer.IOrderedDictionary<",
                     "global::System.Collections.Generic.Dictionary<",
-                ];
-                instance = null;
-                for (var i = 0; i < collectionToInstance2.Length; i += 2)
-                {
-                    if (fullName.StartsWith(collectionToInstance2[i], StringComparison.Ordinal))
-                    {
-                        instance = collectionToInstance2[i + 1] + fullName.Substring(collectionToInstance2[i].Length);
-                        break;
-                    }
-                }
+                ]);
 
                 if (instance != null)
                 {
@@ -2724,8 +2516,7 @@ public class SourceGenerator : IIncrementalGenerator
                     var valueType = namedTypeSymbol.TypeArguments[1];
                     var collectionInfo = new CollectionInfo(fullName, instance,
                         keyType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
-                        keyType.IsReferenceType, valueType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
-                        valueType.IsReferenceType);
+                        valueType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat));
                     if (collections.Add(collectionInfo))
                     {
                         GatherCollection(model, keyType, collections, nested, processed);
@@ -2744,7 +2535,6 @@ public class SourceGenerator : IIncrementalGenerator
 
                     if (namedTypeSymbol.IsValueType)
                     {
-                        if (!namedTypeSymbol.IsGenericType && namedTypeSymbol.InNamespace("System")) return;
                         var gi = new GenerationInfo(GenerationType.Struct,
                             namedTypeSymbol.ContainingNamespace.ToString(),
                             namedTypeSymbol.Name,
@@ -2757,10 +2547,9 @@ public class SourceGenerator : IIncrementalGenerator
                             [], null);
                         nested.Add(gi);
                     }
-                    else if (namedTypeSymbol is { IsReferenceType: true, TypeKind: TypeKind.Class } &&
-                             (ITypeSymbol)namedTypeSymbol is INamedTypeSymbol namedTypeSymbol1)
+                    else if (namedTypeSymbol is { IsReferenceType: true, TypeKind: TypeKind.Class })
                     {
-                        var gi = GenerationInfoForClass(namedTypeSymbol1, null, false, null, model,
+                        var gi = GenerationInfoForClass(namedTypeSymbol, null, false, null, model,
                             collections, nested, false, processed);
                         if (gi != null)
                             nested.Add(gi);
@@ -3044,9 +2833,7 @@ public class SourceGenerator : IIncrementalGenerator
 
     static DispatcherInfo[] DetectDispatcherInfo(INamedTypeSymbol symbol)
     {
-        if (!symbol.GetAttributes().Any(a =>
-                a.AttributeClass is { Name: AttributeName } attr &&
-                attr.InBTDBNamespace()))
+        if (!HasGenerateAttribute(symbol))
         {
             return [];
         }
@@ -3088,23 +2875,15 @@ public class SourceGenerator : IIncrementalGenerator
         return builder.Count == 0 ? [] : builder.ToArray();
     }
 
-    static bool IsObject(ITypeSymbol type)
-    {
-        return type.Name == "Object" && type.ContainingNamespace?.ToDisplayString() == "System" &&
-               type.NullableAnnotation != NullableAnnotation.Annotated;
-    }
+    static bool IsObject(ITypeSymbol type) =>
+        type.SpecialType == SpecialType.System_Object && type.NullableAnnotation != NullableAnnotation.Annotated;
 
-    static bool IsNullableObject(ITypeSymbol type)
-    {
-        return type.Name == "Object" && type.ContainingNamespace?.ToDisplayString() == "System" &&
-               type.NullableAnnotation == NullableAnnotation.Annotated;
-    }
+    static bool IsNullableObject(ITypeSymbol type) =>
+        type.SpecialType == SpecialType.System_Object && type.NullableAnnotation == NullableAnnotation.Annotated;
 
-    static bool IsContainer(ITypeSymbol type)
-    {
-        return type.Name == "IContainer" && type.ContainingNamespace?.ToDisplayString() == "BTDB.IOC" &&
-               type.NullableAnnotation != NullableAnnotation.Annotated;
-    }
+    static bool IsContainer(ITypeSymbol type) =>
+        type.Name == "IContainer" && type.InBTDBIOCNamespace() &&
+        type.NullableAnnotation != NullableAnnotation.Annotated;
 
     static void GenerateCode(SourceProductionContext context,
         ImmutableArray<GenerationInfo> generationInfos)
@@ -3905,10 +3684,11 @@ public class SourceGenerator : IIncrementalGenerator
                     var normalizedType = NormalizeType(field.Type);
                     var useGenericOwnerAdapter = field.OwnerGenericFullName != null &&
                                                  field.OwnerFullName != generationInfo.FullName;
-                    var ownerAdapterGenericParameters = field.OwnerGenericParameters.ToArray();
+                    var ownerAdapterGenericParameters = Array.Empty<GenericParameter>();
                     var ownerAdapterType = "";
                     if (useGenericOwnerAdapter)
                     {
+                        ownerAdapterGenericParameters = field.OwnerGenericParameters.ToArray();
                         var ownerGenericBaseName = field.OwnerGenericFullName!;
                         ownerGenericBaseName =
                             ownerGenericBaseName.Substring(0, ownerGenericBaseName.IndexOf('<'));
@@ -4638,14 +4418,16 @@ public class SourceGenerator : IIncrementalGenerator
         declarations.Append($"file class {generationInfo.Name}Registration\n{{\n");
         var implName = $"Impl{generationInfo.Name.Substring(1)}";
         var (indexOfInKeyValue, primaryKeyFields, secondaryKeys, valueFields) = BuildIndexInfo(generationInfo);
-        var constructorBody = new StringBuilder();
         // language=C#
         declarations.Append($$"""
                 [Obsolete("BTDB generated relation implementation type is for BTDB internal use only.")]
                 public class {{implName}} : global::BTDB.ODBLayer.RelationDBManipulator<{{generationInfo.Implements[0].FullyQualifiedName}}>, {{generationInfo.FullName}}
                 {
+                    public {{implName}}(IObjectDBTransaction transaction, RelationInfo relationInfo) : base(transaction, relationInfo)
+                    {
+                    }
+
             """);
-        var classBodyStart = declarations.Length;
         foreach (var method in generationInfo.Methods)
         {
             // language=C#
@@ -4660,17 +4442,6 @@ public class SourceGenerator : IIncrementalGenerator
             {
                 declarations.Append(
                     $"            base.InsertUniqueOrThrow({string.Join(", ", method.Parameters.Select(p => p.Identifier))});\n");
-            }
-            else if (method.Name is "Insert" or "Upsert" or "ShallowInsert" or "ShallowUpsert" or
-                     "ShallowUpsertWithSizes")
-            {
-                declarations.Append(
-                    $"            {(method.ResultType != null ? "return " : "")}base.{method.Name}({string.Join(", ", method.Parameters.Select(p => p.Identifier))});\n");
-            }
-            else if (method.Name is "Update" or "ShallowUpdate")
-            {
-                declarations.Append(
-                    $"            {(method.ResultType != null ? "return " : "")}base.{method.Name}({string.Join(", ", method.Parameters.Select(p => p.Identifier))});\n");
             }
             else if (method.Name.StartsWith("UpdateById", StringComparison.Ordinal))
             {
@@ -4749,7 +4520,6 @@ public class SourceGenerator : IIncrementalGenerator
                         ParameterInfo? pi = null;
                         for (var i = 0; i < valueParamCount; i++)
                         {
-                            var keyword = i == 0 ? "if" : "else if";
                             var param = method.Parameters[pkParamCount + i];
                             if (string.Equals(vf.Name, param.Name, StringComparison.OrdinalIgnoreCase))
                             {
@@ -4921,19 +4691,9 @@ public class SourceGenerator : IIncrementalGenerator
                 else
                 {
                     var paramCount = method.Parameters.Count;
-                    string? advParamType = null;
-                    var advType = string.Empty;
-                    var lastParam = paramCount > 0 ? method.Parameters[paramCount - 1] : null;
-                    var lastParamName = lastParam?.Identifier ?? "";
-                    var hasAdvancedEnumerator = paramCount > 0 &&
-                                                TryGetAdvancedEnumeratorParamType(lastParam!.Type, out advType);
-                    if (hasAdvancedEnumerator)
-                    {
-                        advParamType = advType;
-                    }
-
+                    var hasAdvancedEnumerator = TryGetAdvancedEnumeratorInfo(method.Parameters, out var lastParam,
+                        out var advParamType, out var prefixParamCount);
                     var isPrefixBased = IsRemoveByCountReturnType(method.ResultType);
-                    var prefixParamCount = paramCount - (hasAdvancedEnumerator ? 1 : 0);
 
                     if (hasAdvancedEnumerator)
                     {
@@ -4944,10 +4704,11 @@ public class SourceGenerator : IIncrementalGenerator
                         }
                         else
                         {
+                            var lastParamName = lastParam!.Identifier;
                             AppendWriterCtxIfNeeded(declarations, method.Parameters.Take(prefixParamCount),
                                 advParamType);
-                            AppendAdvancedKeyPrefix(declarations, false, null, method.Parameters, prefixParamCount,
-                                lastParamName, advParamType!, lastParam?.EnumUnderlyingType, lastParam?.NestedEnums);
+                            AppendAdvancedKeyPrefix(declarations, false, method.Parameters, prefixParamCount,
+                                lastParamName, advParamType!, lastParam.EnumUnderlyingType, lastParam.NestedEnums);
                             var removeExpr =
                                 $"base.RemoveByIdAdvancedParam({lastParamName}.Order, {lastParamName}.StartProposition, prefixLen, startKeyBytes, {lastParamName}.EndProposition, endKeyBytes)";
                             declarations.Append(
@@ -4998,31 +4759,15 @@ public class SourceGenerator : IIncrementalGenerator
             }
             else if (method.Name == "RemoveWithSizesById")
             {
-                var paramCount = method.Parameters.Count;
-                declarations.Append($"            var c_c = new ConstraintInfo[{paramCount}];\n");
-                for (var i = 0; i < paramCount; i++)
-                {
-                    declarations.Append($"            c_c[{i}].Constraint = {method.Parameters[i].Identifier};\n");
-                }
-
+                AppendConstraintArray(declarations, method.Parameters, 0, method.Parameters.Count);
                 declarations.Append("            return base.RemoveWithSizesByPrimaryKey(c_c);\n");
             }
             else if (method.Name.StartsWith("ListBy", StringComparison.Ordinal))
             {
                 var paramCount = method.Parameters.Count;
-                string? advParamType = null;
-                var advType = string.Empty;
-                var lastParam = paramCount > 0 ? method.Parameters[paramCount - 1] : null;
+                var hasAdvancedEnumerator = TryGetAdvancedEnumeratorInfo(method.Parameters, out var lastParam,
+                    out var advParamType, out var prefixParamCount);
                 var lastParamName = lastParam?.Identifier ?? "";
-                var hasAdvancedEnumerator = paramCount > 0 &&
-                                            TryGetAdvancedEnumeratorParamType(lastParam!.Type,
-                                                out advType);
-                if (hasAdvancedEnumerator)
-                {
-                    advParamType = advType;
-                }
-
-                var prefixParamCount = paramCount - (hasAdvancedEnumerator ? 1 : 0);
                 var (indexName, _) = StripVariant(secondaryKeys, method.Name, false);
                 var usesOrderedEnumerator = TryGetOrderedDictionaryEnumeratorTypes(method.ResultType, out var keyType,
                     out var valueType);
@@ -5037,8 +4782,8 @@ public class SourceGenerator : IIncrementalGenerator
                 {
                     if (hasAdvancedEnumerator)
                     {
-                        AppendAdvancedKeyPrefix(declarations, false, null, method.Parameters, prefixParamCount,
-                            lastParamName, advParamType!, lastParam?.EnumUnderlyingType, lastParam?.NestedEnums);
+                        AppendAdvancedKeyPrefix(declarations, false, method.Parameters, prefixParamCount,
+                            lastParamName, advParamType!, lastParam!.EnumUnderlyingType, lastParam.NestedEnums);
 
                         if (usesOrderedEnumerator)
                         {
@@ -5072,8 +4817,8 @@ public class SourceGenerator : IIncrementalGenerator
                         $"            var remappedSecondaryKeyIndex = RemapPrimeSK({secondaryKeyIndex}u);\n");
                     if (hasAdvancedEnumerator)
                     {
-                        AppendAdvancedKeyPrefix(declarations, true, "remappedSecondaryKeyIndex", method.Parameters,
-                            prefixParamCount, lastParamName, advParamType!, lastParam?.EnumUnderlyingType, lastParam?.NestedEnums);
+                        AppendAdvancedKeyPrefix(declarations, true, method.Parameters,
+                            prefixParamCount, lastParamName, advParamType!, lastParam!.EnumUnderlyingType, lastParam.NestedEnums);
 
                         if (usesOrderedEnumerator)
                         {
@@ -5102,21 +4847,14 @@ public class SourceGenerator : IIncrementalGenerator
                     }
                 }
             }
-            else if (method.Name.StartsWith("AnyBy", StringComparison.Ordinal))
+            else if (method.Name.StartsWith("AnyBy", StringComparison.Ordinal) ||
+                     method.Name.StartsWith("CountBy", StringComparison.Ordinal))
             {
+                var isCount = method.Name.StartsWith("CountBy", StringComparison.Ordinal);
                 var paramCount = method.Parameters.Count;
-                string? advParamType = null;
-                var advType = string.Empty;
-                var lastParam = paramCount > 0 ? method.Parameters[paramCount - 1] : null;
+                var hasAdvancedEnumerator = TryGetAdvancedEnumeratorInfo(method.Parameters, out var lastParam,
+                    out var advParamType, out var prefixParamCount);
                 var lastParamName = lastParam?.Identifier ?? "";
-                var hasAdvancedEnumerator = paramCount > 0 &&
-                                            TryGetAdvancedEnumeratorParamType(lastParam!.Type, out advType);
-                if (hasAdvancedEnumerator)
-                {
-                    advParamType = advType;
-                }
-
-                var prefixParamCount = paramCount - (hasAdvancedEnumerator ? 1 : 0);
                 var (indexName, _) = StripVariant(secondaryKeys, method.Name, false);
 
                 AppendWriterCtxIfNeeded(declarations, method.Parameters.Take(prefixParamCount), advParamType);
@@ -5125,20 +4863,24 @@ public class SourceGenerator : IIncrementalGenerator
                 {
                     if (indexName == "Id")
                     {
-                        AppendAdvancedKeyPrefix(declarations, false, null, method.Parameters, prefixParamCount,
-                            lastParamName, advParamType!, lastParam?.EnumUnderlyingType, lastParam?.NestedEnums);
+                        AppendAdvancedKeyPrefix(declarations, false, method.Parameters, prefixParamCount,
+                            lastParamName, advParamType!, lastParam!.EnumUnderlyingType, lastParam.NestedEnums);
                     }
                     else
                     {
                         var secondaryKeyIndex = FindSecondaryKeyIndex(secondaryKeys, indexName);
                         declarations.Append(
                             $"            var remappedSecondaryKeyIndex = RemapPrimeSK({secondaryKeyIndex}u);\n");
-                        AppendAdvancedKeyPrefix(declarations, true, "remappedSecondaryKeyIndex", method.Parameters,
-                            prefixParamCount, lastParamName, advParamType!, lastParam?.EnumUnderlyingType, lastParam?.NestedEnums);
+                        AppendAdvancedKeyPrefix(declarations, true, method.Parameters,
+                            prefixParamCount, lastParamName, advParamType!, lastParam!.EnumUnderlyingType, lastParam.NestedEnums);
                     }
 
-                    declarations.Append(
-                        $"            return base.AnyWithProposition({lastParamName}.StartProposition, prefixLen, startKeyBytes, {lastParamName}.EndProposition, endKeyBytes);\n");
+                    var expr = isCount
+                        ? WrapCountResult(
+                            $"base.CountWithProposition({lastParamName}.StartProposition, prefixLen, startKeyBytes, {lastParamName}.EndProposition, endKeyBytes)",
+                            method.ResultType)
+                        : $"base.AnyWithProposition({lastParamName}.StartProposition, prefixLen, startKeyBytes, {lastParamName}.EndProposition, endKeyBytes)";
+                    declarations.Append($"            return {expr};\n");
                 }
                 else
                 {
@@ -5162,72 +4904,10 @@ public class SourceGenerator : IIncrementalGenerator
                         AppendWriteOrderableParameter(declarations, method.Parameters[i]);
                     }
 
-                    declarations.Append("            return base.AnyWithPrefix(writer.GetSpan());\n");
-                }
-            }
-            else if (method.Name.StartsWith("CountBy", StringComparison.Ordinal))
-            {
-                var paramCount = method.Parameters.Count;
-                string? advParamType = null;
-                var advType = string.Empty;
-                var lastParam = paramCount > 0 ? method.Parameters[paramCount - 1] : null;
-                var lastParamName = lastParam?.Identifier ?? "";
-                var hasAdvancedEnumerator = paramCount > 0 &&
-                                            TryGetAdvancedEnumeratorParamType(lastParam!.Type, out advType);
-                if (hasAdvancedEnumerator)
-                {
-                    advParamType = advType;
-                }
-
-                var prefixParamCount = paramCount - (hasAdvancedEnumerator ? 1 : 0);
-                var (indexName, _) = StripVariant(secondaryKeys, method.Name, false);
-
-                AppendWriterCtxIfNeeded(declarations, method.Parameters.Take(prefixParamCount), advParamType);
-
-                if (hasAdvancedEnumerator)
-                {
-                    if (indexName == "Id")
-                    {
-                        AppendAdvancedKeyPrefix(declarations, false, null, method.Parameters, prefixParamCount,
-                            lastParamName, advParamType!, lastParam?.EnumUnderlyingType, lastParam?.NestedEnums);
-                    }
-                    else
-                    {
-                        var secondaryKeyIndex = FindSecondaryKeyIndex(secondaryKeys, indexName);
-                        declarations.Append(
-                            $"            var remappedSecondaryKeyIndex = RemapPrimeSK({secondaryKeyIndex}u);\n");
-                        AppendAdvancedKeyPrefix(declarations, true, "remappedSecondaryKeyIndex", method.Parameters,
-                            prefixParamCount, lastParamName, advParamType!, lastParam?.EnumUnderlyingType, lastParam?.NestedEnums);
-                    }
-
-                    var countExpr =
-                        $"base.CountWithProposition({lastParamName}.StartProposition, prefixLen, startKeyBytes, {lastParamName}.EndProposition, endKeyBytes)";
-                    declarations.Append($"            return {WrapCountResult(countExpr, method.ResultType)};\n");
-                }
-                else
-                {
-                    declarations.Append(
-                        "            var writer = global::BTDB.StreamLayer.MemWriter.CreateFromStackAllocatedSpan(stackalloc byte[512]);\n");
-                    if (indexName == "Id")
-                    {
-                        declarations.Append("            WriteRelationPKPrefix(ref writer);\n");
-                    }
-                    else
-                    {
-                        var secondaryKeyIndex = FindSecondaryKeyIndex(secondaryKeys, indexName);
-                        declarations.Append(
-                            $"            var remappedSecondaryKeyIndex = RemapPrimeSK({secondaryKeyIndex}u);\n");
-                        declarations.Append(
-                            "            WriteRelationSKPrefix(ref writer, remappedSecondaryKeyIndex);\n");
-                    }
-
-                    for (var i = 0; i < paramCount; i++)
-                    {
-                        AppendWriteOrderableParameter(declarations, method.Parameters[i]);
-                    }
-
-                    var countExpr = "base.CountWithPrefix(writer.GetSpan())";
-                    declarations.Append($"            return {WrapCountResult(countExpr, method.ResultType)};\n");
+                    var expr = isCount
+                        ? WrapCountResult("base.CountWithPrefix(writer.GetSpan())", method.ResultType)
+                        : "base.AnyWithPrefix(writer.GetSpan())";
+                    declarations.Append($"            return {expr};\n");
                 }
             }
             else if (method.Name.StartsWith("GatherBy", StringComparison.Ordinal))
@@ -5235,15 +4915,11 @@ public class SourceGenerator : IIncrementalGenerator
                 var paramCount = method.Parameters.Count;
                 var hasOrderers = paramCount > 0 && IsOrdererArrayType(method.Parameters[paramCount - 1].Type);
                 var constraintCount = paramCount - 3 - (hasOrderers ? 1 : 0);
-                var itemType = ExtractCollectionItemType(method.Parameters[0].Type);
+                var itemType = ExtractEnumerableItemType(method.Parameters[0].Type);
                 var loaderIndex = FindLoaderIndex(generationInfo.Implements, itemType);
                 var (indexName, _) = StripVariant(secondaryKeys, method.Name, false);
 
-                declarations.Append($"            var c_c = new ConstraintInfo[{constraintCount}];\n");
-                for (var i = 0; i < constraintCount; i++)
-                {
-                    declarations.Append($"            c_c[{i}].Constraint = {method.Parameters[i + 3].Identifier};\n");
-                }
+                AppendConstraintArray(declarations, method.Parameters, 3, constraintCount);
 
                 var orderersArg = hasOrderers ? method.Parameters[paramCount - 1].Identifier : "null";
                 if (indexName == "Id")
@@ -5260,16 +4936,11 @@ public class SourceGenerator : IIncrementalGenerator
             }
             else if (method.Name.StartsWith("ScanBy", StringComparison.Ordinal))
             {
-                var paramCount = method.Parameters.Count;
                 var itemType = StripNullableReferenceType(ExtractEnumerableItemType(method.ResultType ?? ""));
                 var loaderIndex = FindLoaderIndex(generationInfo.Implements, itemType);
                 var (indexName, _) = StripVariant(secondaryKeys, method.Name, false);
 
-                declarations.Append($"            var c_c = new ConstraintInfo[{paramCount}];\n");
-                for (var i = 0; i < paramCount; i++)
-                {
-                    declarations.Append($"            c_c[{i}].Constraint = {method.Parameters[i].Identifier};\n");
-                }
+                AppendConstraintArray(declarations, method.Parameters, 0, method.Parameters.Count);
 
                 if (indexName == "Id")
                 {
@@ -5283,8 +4954,11 @@ public class SourceGenerator : IIncrementalGenerator
                         $"            return ScanBySecondaryKeyPrefix<{itemType}>({loaderIndex}, c_c, {secondaryKeyIndex}u);\n");
                 }
             }
-            else if (method.Name.StartsWith("FirstBy", StringComparison.Ordinal))
+            else if (method.Name.StartsWith("FirstBy", StringComparison.Ordinal) ||
+                     method.Name.StartsWith("LastBy", StringComparison.Ordinal))
             {
+                var isFirst = method.Name.StartsWith("FirstBy", StringComparison.Ordinal);
+                var prefix = isFirst ? "First" : "Last";
                 var paramCount = method.Parameters.Count;
                 var hasOrderers = paramCount > 0 && IsOrdererArrayType(method.Parameters[paramCount - 1].Type);
                 var constraintCount = paramCount - (hasOrderers ? 1 : 0);
@@ -5292,53 +4966,20 @@ public class SourceGenerator : IIncrementalGenerator
                 var loaderIndex = FindLoaderIndex(generationInfo.Implements, itemType);
                 var (indexName, hasOrDefault) = StripVariant(secondaryKeys, method.Name, true);
 
-                declarations.Append($"            var c_c = new ConstraintInfo[{constraintCount}];\n");
-                for (var i = 0; i < constraintCount; i++)
-                {
-                    declarations.Append($"            c_c[{i}].Constraint = {method.Parameters[i].Identifier};\n");
-                }
+                AppendConstraintArray(declarations, method.Parameters, 0, constraintCount);
 
                 var orderersArg = hasOrderers ? method.Parameters[paramCount - 1].Identifier : "null";
                 var hasOrDefaultLiteral = hasOrDefault ? "true" : "false";
                 if (indexName == "Id")
                 {
                     declarations.Append(
-                        $"            return FirstByPrimaryKey<{itemType}>({loaderIndex}, c_c, null, {orderersArg}, {hasOrDefaultLiteral});\n");
+                        $"            return {prefix}ByPrimaryKey<{itemType}>({loaderIndex}, c_c, null, {orderersArg}, {hasOrDefaultLiteral});\n");
                 }
                 else
                 {
                     var secondaryKeyIndex = FindSecondaryKeyIndex(secondaryKeys, indexName);
                     declarations.Append(
-                        $"            return FirstBySecondaryKey<{itemType}>({loaderIndex}, c_c, {secondaryKeyIndex}u, {orderersArg}, {hasOrDefaultLiteral});\n");
-                }
-            }
-            else if (method.Name.StartsWith("LastBy", StringComparison.Ordinal))
-            {
-                var paramCount = method.Parameters.Count;
-                var hasOrderers = paramCount > 0 && IsOrdererArrayType(method.Parameters[paramCount - 1].Type);
-                var constraintCount = paramCount - (hasOrderers ? 1 : 0);
-                var itemType = StripNullableReferenceType(NormalizeType(method.ResultType ?? ""));
-                var loaderIndex = FindLoaderIndex(generationInfo.Implements, itemType);
-                var (indexName, hasOrDefault) = StripVariant(secondaryKeys, method.Name, true);
-
-                declarations.Append($"            var c_c = new ConstraintInfo[{constraintCount}];\n");
-                for (var i = 0; i < constraintCount; i++)
-                {
-                    declarations.Append($"            c_c[{i}].Constraint = {method.Parameters[i].Identifier};\n");
-                }
-
-                var orderersArg = hasOrderers ? method.Parameters[paramCount - 1].Identifier : "null";
-                var hasOrDefaultLiteral = hasOrDefault ? "true" : "false";
-                if (indexName == "Id")
-                {
-                    declarations.Append(
-                        $"            return LastByPrimaryKey<{itemType}>({loaderIndex}, c_c, null, {orderersArg}, {hasOrDefaultLiteral});\n");
-                }
-                else
-                {
-                    var secondaryKeyIndex = FindSecondaryKeyIndex(secondaryKeys, indexName);
-                    declarations.Append(
-                        $"            return LastBySecondaryKey<{itemType}>({loaderIndex}, c_c, {secondaryKeyIndex}u, {orderersArg}, {hasOrDefaultLiteral});\n");
+                        $"            return {prefix}BySecondaryKey<{itemType}>({loaderIndex}, c_c, {secondaryKeyIndex}u, {orderersArg}, {hasOrDefaultLiteral});\n");
                 }
             }
             else if (method.Name == "GetEnumerator")
@@ -5352,10 +4993,6 @@ public class SourceGenerator : IIncrementalGenerator
                 {
                     declarations.Append("            return base.GetEnumerator();\n");
                 }
-            }
-            else if (method.Name == "AllocateId")
-            {
-                declarations.Append("            return base.AllocateId();\n");
             }
             else
             {
@@ -5371,13 +5008,6 @@ public class SourceGenerator : IIncrementalGenerator
                 """);
         }
 
-        var constructorDeclaration = new StringBuilder();
-        constructorDeclaration.Append(
-            $"\n        public {implName}(IObjectDBTransaction transaction, RelationInfo relationInfo) : base(transaction, relationInfo)\n");
-        constructorDeclaration.Append("        {\n");
-        constructorDeclaration.Append(constructorBody);
-        constructorDeclaration.Append("        }\n");
-        declarations.Insert(classBodyStart, constructorDeclaration);
         declarations.Append("    }\n");
 
         code.Append(declarations);
@@ -5457,34 +5087,8 @@ public class SourceGenerator : IIncrementalGenerator
             case "ulong":
                 declarations.Append($"{indent}reader.SkipVUInt64();\n");
                 return;
-            case "System.DateTime":
-                declarations.Append($"{indent}reader.SkipDateTime();\n");
-                return;
-            case "System.DateTimeOffset":
-                declarations.Append($"{indent}reader.SkipDateTimeOffset();\n");
-                return;
-            case "System.TimeSpan":
-                declarations.Append($"{indent}reader.SkipTimeSpan();\n");
-                return;
-            case "System.Guid":
-                declarations.Append($"{indent}reader.SkipGuid();\n");
-                return;
-            case "System.Decimal":
-                declarations.Append($"{indent}reader.SkipDecimal();\n");
-                return;
-            case "System.Net.IPAddress":
-                declarations.Append($"{indent}reader.SkipIPAddress();\n");
-                return;
             case "byte[]":
-            case "BTDB.Buffer.ByteBuffer":
-            case "System.ReadOnlyMemory<byte>":
                 declarations.Append($"{indent}reader.SkipByteArray();\n");
-                return;
-            case "System.Version":
-                declarations.Append($"{indent}reader.SkipVersion();\n");
-                return;
-            case "Microsoft.Extensions.Primitives.StringValues":
-                declarations.Append($"{indent}reader.SkipStringValues();\n");
                 return;
             default:
                 declarations.Append(
@@ -5583,25 +5187,8 @@ public class SourceGenerator : IIncrementalGenerator
         return null;
     }
 
-    static bool IsOrdererArrayType(string type)
-    {
-        var normalized = StripNullableReferenceType(type);
-        if (normalized.StartsWith("global::", StringComparison.Ordinal))
-        {
-            normalized = normalized.Substring("global::".Length);
-        }
-
-        return normalized == "BTDB.ODBLayer.IOrderer[]";
-    }
-
-    static string ExtractCollectionItemType(string collectionType)
-    {
-        var start = collectionType.IndexOf('<');
-        var end = collectionType.LastIndexOf('>');
-        if (start < 0 || end <= start) return collectionType;
-        var typeArg = collectionType.Substring(start + 1, end - start - 1).Trim();
-        return typeArg.Replace("global::", "");
-    }
+    static bool IsOrdererArrayType(string type) =>
+        TypeUtilities.RemoveGlobalPrefix(StripNullableReferenceType(type)) == "BTDB.ODBLayer.IOrderer[]";
 
     static string ExtractEnumerableItemType(string enumerableType)
     {
@@ -5626,22 +5213,16 @@ public class SourceGenerator : IIncrementalGenerator
     static bool IsEnumerableType(string? enumerableType)
     {
         if (enumerableType is null) return false;
-        var normalized = enumerableType.StartsWith("global::", StringComparison.Ordinal)
-            ? enumerableType.Substring("global::".Length)
-            : enumerableType;
+        var normalized = TypeUtilities.RemoveGlobalPrefix(enumerableType);
         return normalized.StartsWith("System.Collections.Generic.IEnumerable<", StringComparison.Ordinal) ||
                normalized.StartsWith("System.Collections.Generic.ICollection<", StringComparison.Ordinal) ||
                normalized.StartsWith("System.Collections.Generic.IReadOnlyCollection<", StringComparison.Ordinal);
     }
 
-    static bool IsIEnumerableType(string? type)
-    {
-        if (type is null) return false;
-        var normalized = type.StartsWith("global::", StringComparison.Ordinal)
-            ? type.Substring("global::".Length)
-            : type;
-        return normalized.StartsWith("System.Collections.Generic.IEnumerable<", StringComparison.Ordinal);
-    }
+    static bool IsIEnumerableType(string? type) =>
+        type is not null &&
+        TypeUtilities.RemoveGlobalPrefix(type)
+            .StartsWith("System.Collections.Generic.IEnumerable<", StringComparison.Ordinal);
 
     static bool IsRemoveByCountReturnType(string? resultType)
     {
@@ -6229,28 +5810,41 @@ public class SourceGenerator : IIncrementalGenerator
         return null;
     }
 
+    static bool TryGetAdvancedEnumeratorInfo(EquatableArray<ParameterInfo> parameters, out ParameterInfo? lastParam,
+        out string? advParamType, out int prefixParamCount)
+    {
+        var paramCount = parameters.Count;
+        lastParam = paramCount > 0 ? parameters[paramCount - 1] : null;
+        if (lastParam != null && TryGetAdvancedEnumeratorParamType(lastParam.Type, out var advType))
+        {
+            advParamType = advType;
+            prefixParamCount = paramCount - 1;
+            return true;
+        }
+
+        advParamType = null;
+        prefixParamCount = paramCount;
+        return false;
+    }
+
+    static void AppendConstraintArray(StringBuilder declarations, EquatableArray<ParameterInfo> parameters,
+        int startIndex, int count)
+    {
+        declarations.Append($"            var c_c = new ConstraintInfo[{count}];\n");
+        for (var i = 0; i < count; i++)
+        {
+            declarations.Append($"            c_c[{i}].Constraint = {parameters[startIndex + i].Identifier};\n");
+        }
+    }
+
     static void AppendAdvancedKeyPrefix(StringBuilder declarations, bool useSecondaryKey,
-        string? remappedSecondaryKeyIndexVar, EquatableArray<ParameterInfo> parameters, int prefixParamCount,
+        EquatableArray<ParameterInfo> parameters, int prefixParamCount,
         string advParamName, string advParamType, string? advParamEnumUnderlyingType, string? advParamNestedEnums)
     {
         var nestedEnums = ParseNestedEnums(advParamNestedEnums);
         declarations.Append(
             "            var writer = global::BTDB.StreamLayer.MemWriter.CreateFromStackAllocatedSpan(stackalloc byte[512]);\n");
-        if (useSecondaryKey)
-        {
-            declarations.Append(
-                $"            WriteRelationSKPrefix(ref writer, {remappedSecondaryKeyIndexVar});\n");
-        }
-        else
-        {
-            declarations.Append("            WriteRelationPKPrefix(ref writer);\n");
-        }
-
-        for (var i = 0; i < prefixParamCount; i++)
-        {
-            AppendWriteOrderableParameter(declarations, parameters[i]);
-        }
-
+        AppendPrefix();
         declarations.Append("            var prefixLen = (int)writer.GetCurrentPosition();\n");
         declarations.Append(
             $"            if ({advParamName}.StartProposition != global::BTDB.ODBLayer.KeyProposition.Ignored)\n");
@@ -6260,21 +5854,7 @@ public class SourceGenerator : IIncrementalGenerator
         declarations.Append("            }\n");
         declarations.Append("            var startKeyBytes = writer.GetScopedSpanAndReset();\n");
 
-        if (useSecondaryKey)
-        {
-            declarations.Append(
-                $"            WriteRelationSKPrefix(ref writer, {remappedSecondaryKeyIndexVar});\n");
-        }
-        else
-        {
-            declarations.Append("            WriteRelationPKPrefix(ref writer);\n");
-        }
-
-        for (var i = 0; i < prefixParamCount; i++)
-        {
-            AppendWriteOrderableParameter(declarations, parameters[i]);
-        }
-
+        AppendPrefix();
         declarations.Append(
             $"            if ({advParamName}.EndProposition != global::BTDB.ODBLayer.KeyProposition.Ignored)\n");
         declarations.Append("            {\n");
@@ -6282,6 +5862,18 @@ public class SourceGenerator : IIncrementalGenerator
             false, nestedEnums);
         declarations.Append("            }\n");
         declarations.Append("            var endKeyBytes = writer.GetSpan();\n");
+        return;
+
+        void AppendPrefix()
+        {
+            declarations.Append(useSecondaryKey
+                ? "            WriteRelationSKPrefix(ref writer, remappedSecondaryKeyIndex);\n"
+                : "            WriteRelationPKPrefix(ref writer);\n");
+            for (var i = 0; i < prefixParamCount; i++)
+            {
+                AppendWriteOrderableParameter(declarations, parameters[i]);
+            }
+        }
     }
 
     static string WrapCountResult(string expression, string? resultType)
@@ -6473,9 +6065,7 @@ record CollectionInfo(
     string FullName,
     string InstantiableFullName,
     string KeyType,
-    bool KeyIsReference,
-    string? ValueType,
-    bool? ValueIsReference)
+    string? ValueType)
 {
     public virtual bool Equals(CollectionInfo? other)
     {

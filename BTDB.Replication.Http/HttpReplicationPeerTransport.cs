@@ -94,7 +94,9 @@ internal sealed class HttpReplicationPeerTransport : IReplicationPeerTransport, 
             { context.Response.StatusCode = StatusCodes.Status401Unauthorized; return; }
             if (context.Request.ContentLength > MaximumRequestBytes)
             { context.Response.StatusCode = StatusCodes.Status413PayloadTooLarge; return; }
-            var bytes = await ReadBoundedAsync(context.Request.Body, context.Request.ContentLength, MaximumRequestBytes, context.RequestAborted).ConfigureAwait(false);
+            var bytes = await PeerHttpHandler.ReadBoundedAsync(context.Request.Body, context.Request.ContentLength,
+                MaximumRequestBytes, "Peer message exceeds its size limit.", context.RequestAborted)
+                .ConfigureAwait(false);
             PeerRequest request;
             try { request = ReplicationPeerWire.DecodeRequest(bytes); }
             catch (InvalidDataException) { context.Response.StatusCode = StatusCodes.Status400BadRequest; return; }
@@ -139,9 +141,8 @@ internal sealed class HttpReplicationPeerTransport : IReplicationPeerTransport, 
                                 buffer.AsMemory(0, request.Count), cancellation).ConfigureAwait(false);
                             if ((uint)count > (uint)request.Count) throw new IOException("Invalid TRL response length.");
                             CheckListener(listener, identity, cancellation);
-                            context.Response.ContentType = "application/octet-stream";
-                            context.Response.ContentLength = count;
-                            await context.Response.Body.WriteAsync(buffer.AsMemory(0, count), cancellation).ConfigureAwait(false);
+                            await PeerHttpHandler.WriteOctetStreamAsync(context.Response, buffer.AsMemory(0, count),
+                                cancellation).ConfigureAwait(false);
                         }
                         finally { ArrayPool<byte>.Shared.Return(buffer); }
                         break;
@@ -151,17 +152,15 @@ internal sealed class HttpReplicationPeerTransport : IReplicationPeerTransport, 
                         var view = ReplicationPeerWire.EncodePresence(
                             await session.ExchangePresenceAsync(announcement, cancellation).ConfigureAwait(false));
                         CheckListener(listener, identity, cancellation);
-                        context.Response.ContentType = "application/octet-stream";
-                        context.Response.ContentLength = view.Length;
-                        await context.Response.Body.WriteAsync(view, cancellation).ConfigureAwait(false);
+                        await PeerHttpHandler.WriteOctetStreamAsync(context.Response, view, cancellation)
+                            .ConfigureAwait(false);
                         break;
                     case PeerOperation.Application:
                         var reply = await session.SendApplicationAsync(request.Channel!, request.Payload, cancellation)
                             .ConfigureAwait(false);
                         CheckListener(listener, identity, cancellation);
-                        context.Response.ContentType = "application/octet-stream";
-                        context.Response.ContentLength = reply.Length;
-                        await context.Response.Body.WriteAsync(reply, cancellation).ConfigureAwait(false);
+                        await PeerHttpHandler.WriteOctetStreamAsync(context.Response, reply, cancellation)
+                            .ConfigureAwait(false);
                         break;
                     case PeerOperation.Handoff:
                         if (request.Handoff == null || !Guid.TryParse(request.Handoff.TransferId, out _))
@@ -197,33 +196,6 @@ internal sealed class HttpReplicationPeerTransport : IReplicationPeerTransport, 
         using var current = listener.Accept(identity);
     }
 
-    // A declared length is read straight into an exact array; otherwise the body is buffered up to the limit.
-    static async Task<byte[]> ReadBoundedAsync(Stream stream, long? length, int maximum, CancellationToken cancellation)
-    {
-        if (length is { } declared)
-        {
-            if (declared < 0 || declared > maximum) throw new IOException("Peer message exceeds its size limit.");
-            var exact = new byte[declared];
-            await stream.ReadExactlyAsync(exact, cancellation).ConfigureAwait(false);
-            return exact;
-        }
-        using var result = new MemoryStream();
-        var buffer = ArrayPool<byte>.Shared.Rent(Math.Min(maximum + 1, 4096));
-        try
-        {
-            while (true)
-            {
-                var count = await stream.ReadAsync(buffer.AsMemory(0, Math.Min(buffer.Length, maximum + 1 - (int)result.Length)), cancellation)
-                    .ConfigureAwait(false);
-                if (count == 0) return result.ToArray();
-                if (result.Length + count > maximum) throw new IOException("Peer message exceeds its size limit.");
-                result.Write(buffer, 0, count);
-            }
-        }
-        finally { ArrayPool<byte>.Shared.Return(buffer); }
-    }
-
-
     sealed class Registration(HttpReplicationPeerTransport owner, string endpoint,
         Func<string, bool> authenticate,
         Func<ReplicationPeerIdentity, IReplicationPeerSession> accept) : IDisposable
@@ -242,7 +214,8 @@ internal sealed class HttpReplicationPeerTransport : IReplicationPeerTransport, 
 
         public async ValueTask ConnectAsync(CancellationToken cancellation)
         {
-            using var response = await SendAsync(Message(PeerOperation.Connect), cancellation).ConfigureAwait(false);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation, _closed.Token);
+            using var response = await SendAsync(Message(PeerOperation.Connect), linked.Token).ConfigureAwait(false);
             RequireStatus(response, HttpStatusCode.NoContent);
         }
 
@@ -257,8 +230,10 @@ internal sealed class HttpReplicationPeerTransport : IReplicationPeerTransport, 
             }, linked.Token).ConfigureAwait(false);
             RequireStatus(response, HttpStatusCode.OK);
             // Progress stays within the control limit; inline TRL bytes add at most the requested budget.
-            var bytes = await ReadBoundedAsync(await response.Content.ReadAsStreamAsync(linked.Token).ConfigureAwait(false),
-                response.Content.Headers.ContentLength, MaximumControlBytes + inlineBudget, linked.Token).ConfigureAwait(false);
+            var bytes = await PeerHttpHandler.ReadBoundedAsync(
+                await response.Content.ReadAsStreamAsync(linked.Token).ConfigureAwait(false),
+                response.Content.Headers.ContentLength, MaximumControlBytes + inlineBudget,
+                "Peer message exceeds its size limit.", linked.Token).ConfigureAwait(false);
             linked.Token.ThrowIfCancellationRequested();
             ReplicationPeerPoll result;
             try { result = ReplicationPeerWire.DecodePoll(bytes, databases); }
@@ -271,7 +246,9 @@ internal sealed class HttpReplicationPeerTransport : IReplicationPeerTransport, 
 
         public async ValueTask OfferHandoffAsync(PreparedHandoff offer, CancellationToken cancellation)
         {
-            using var response = await SendAsync(Message(PeerOperation.Handoff) with { Handoff = offer }, cancellation).ConfigureAwait(false);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation, _closed.Token);
+            using var response = await SendAsync(Message(PeerOperation.Handoff) with { Handoff = offer }, linked.Token)
+                .ConfigureAwait(false);
             RequireStatus(response, HttpStatusCode.NoContent);
         }
 
@@ -282,8 +259,10 @@ internal sealed class HttpReplicationPeerTransport : IReplicationPeerTransport, 
             using var response = await SendAsync(Message(PeerOperation.Presence) with { Presence = request }, linked.Token)
                 .ConfigureAwait(false);
             RequireStatus(response, HttpStatusCode.OK);
-            var bytes = await ReadBoundedAsync(await response.Content.ReadAsStreamAsync(linked.Token).ConfigureAwait(false),
-                response.Content.Headers.ContentLength, ReplicationPeerWire.MaximumPresenceBytes, linked.Token).ConfigureAwait(false);
+            var bytes = await PeerHttpHandler.ReadBoundedAsync(
+                await response.Content.ReadAsStreamAsync(linked.Token).ConfigureAwait(false),
+                response.Content.Headers.ContentLength, ReplicationPeerWire.MaximumPresenceBytes,
+                "Peer message exceeds its size limit.", linked.Token).ConfigureAwait(false);
             try { return ReplicationPeerWire.DecodePresence(bytes); }
             catch (InvalidDataException error) { throw new IOException("Invalid presence view.", error); }
         }
@@ -295,14 +274,15 @@ internal sealed class HttpReplicationPeerTransport : IReplicationPeerTransport, 
             using var response = await SendAsync(Message(PeerOperation.Application) with { Channel = channel, Payload = request },
                 linked.Token).ConfigureAwait(false);
             RequireStatus(response, HttpStatusCode.OK);
-            return await ReadBoundedAsync(await response.Content.ReadAsStreamAsync(linked.Token).ConfigureAwait(false),
-                response.Content.Headers.ContentLength, ReplicationLeaderChannel.MaximumMessageBytes, linked.Token).ConfigureAwait(false);
+            return await PeerHttpHandler.ReadBoundedAsync(
+                await response.Content.ReadAsStreamAsync(linked.Token).ConfigureAwait(false),
+                response.Content.Headers.ContentLength, ReplicationLeaderChannel.MaximumMessageBytes,
+                "Peer message exceeds its size limit.", linked.Token).ConfigureAwait(false);
         }
 
         async ValueTask<HttpResponseMessage> SendAsync(PeerRequest message, CancellationToken cancellation)
         {
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation, _closed.Token);
-            linked.Token.ThrowIfCancellationRequested();
+            cancellation.ThrowIfCancellationRequested();
             using var request = new HttpRequestMessage(HttpMethod.Post, _target);
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", identity.ApiKey);
             request.Content = new ByteArrayContent(ReplicationPeerWire.EncodeRequest(message));
@@ -310,8 +290,8 @@ internal sealed class HttpReplicationPeerTransport : IReplicationPeerTransport, 
             HttpResponseMessage? response = null;
             try
             {
-                response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, linked.Token).ConfigureAwait(false);
-                linked.Token.ThrowIfCancellationRequested();
+                response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation).ConfigureAwait(false);
+                cancellation.ThrowIfCancellationRequested();
                 if (response.StatusCode == HttpStatusCode.Gone) throw new FileNotFoundException("Leader no longer retains the requested TRL.");
                 if (!response.IsSuccessStatusCode) throw new IOException($"Peer request failed with HTTP {(int)response.StatusCode}.");
                 return response;

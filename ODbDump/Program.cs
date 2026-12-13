@@ -46,19 +46,12 @@ class Program
             case "nicedump":
             {
                 using var dfc = new OnDiskFileCollection(args[0]);
-                using var kdb = new BTreeKeyValueDB(new KeyValueDBOptions
-                {
-                    FileCollection = dfc,
-                    ReadOnly = true,
-                    OpenUpToCommitUlong = args.Length >= 3 ? ulong.Parse(args[2]) : null
-                });
+                using var kdb = OpenReadOnlyKdb(dfc, ParseCommitUlong(args));
                 using var odb = new ObjectDB();
                 odb.Open(kdb, false);
                 using var trkv = kdb.StartReadOnlyTransaction();
                 using var tr = odb.StartTransaction();
-                Console.WriteLine("CommitUlong: " + tr.GetCommitUlong());
-                Console.WriteLine("Ulong[0] oid: " + trkv.GetUlong(0));
-                Console.WriteLine("Ulong[1] dictid: " + trkv.GetUlong(1));
+                WriteHeader(Console.Out, trkv, tr);
                 var visitor = new ToConsoleVisitorNice();
                 var iterator = new ODBIterator(tr, visitor);
                 iterator.Iterate();
@@ -95,38 +88,25 @@ class Program
             case "interactive":
             {
                 using var dfc = new OnDiskFileCollection(args[0]);
-                using var kdb = new BTreeKeyValueDB(new KeyValueDBOptions
-                {
-                    FileCollection = dfc,
-                    ReadOnly = true,
-                    OpenUpToCommitUlong = args.Length >= 3 ? ulong.Parse(args[2]) : null
-                });
+                using var kdb = OpenReadOnlyKdb(dfc, ParseCommitUlong(args));
                 using var odb = new ObjectDB();
                 odb.Open(kdb, false);
                 using var trkv = kdb.StartReadOnlyTransaction();
                 using var tr = odb.StartTransaction();
-                Console.WriteLine("CommitUlong: " + tr.GetCommitUlong());
-                Console.WriteLine("Ulong[0] oid: " + trkv.GetUlong(0));
-                Console.WriteLine("Ulong[1] dictid: " + trkv.GetUlong(1));
+                WriteHeader(Console.Out, trkv, tr);
                 var visitor = new ToConsoleVisitorNice();
                 var iterator = new ODBIterator(tr, visitor);
                 iterator.LoadGlobalInfo(true);
-                Interactive(iterator, visitor);
+                Interactive(iterator);
 
                 break;
             }
             case "comparedump":
             {
                 using var dfc = new OnDiskFileCollection(args[0]);
-                using var kdb = new BTreeKeyValueDB(new KeyValueDBOptions
-                {
-                    FileCollection = dfc,
-                    ReadOnly = true,
-                    OpenUpToCommitUlong = args.Length >= 3 ? ulong.Parse(args[2]) : null
-                });
+                using var kdb = OpenReadOnlyKdb(dfc, ParseCommitUlong(args));
                 using var odb = new ObjectDB();
                 odb.Open(kdb, false);
-                using var trkv = kdb.StartReadOnlyTransaction();
                 using var tr = odb.StartTransaction();
                 var visitor = new ToConsoleVisitorForComparison();
                 var iterator = new ODBIterator(tr, visitor);
@@ -137,15 +117,9 @@ class Program
             case "comparesplitdump":
             {
                 using var dfc = new OnDiskFileCollection(args[0]);
-                using var kdb = new BTreeKeyValueDB(new KeyValueDBOptions
-                {
-                    FileCollection = dfc,
-                    ReadOnly = true,
-                    OpenUpToCommitUlong = args.Length >= 3 ? ulong.Parse(args[2]) : null
-                });
+                using var kdb = OpenReadOnlyKdb(dfc, ParseCommitUlong(args));
                 using var odb = new ObjectDB();
                 odb.Open(kdb, false);
-                using var trkv = kdb.StartReadOnlyTransaction();
                 using var tr = odb.StartTransaction();
                 using var visitor = new ToFilesVisitorForComparison(HashType.Crc32);
                 var iterator = new ODBIterator(tr, visitor);
@@ -156,15 +130,9 @@ class Program
             case "fulldiskdump":
             {
                 using var dfc = new OnDiskFileCollection(args[0]);
-                using var kdb = new BTreeKeyValueDB(new KeyValueDBOptions
-                {
-                    FileCollection = dfc,
-                    ReadOnly = true,
-                    OpenUpToCommitUlong = args.Length >= 3 ? ulong.Parse(args[2]) : null
-                });
+                using var kdb = OpenReadOnlyKdb(dfc, ParseCommitUlong(args));
                 using var odb = new ObjectDB();
                 odb.Open(kdb, false);
-                using var trkv = kdb.StartReadOnlyTransaction();
                 using var tr = odb.StartTransaction();
                 using var visitor = new ToFilesVisitorWithSecondaryKeys();
                 var iterator = new ODBIterator(tr, visitor);
@@ -175,7 +143,7 @@ class Program
             case "diskdump":
             {
                 var dbDir = args[0];
-                var openUpToCommitUlong = args.Length >= 3 ? (ulong?)ulong.Parse(args[2]) : null;
+                var openUpToCommitUlong = ParseCommitUlong(args);
                 var fileName = Path.Combine(dbDir,
                     "dump" + (openUpToCommitUlong.HasValue ? openUpToCommitUlong.ToString() : "") + ".txt");
                 DiskDump(dbDir, fileName, openUpToCommitUlong);
@@ -184,19 +152,12 @@ class Program
             case "dump":
             {
                 using var dfc = new OnDiskFileCollection(args[0]);
-                using var kdb = new BTreeKeyValueDB(new KeyValueDBOptions
-                {
-                    FileCollection = dfc,
-                    ReadOnly = true,
-                    OpenUpToCommitUlong = args.Length >= 3 ? ulong.Parse(args[2]) : null
-                });
+                using var kdb = OpenReadOnlyKdb(dfc, ParseCommitUlong(args));
                 using var odb = new ObjectDB();
                 odb.Open(kdb, false);
                 using var trkv = kdb.StartReadOnlyTransaction();
                 using var tr = odb.StartTransaction();
-                Console.WriteLine("CommitUlong: " + tr.GetCommitUlong());
-                Console.WriteLine("Ulong[0] oid: " + trkv.GetUlong(0));
-                Console.WriteLine("Ulong[1] dictid: " + trkv.GetUlong(1));
+                WriteHeader(Console.Out, trkv, tr);
                 var visitor = new ToConsoleVisitor();
                 var iterator = new ODBIterator(tr, visitor);
                 iterator.Iterate();
@@ -207,12 +168,7 @@ class Program
             case "null":
             {
                 using var dfc = new OnDiskFileCollection(args[0]);
-                using var kdb = new BTreeKeyValueDB(new KeyValueDBOptions
-                {
-                    FileCollection = dfc,
-                    ReadOnly = true,
-                    OpenUpToCommitUlong = args.Length >= 3 ? ulong.Parse(args[2]) : null
-                });
+                using var kdb = OpenReadOnlyKdb(dfc, ParseCommitUlong(args));
                 using var odb = new ObjectDB();
                 odb.Open(kdb, false);
                 using var tr = odb.StartTransaction();
@@ -225,12 +181,7 @@ class Program
             case "check":
             {
                 using var dfc = new OnDiskFileCollection(args[0]);
-                using var kdb = new BTreeKeyValueDB(new KeyValueDBOptions
-                {
-                    FileCollection = dfc,
-                    ReadOnly = true,
-                    OpenUpToCommitUlong = args.Length >= 3 ? ulong.Parse(args[2]) : null
-                });
+                using var kdb = OpenReadOnlyKdb(dfc, ParseCommitUlong(args));
                 using var transaction = kdb.StartReadOnlyTransaction();
                 var keyValueCount = transaction.GetKeyValueCount();
                 Console.WriteLine("Checking " + keyValueCount + " pairs for corruption");
@@ -253,7 +204,7 @@ class Program
                 using var kdb = new BTreeKeyValueDB(new KeyValueDBOptions
                 {
                     FileCollection = dfc,
-                    OpenUpToCommitUlong = args.Length >= 3 ? ulong.Parse(args[2]) : null
+                    OpenUpToCommitUlong = ParseCommitUlong(args)
                 });
                 using var transaction = await kdb.StartWritingTransaction();
                 var keyValueCount = transaction.GetKeyValueCount();
@@ -286,16 +237,9 @@ class Program
             }
             case "stat":
             {
-                var sw = new Stopwatch();
-                sw.Start();
+                var sw = Stopwatch.StartNew();
                 using var dfc = new OnDiskFileCollection(args[0]);
-                using var kdb = new BTreeKeyValueDB(new KeyValueDBOptions
-                {
-                    FileCollection = dfc,
-                    ReadOnly = true,
-                    Compression = new SnappyCompressionStrategy(),
-                    OpenUpToCommitUlong = args.Length >= 3 ? ulong.Parse(args[2]) : null
-                });
+                using var kdb = OpenReadOnlyKdb(dfc, ParseCommitUlong(args));
                 sw.Stop();
                 Console.WriteLine(
                     $"Opened in {sw.Elapsed.TotalSeconds:F1}s Using {Process.GetCurrentProcess().WorkingSet64 / 1024 / 1024}MB RAM");
@@ -380,13 +324,7 @@ class Program
             case "export":
             {
                 using var dfc = new OnDiskFileCollection(args[0]);
-                using var kdb = new BTreeKeyValueDB(new KeyValueDBOptions
-                {
-                    FileCollection = dfc,
-                    ReadOnly = true,
-                    Compression = new SnappyCompressionStrategy(),
-                    OpenUpToCommitUlong = args.Length >= 3 ? ulong.Parse(args[2]) : null
-                });
+                using var kdb = OpenReadOnlyKdb(dfc, ParseCommitUlong(args));
                 using var tr = kdb.StartReadOnlyTransaction();
                 using var st = File.Create(Path.Combine(args[0], "snapshot.dat"));
                 KeyValueDBExportImporter.Export(tr, st);
@@ -407,13 +345,7 @@ class Program
             case "leaks":
             {
                 using var dfc = new OnDiskFileCollection(args[0]);
-                using var kdb = new BTreeKeyValueDB(new KeyValueDBOptions
-                {
-                    FileCollection = dfc,
-                    ReadOnly = true,
-                    Compression = new SnappyCompressionStrategy(),
-                    OpenUpToCommitUlong = args.Length >= 3 ? ulong.Parse(args[2]) : null
-                });
+                using var kdb = OpenReadOnlyKdb(dfc, ParseCommitUlong(args));
                 using var odb = new ObjectDB();
                 Console.WriteLine("Leaks: ");
                 odb.Open(kdb, false);
@@ -424,12 +356,7 @@ class Program
             case "leakscode":
             {
                 using var dfc = new OnDiskFileCollection(args[0]);
-                using var kdb = new BTreeKeyValueDB(new KeyValueDBOptions
-                {
-                    FileCollection = dfc,
-                    ReadOnly = true,
-                    Compression = new SnappyCompressionStrategy(),
-                });
+                using var kdb = OpenReadOnlyKdb(dfc);
                 using var odb = new ObjectDB();
                 odb.Open(kdb, false);
                 odb.DumpLeaksCode(args.Length >= 3 ? args[2] : null);
@@ -448,8 +375,7 @@ class Program
                 using var kdb = new BTreeKeyValueDB(new KeyValueDBOptions
                 {
                     FileCollection = dfc,
-                    ReadOnly = false,
-                    Compression = new SnappyCompressionStrategy(),
+                    ReadOnly = false
                 });
                 using var odb = new ObjectDB();
                 odb.Open(kdb, false);
@@ -461,13 +387,7 @@ class Program
             case "frequency":
             {
                 using var dfc = new OnDiskFileCollection(args[0]);
-                using var kdb = new BTreeKeyValueDB(new KeyValueDBOptions
-                {
-                    FileCollection = dfc,
-                    ReadOnly = true,
-                    Compression = new SnappyCompressionStrategy(),
-                    OpenUpToCommitUlong = args.Length >= 3 ? ulong.Parse(args[2]) : null
-                });
+                using var kdb = OpenReadOnlyKdb(dfc, ParseCommitUlong(args));
                 using var odb = new ObjectDB();
                 odb.Open(kdb, false);
                 using var tr = odb.StartTransaction();
@@ -480,13 +400,7 @@ class Program
             case "size":
             {
                 using var dfc = new OnDiskFileCollection(args[0]);
-                using var kdb = new BTreeKeyValueDB(new KeyValueDBOptions
-                {
-                    FileCollection = dfc,
-                    ReadOnly = true,
-                    Compression = new SnappyCompressionStrategy(),
-                    OpenUpToCommitUlong = args.Length >= 3 ? ulong.Parse(args[2]) : null
-                });
+                using var kdb = OpenReadOnlyKdb(dfc, ParseCommitUlong(args));
                 using var odb = new ObjectDB();
                 odb.Open(kdb, false);
                 using var tr = odb.StartTransaction();
@@ -662,18 +576,29 @@ class Program
         return (true, l, r);
     }
 
-    static string DumpRelationContent(string dbDir, string relationName, ulong? openUpToCommitUlong)
-    {
-        using var dfc = new OnDiskFileCollection(dbDir);
-        using var kdb = new BTreeKeyValueDB(new KeyValueDBOptions
+    static ulong? ParseCommitUlong(string[] args) => args.Length >= 3 ? ulong.Parse(args[2]) : null;
+
+    static BTreeKeyValueDB OpenReadOnlyKdb(IFileCollection dfc, ulong? openUpToCommitUlong = null) =>
+        new(new KeyValueDBOptions
         {
             FileCollection = dfc,
             ReadOnly = true,
             OpenUpToCommitUlong = openUpToCommitUlong
         });
+
+    static void WriteHeader(TextWriter output, IKeyValueDBTransaction trkv, IObjectDBTransaction tr)
+    {
+        output.WriteLine("CommitUlong: " + tr.GetCommitUlong());
+        output.WriteLine("Ulong[0] oid: " + trkv.GetUlong(0));
+        output.WriteLine("Ulong[1] dictid: " + trkv.GetUlong(1));
+    }
+
+    static string DumpRelationContent(string dbDir, string relationName, ulong? openUpToCommitUlong)
+    {
+        using var dfc = new OnDiskFileCollection(dbDir);
+        using var kdb = OpenReadOnlyKdb(dfc, openUpToCommitUlong);
         using var odb = new ObjectDB();
         odb.Open(kdb, false);
-        using var trkv = kdb.StartReadOnlyTransaction();
         using var tr = odb.StartTransaction();
 
         var visitor = new ToStringFastVisitor();
@@ -688,26 +613,19 @@ class Program
     static void DiskDump(string dbDir, string fileName, ulong? openUpToCommitUlong)
     {
         using var dfc = new OnDiskFileCollection(dbDir);
-        using var kdb = new BTreeKeyValueDB(new KeyValueDBOptions
-        {
-            FileCollection = dfc,
-            ReadOnly = true,
-            OpenUpToCommitUlong = openUpToCommitUlong
-        });
+        using var kdb = OpenReadOnlyKdb(dfc, openUpToCommitUlong);
         using var odb = new ObjectDB();
         using var tst = File.CreateText(fileName);
         odb.Open(kdb, false);
         using var trkv = kdb.StartReadOnlyTransaction();
         using var tr = odb.StartTransaction();
-        tst.WriteLine("CommitUlong: " + tr.GetCommitUlong());
-        tst.WriteLine("Ulong[0] oid: " + trkv.GetUlong(0));
-        tst.WriteLine("Ulong[1] dictid: " + trkv.GetUlong(1));
+        WriteHeader(tst, trkv, tr);
         var visitor = new ToFileVisitorNice(tst);
         var iterator = new ODBIterator(tr, visitor);
         iterator.Iterate();
     }
 
-    static void Interactive(ODBIterator iterator, ToConsoleVisitorNice visitor)
+    static void Interactive(ODBIterator iterator)
     {
         Console.WriteLine("Enter command:");
         var currentRelationId = -1;

@@ -1,5 +1,4 @@
 using System;
-using System.Runtime.InteropServices;
 using BTDB.Buffer;
 using BTDB.KVDBLayer;
 using BTDB.StreamLayer;
@@ -10,7 +9,6 @@ public class TrlFileReader
 {
     readonly IMemReader _readerController;
     readonly ICompressionStrategy _compression;
-    const int MaxValueSizeInlineInMemory = 7;
     static readonly byte[] MagicStartOfTransaction = "tR"u8.ToArray();
 
     ulong _commitUlong;
@@ -55,15 +53,10 @@ public class TrlFileReader
                     }
 
                     trueValue.Clear();
-                    if (valueLen <= MaxValueSizeInlineInMemory &&
-                        (command & KVCommandType.SecondParamCompressed) == 0)
+                    var partLen = Math.Min(12, valueLen);
+                    reader.ReadBlock(trueValue[..partLen]);
+                    if (valueLen > partLen)
                     {
-                        reader.ReadBlock(ref MemoryMarshal.GetReference(trueValue), (uint)valueLen);
-                    }
-                    else
-                    {
-                        var partLen = Math.Min(12, valueLen);
-                        reader.ReadBlock(ref MemoryMarshal.GetReference(trueValue), (uint)partLen);
                         reader.SkipBlock((uint)(valueLen - partLen));
                     }
 
@@ -229,14 +222,6 @@ public class TrlFileReader
             {
                 var relationIdx = SkipByteAndReadVUInt64(key);
                 visitor.EraseRelationValue(relationIdx, key.Length);
-            }
-                break;
-            case 4:
-            {
-                var ofs = 1;
-                var relationIdx = PackUnpack.UnpackVUInt(key, ref ofs);
-                var skIdx = key[ofs];
-                //visitor.EraseRelationSecondaryKey(relationIdx, skIdx, key.Length);
             }
                 break;
         }

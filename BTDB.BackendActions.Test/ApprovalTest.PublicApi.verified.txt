@@ -166,6 +166,7 @@ public sealed class BTDB.BackendActions.BackendActions
   ctor()
   method bool Cancel(QualifiedActionId id)
   method Task<bool> CancelAsync(QualifiedActionId id, CancellationToken cancellation = default)
+  property IEventPublisher? DefaultPublisher { get; set; }
   method QualifiedActionId Enqueue(IActionInput input, ActionPriority? priority = null, DateTime? startAt = null)
   method Task<QualifiedActionId> EnqueueAsync(IActionInput input, ActionPriority? priority = null, DateTime? startAt = null, CancellationToken cancellation = default)
   method ActionInfo? FindAction(QualifiedActionId id)
@@ -200,7 +201,9 @@ public sealed class BTDB.BackendActions.BackendActionsHost
 public sealed class BTDB.BackendActions.BackendActionsOptions
   ctor()
   property ulong? ApplicationGeneration { get; set; }
+  property Func<MeterOptions, Meter>? CreateMeter { get; set; }
   property TimeSpan DelayedInterval { get; set; }
+  property string? MeterInstanceId { get; set; }
   property string? NodeId { get; set; }
   property TimeSpan PlanInterval { get; set; }
   property ActionPlannerOptions Planner { get; set; }
@@ -318,6 +321,8 @@ public class BTDB.BackendActions.ImportedAction
   property ulong RunAttempts { get; set; }
   property DateTime? StartAt { get; set; }
   property ulong TenantId { get; set; }
+public sealed class BTDB.BackendActions.ManualActionHandlerAttribute : Attribute
+  ctor()
 public sealed class BTDB.BackendActions.MonthlyScheduledAttribute : ActionScheduleAttribute
   ctor(int day, int minuteOfDay)
   property int Day { get; }

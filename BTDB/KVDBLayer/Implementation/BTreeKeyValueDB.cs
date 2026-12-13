@@ -1811,29 +1811,6 @@ public class BTreeKeyValueDB : IHaveSubDB, IKeyValueDBInternal
         }
     }
 
-    class FreqStats<K> : RefDictionary<K, uint> where K : IEquatable<K>
-    {
-        public void Inc(K key)
-        {
-            GetOrAddValueRef(key)++;
-        }
-
-        public void AddToStringBuilder(StringBuilder sb, string name)
-        {
-            sb.Append(name);
-            sb.Append(" => Count\n");
-            var list = new KeyValuePair<K, uint>[Count];
-            CopyTo(list, 0);
-            Array.Sort(list,
-                Comparer<KeyValuePair<K, uint>>.Create((a, b) =>
-                    Comparer<K>.Default.Compare(a.Key, b.Key)));
-            foreach (var t in list)
-            {
-                sb.AppendFormat("{0} => {1}\n", t.Key, t.Value);
-            }
-        }
-    }
-
     public string CalcStats()
     {
         var oldestRoot = (IRootNode)ReferenceAndGetOldestRoot();

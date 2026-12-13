@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using BTDB.Buffer;
 using Xunit;
@@ -28,7 +29,7 @@ public class PackUnpackTest
 
         Assert.Equal((uint)o2, PackUnpack.LengthVUInt(t));
         Assert.Equal((uint)o2, PackUnpack.LengthVUInt(buf2, 0));
-        Assert.True(0 > BitArrayManipulation.CompareByteArray(buf1, o1, buf2, o2));
+        Assert.True(0 > buf1.AsSpan(0, o1).SequenceCompareTo(buf2.AsSpan(0, o2)));
         var o1A = 0;
         Assert.Equal(t - 1, PackUnpack.UnpackVUInt(buf1, ref o1A));
         Assert.Equal(o1, o1A);
@@ -75,7 +76,7 @@ public class PackUnpackTest
 
         Assert.Equal((uint)o2, PackUnpack.LengthVInt(t));
         Assert.Equal((uint)o2, PackUnpack.LengthVInt(buf2, 0));
-        Assert.True(0 > BitArrayManipulation.CompareByteArray(buf1, o1, buf2, o2));
+        Assert.True(0 > buf1.AsSpan(0, o1).SequenceCompareTo(buf2.AsSpan(0, o2)));
         var o1A = 0;
         Assert.Equal(t - 1, PackUnpack.UnpackVInt(buf1, ref o1A));
         Assert.Equal(o1, o1A);
@@ -123,7 +124,7 @@ public class PackUnpackTest
 
         Assert.Equal((uint)o2, PackUnpack.LengthVInt(t));
         Assert.Equal((uint)o2, PackUnpack.LengthVInt(buf2, 0));
-        Assert.True(0 > BitArrayManipulation.CompareByteArray(buf1, o1, buf2, o2), $"{t - 1} is not before {t}");
+        Assert.True(0 > buf1.AsSpan(0, o1).SequenceCompareTo(buf2.AsSpan(0, o2)), $"{t - 1} is not before {t}");
         var o1A = 0;
         Assert.Equal(t - 1, PackUnpack.UnpackVInt(buf1, ref o1A));
         Assert.Equal(o1, o1A);

@@ -147,9 +147,10 @@ static class LsmCompaction
         var below = new LsmView([]);
         var outputs = WriteOutputs(new LsmMerger(version.Components, below, options.OnInputRead), below, options,
             tableOptions, writeTable, values);
-        var empty = LsmVersion.Empty(version.LevelCount);
-        return (new LsmVersion(empty.Level0Runs, empty.Levels, version.ValueFiles)
-            .Replace(version.LevelCount - 1, [], outputs), obsolete);
+        var levels = new TableReader[version.LevelCount][];
+        Array.Fill(levels, []);
+        levels[^1] = [.. outputs];
+        return (new LsmVersion([], levels, version.ValueFiles), obsolete);
     }
 
     /// Merges a run of components (newest first) that sits on below into non-overlapping tables sorted by key; used

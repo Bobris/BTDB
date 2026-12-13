@@ -125,38 +125,29 @@ public sealed class FileSystemReplicationStorage : IBindableReplicationStorage, 
         }
     }
 
-    // Native files use a nonzero decimal ID and .trl, .pvl or .kvi.
-    static bool TryParseFileName(string name, out uint id, out KVFileType type)
-    {
-        var dot = name.LastIndexOf('.');
-        type = dot <= 0 ? KVFileType.Unknown : name[dot..] switch
-        {
-            ".pvl" => KVFileType.PureValues, ".kvi" => KVFileType.KeyIndex, ".trl" => KVFileType.TransactionLog,
-            _ => KVFileType.Unknown
-        };
-        id = 0;
-        return type != KVFileType.Unknown &&
-               uint.TryParse(name.AsSpan(0, dot), NumberStyles.None, CultureInfo.InvariantCulture, out id) && id != 0;
-    }
-
     static string Key(uint id, KVFileType type) => id.ToString(CultureInfo.InvariantCulture) + type switch
     {
         KVFileType.PureValues => ".pvl", KVFileType.KeyIndex => ".kvi", KVFileType.TransactionLog => ".trl",
         _ => throw new ArgumentOutOfRangeException(nameof(type))
     };
 
-    List<(string Key, FileSystemObjectStore.Metadata Metadata)> ListNative(CancellationToken cancellation)
+    List<(string Key, uint Id, KVFileType Type, FileSystemObjectStore.Metadata Metadata)> ListNative(
+        CancellationToken cancellation)
     {
         cancellation.ThrowIfCancellationRequested();
-        using (_store.EnterLock()) return _store.List("").Where(o => TryParseFileName(o.Key, out _, out _)).ToList();
+        var result = new List<(string Key, uint Id, KVFileType Type, FileSystemObjectStore.Metadata Metadata)>();
+        using (_store.EnterLock())
+            foreach (var (key, metadata) in _store.List(""))
+                if (TrlFileName.TryParseNativeFileName(key, out var id, out var type))
+                    result.Add((key, id, type, metadata));
+        return result;
     }
 
     public async IAsyncEnumerable<RemoteFile> EnumerateAsync([EnumeratorCancellation] CancellationToken cancellation)
     {
         await foreach (var file in Inventory.EnumerateAsync(cancellation).ConfigureAwait(false)) yield return file;
-        foreach (var (key, metadata) in ListNative(cancellation))
+        foreach (var (_, id, type, metadata) in ListNative(cancellation))
         {
-            TryParseFileName(key, out var id, out var type);
             if (type == KVFileType.TransactionLog) continue;
             yield return new(id, type, (ulong)metadata.Length, metadata.Version, true, metadata.Sha256);
         }
@@ -165,19 +156,15 @@ public sealed class FileSystemReplicationStorage : IBindableReplicationStorage, 
     public async IAsyncEnumerable<RemoteMaintenanceFile> EnumerateMaintenanceAsync(
         [EnumeratorCancellation] CancellationToken cancellation)
     {
-        foreach (var (key, metadata) in ListNative(cancellation))
-        {
-            TryParseFileName(key, out var id, out var type);
+        foreach (var (key, id, type, metadata) in ListNative(cancellation))
             yield return new(key, id, type, metadata.Version, false, metadata.DeleteAfter);
-        }
         await Task.CompletedTask.ConfigureAwait(false);
     }
 
     public async IAsyncEnumerable<TrlHead> EnumerateTrlsAsync([EnumeratorCancellation] CancellationToken cancellation)
     {
-        foreach (var (key, metadata) in ListNative(cancellation))
+        foreach (var (key, id, type, metadata) in ListNative(cancellation))
         {
-            TryParseFileName(key, out var id, out var type);
             if (type != KVFileType.TransactionLog) continue;
             if (TrlFileName.FileIdFromKey(key) != id) throw new InvalidDataException("Invalid TRL object name.");
             yield return new(id, key, new(metadata.Version, checked((uint)metadata.Length), metadata.Sha256));
@@ -187,17 +174,16 @@ public sealed class FileSystemReplicationStorage : IBindableReplicationStorage, 
 
     public ValueTask<TrlSuccessor> ResolveRecoveryRootAsync(TrlSuccessor genesis, CancellationToken cancellation)
     {
-        TrlHead? first = null;
+        uint firstId = 0;
         var hasCheckpoint = false;
-        foreach (var (key, metadata) in ListNative(cancellation))
+        foreach (var (_, id, type, _) in ListNative(cancellation))
         {
-            TryParseFileName(key, out var id, out var type);
             hasCheckpoint |= type == KVFileType.KeyIndex;
-            if (type == KVFileType.TransactionLog && (first == null || id < first.FileId))
-                first = new(id, TrlFileName.Key(id), new(metadata.Version, checked((uint)metadata.Length)));
+            if (type == KVFileType.TransactionLog && (firstId == 0 || id < firstId))
+                firstId = id;
         }
-        if (first == null && hasCheckpoint) throw new IOException("A published checkpoint has no retained TRL history.");
-        return ValueTask.FromResult(first == null ? genesis : new TrlSuccessor(first.Key, first.FileId));
+        if (firstId == 0 && hasCheckpoint) throw new IOException("A published checkpoint has no retained TRL history.");
+        return ValueTask.FromResult(firstId == 0 ? genesis : new TrlSuccessor(TrlFileName.Key(firstId), firstId));
     }
 
     public ValueTask<RemoteMaintenanceFile> ScheduleDeletionAsync(RemoteMaintenanceFile file, TimeSpan delay,
@@ -310,19 +296,7 @@ public sealed class FileSystemReplicationStorage : IBindableReplicationStorage, 
     public async ValueTask PublishKeyIndexAsync(uint id, KeyIndexSnapshot snapshot, IReadOnlyDictionary<uint, uint> map,
         CancellationToken cancellation)
     {
-        var first = snapshot.Sources.Where(s => s.FileType == KVFileType.TransactionLog).Select(s => s.FileId)
-            .Append(snapshot.TransactionLogFileId).Min();
-        // Native KVI references define its closure. Protect retained TRLs from old deletion marks before publication.
-        var required = snapshot.Sources.Where(s => s.FileType == KVFileType.TransactionLog).Select(s => s.FileId)
-            .Append(snapshot.TransactionLogFileId).ToHashSet();
-        await foreach (var file in EnumerateMaintenanceAsync(cancellation).ConfigureAwait(false))
-        {
-            if (file.FileType != KVFileType.TransactionLog) continue;
-            required.Remove(file.FileId);
-            if (file.FileId >= first && file.DeleteAfter != null)
-                await CancelDeletionAsync(file, cancellation).ConfigureAwait(false);
-        }
-        if (required.Count != 0) throw new FileNotFoundException("A required checkpoint TRL is missing.");
+        await TrlFileName.ProtectKeyIndexTrlsAsync(this, snapshot, cancellation).ConfigureAwait(false);
         using var staged = new StagedFile(_store, _authority, cancellation);
         using (var writer = new PositionLessStreamWriter(staged, () => { })) snapshot.WriteTo(writer, 0, map, cancellation);
         staged.Commit(Key(id, KVFileType.KeyIndex));

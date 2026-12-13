@@ -29,7 +29,6 @@ internal sealed class EventLogObject
     public required IReadOnlyList<EventLogFrame> Frames { get; init; }
     public EventLogSeal? Seal { get; init; }
     public required int HeaderLength { get; init; }
-    public required int Length { get; init; }
     public ulong RecordCount => NextOffset - FirstOffset;
     public bool IsSealed => Seal != null || Level > 0;
 }
@@ -76,11 +75,8 @@ internal static class EventLogFormat
     public static string SplitKey(string topic, ulong splitId) =>
         string.Create(CultureInfo.InvariantCulture, $"{topic}/{splitId:D20}.elog");
 
-    public static string MergedPrefix(string topic, int level) =>
-        string.Create(CultureInfo.InvariantCulture, $"{topic}/l{level}/");
-
     public static string MergedKey(string topic, int level, ulong firstOffset) =>
-        string.Create(CultureInfo.InvariantCulture, $"{MergedPrefix(topic, level)}{firstOffset:D20}.elog");
+        string.Create(CultureInfo.InvariantCulture, $"{topic}/l{level}/{firstOffset:D20}.elog");
 
     /// <summary>Parse "{topic}/{id}.elog" or "{topic}/l{level}/{offset}.elog"; level 0 returns the split ID.</summary>
     public static bool TryParseKey(string topic, string key, out int level, out ulong number)
@@ -328,7 +324,7 @@ internal static class EventLogFormat
         return new()
         {
             Level = level, SplitId = splitId, LastSplitId = lastSplitId, FirstOffset = firstOffset, NextOffset = next,
-            Frames = frames, Seal = seal, HeaderLength = headerLength, Length = content.Length
+            Frames = frames, Seal = seal, HeaderLength = headerLength
         };
     }
 
@@ -466,7 +462,7 @@ internal static class EventLogFormat
         return new()
         {
             Level = merged.Level, SplitId = merged.SplitId, LastSplitId = merged.LastSplitId, FirstOffset = firstOffset,
-            NextOffset = next, Frames = frames, HeaderLength = 0, Length = range.Length
+            NextOffset = next, Frames = frames, HeaderLength = 0
         };
     }
 

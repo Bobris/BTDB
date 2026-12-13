@@ -31,7 +31,7 @@ public sealed partial class LsmKeyValueDB : ILsmKeyValueDB
     readonly byte[]?[] _compactionPointers;
     readonly Lock _writeLock = new();
     readonly Lock _stateLock = new();
-    readonly Queue<TaskCompletionSource<IKeyValueDBTransaction>> _writeWaitingQueue = new();
+    readonly Queue<TaskCompletionSource<LsmKeyValueDBTransaction>> _writeWaitingQueue = new();
     readonly ConcurrentDictionary<LsmKeyValueDBTransaction, bool> _transactions = new();
     readonly List<ObsoleteObject> _obsoleteObjects = [];
     readonly List<(NativeArena Arena, long ObsoleteAt)> _retiredArenas = [];
@@ -156,25 +156,7 @@ public sealed partial class LsmKeyValueDB : ILsmKeyValueDB
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (!_isWriter) await AcquireWriterLeaseAsync(cancellation);
             await WaitWhileStalledAsync(cancellation: cancellation);
-            var waiting = TakeWriterSlotAsync();
-            LsmKeyValueDBTransaction transaction;
-            if (cancellation.CanBeCanceled)
-            {
-                try
-                {
-                    transaction = (LsmKeyValueDBTransaction)await waiting.WaitAsync(cancellation);
-                }
-                catch (OperationCanceledException)
-                {
-                    _ = waiting.ContinueWith(t => t.Result.Dispose(), CancellationToken.None,
-                        TaskContinuationOptions.OnlyOnRanToCompletion, TaskScheduler.Default);
-                    throw;
-                }
-            }
-            else
-            {
-                transaction = (LsmKeyValueDBTransaction)await waiting;
-            }
+            var transaction = await TakeWriterSlotAsync(cancellation);
 
             // The writer role may have been released or lost while this transaction waited for the slot.
             if (_isWriter && transaction.WriterEpoch == _epoch) return transaction;
@@ -183,16 +165,36 @@ public sealed partial class LsmKeyValueDB : ILsmKeyValueDB
     }
 
     /// Waits for the single writer slot; the returned writing transaction holds it until it finishes.
-    Task<IKeyValueDBTransaction> TakeWriterSlotAsync()
+    ValueTask<LsmKeyValueDBTransaction> TakeWriterSlotAsync(CancellationToken cancellation)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        Task<LsmKeyValueDBTransaction> waiting;
         lock (_writeLock)
         {
-            if (_writingTransaction == null) return Task.FromResult<IKeyValueDBTransaction>(NewWritingTransactionUnsafe());
-            var waiter = new TaskCompletionSource<IKeyValueDBTransaction>(
+            if (_writingTransaction == null) return ValueTask.FromResult(NewWritingTransactionUnsafe());
+            var waiter = new TaskCompletionSource<LsmKeyValueDBTransaction>(
                 TaskCreationOptions.RunContinuationsAsynchronously);
             _writeWaitingQueue.Enqueue(waiter);
-            return waiter.Task;
+            waiting = waiter.Task;
+        }
+
+        return WaitForWriterSlotAsync(waiting, cancellation);
+    }
+
+    static async ValueTask<LsmKeyValueDBTransaction> WaitForWriterSlotAsync(Task<LsmKeyValueDBTransaction> waiting,
+        CancellationToken cancellation)
+    {
+        if (!cancellation.CanBeCanceled) return await waiting;
+        try
+        {
+            return await waiting.WaitAsync(cancellation);
+        }
+        catch (OperationCanceledException)
+        {
+            // The slot may still be granted later; give it back then.
+            _ = waiting.ContinueWith(t => t.Result.Dispose(), CancellationToken.None,
+                TaskContinuationOptions.OnlyOnRanToCompletion, TaskScheduler.Default);
+            throw;
         }
     }
 

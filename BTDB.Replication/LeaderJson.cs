@@ -23,9 +23,6 @@ internal static class LeaderJson
     public static int? OptionalInt32(JsonObject json, string name) => json[name] == null ? null : Optional<int>(json, name);
     public static ulong OptionalUInt64(JsonObject json, string name) => Optional<ulong>(json, name);
 
-    public static ulong RequiredUInt64(JsonObject json, string name) => json[name] == null
-        ? throw Missing(name) : Optional<ulong>(json, name);
-
     public static string RequiredString(JsonObject json, string name) => Optional<string>(json, name) ?? throw Missing(name);
 
     public static string[]? OptionalNames(JsonObject json, string name)

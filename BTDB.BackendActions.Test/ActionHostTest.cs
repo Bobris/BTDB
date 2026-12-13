@@ -1,3 +1,4 @@
+using System.Diagnostics.Metrics;
 using BTDB.Replication;
 using BTDB.Replication.EventSourcing;
 using Xunit;
@@ -609,5 +610,33 @@ public class ActionHostTest : IAsyncLifetime
 
         public void OnFinished(FireAndForgetInput input, ActionOutcome<EmptyActionResult> outcome) =>
             Outcomes.Add((new(input.TenantId, input.ActionId), outcome));
+    }
+
+    [Fact]
+    public async Task DefaultPublisherWorksOutsideAmbientScopeAndCustomMeterFactorySetsInstanceId()
+    {
+        var createdOptions = (MeterOptions?)null;
+        StartHost(new BackendActionsOptions
+        {
+            NodeId = "n1",
+            TimeProvider = _time,
+            MeterInstanceId = "custom-instance-id",
+            CreateMeter = opts => { createdOptions = opts; return new Meter(opts); }
+        });
+
+        Assert.NotNull(createdOptions);
+        Assert.Equal(BackendActionsHost.MeterName, createdOptions!.Name);
+        Assert.Contains(createdOptions.Tags!, t => t.Key == "btdb.node.instance" && (string?)t.Value == "custom-instance-id");
+
+        // Without DefaultPublisher and without ambient scope, EnqueueAsync throws.
+        Assert.False(Ambient.IsActive);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _node.Actions.EnqueueAsync(new ProcessOrder { Amount = 1 }));
+
+        // With DefaultPublisher bound, EnqueueAsync / CancelAsync / SuspendAsync work without an ambient scope.
+        _node.Actions.DefaultPublisher = _node.Publisher;
+        await _node.Actions.SuspendAsync([typeof(ProcessOrder).FullName!], suspended: true);
+        var id = await _node.Actions.EnqueueAsync(new ProcessOrder { Amount = 9 });
+        Assert.True(await _node.Actions.CancelAsync(id));
+        await _node.Actions.SuspendAsync([typeof(ProcessOrder).FullName!], suspended: false);
     }
 }

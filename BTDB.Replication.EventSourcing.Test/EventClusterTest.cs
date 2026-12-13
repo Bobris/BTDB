@@ -46,6 +46,8 @@ public class EventClusterTest
         // Registration returns after the leader confirmed it.
         Assert.Equal(new[] { "a", "b" }, ac.Current.LiveNodeIds);
         Assert.Equal(new[] { "a", "b" }, bc.Current.LiveNodeIds);
+        Assert.Equal("a", ac.Current.LiveNodeEndpoints["a"]);
+        Assert.Equal("b", ac.Current.LiveNodeEndpoints["b"]);
         using (ap.StartQuery()) Assert.Equal("a", Ambient.Cluster.SelfNodeId);
         await bp.DisposeAsync();
         Assert.Equal(new[] { "a" }, (await ac.RefreshAsync()).LiveNodeIds);

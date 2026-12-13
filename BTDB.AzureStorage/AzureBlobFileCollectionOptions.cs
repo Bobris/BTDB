@@ -25,9 +25,4 @@ public sealed class AzureBlobFileCollectionOptions
         if (TransactionLogFlushPeriod <= TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(TransactionLogFlushPeriod));
     }
-
-    internal IBlobStorageBackend CreateBlobStorageBackend()
-    {
-        return BlobStorageBackend!;
-    }
 }

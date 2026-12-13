@@ -172,4 +172,45 @@ public class BackendActionsGeneratorTests : GeneratorTestsBase
             }
             """);
     }
+
+    [Fact]
+    public Task VerifyManualActionHandlerSkippedAndActivatorUtilitiesConstructorSelected()
+    {
+        return VerifySourceGenerator("""
+            using System.Threading.Tasks;
+            using BTDB.BackendActions;
+            using Microsoft.Extensions.DependencyInjection;
+
+            namespace Microsoft.Extensions.DependencyInjection
+            {
+                [System.AttributeUsage(System.AttributeTargets.Constructor)]
+                public sealed class ActivatorUtilitiesConstructorAttribute : System.Attribute;
+            }
+
+            namespace TestNamespace
+            {
+                public class Dep;
+
+                public class SkippedJob : ActionInput;
+
+                [ManualActionHandler]
+                public sealed class SkippedJobHandler : IActionHandler<SkippedJob>
+                {
+                    public Task ExecuteAsync(SkippedJob input, IActionContext context) => Task.CompletedTask;
+                }
+
+                public class MultiCtorJob : ActionInput;
+
+                public sealed class MultiCtorJobHandler : IActionHandler<MultiCtorJob>
+                {
+                    public MultiCtorJobHandler() { }
+
+                    [ActivatorUtilitiesConstructor]
+                    public MultiCtorJobHandler(Dep dep) { _ = dep; }
+
+                    public Task ExecuteAsync(MultiCtorJob input, IActionContext context) => Task.CompletedTask;
+                }
+            }
+            """);
+    }
 }

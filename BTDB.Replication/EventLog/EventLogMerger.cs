@@ -19,7 +19,7 @@ namespace BTDB.Replication.EventLog;
 internal sealed class EventLogMerger(IEventLogStorage storage, string topic, EventLogOptions options,
     IReplicationScheduler scheduler)
 {
-    sealed record Merged(string Key, string Version, byte Level, ulong FirstSplit, ulong LastSplit, ulong FirstOffset);
+    sealed record Merged(string Version, byte Level, ulong FirstSplit, ulong LastSplit);
 
     readonly Dictionary<string, Merged> _known = new(StringComparer.Ordinal);
     readonly HashSet<(string Key, string Version)> _verified = new();
@@ -35,17 +35,17 @@ internal sealed class EventLogMerger(IEventLogStorage storage, string topic, Eve
         var retention = options.RetentionOf(topic);
         if (!merging && retention.IsForever) return new(0, 0, 0, null);
         var splits = new SortedList<ulong, EventLogObjectInfo>();
-        var mergedInfos = new List<(EventLogObjectInfo Info, int Level)>();
+        var mergedInfos = new List<EventLogObjectInfo>();
         await foreach (var info in storage.ListAsync(topic + "/", cancellation).ConfigureAwait(false))
         {
             if (!EventLogFormat.TryParseKey(topic, info.Key, out var level, out var number)) continue;
             if (level == 0) splits[number] = info;
-            else if (level <= options.MergeLevels) mergedInfos.Add((info, level));
+            else if (level <= options.MergeLevels) mergedInfos.Add(info);
         }
         if (splits.Count == 0) return new(0, 0, 0, null);
         var maxSplit = splits.Keys[^1];
         var merged = new List<(Merged Object, EventLogObjectInfo Info)>();
-        foreach (var (info, _) in mergedInfos)
+        foreach (var info in mergedInfos)
             merged.Add((await LearnAsync(info, cancellation).ConfigureAwait(false), info));
 
         var created = 0;
@@ -85,10 +85,17 @@ internal sealed class EventLogMerger(IEventLogStorage storage, string topic, Eve
 
         var marked = 0;
         var deleted = 0;
-        foreach (var info in splits.Values.Concat(merged.Select(m => m.Info)))
+        foreach (var (id, info) in splits)
+            if (id < keepFrom || await IsGarbageAsync(0, id, id, merged, cancellation).ConfigureAwait(false))
+                await ReapAsync(info).ConfigureAwait(false);
+        foreach (var (m, info) in merged)
+            if (m.LastSplit < keepFrom ||
+                await IsGarbageAsync(m.Level, m.FirstSplit, m.LastSplit, merged, cancellation).ConfigureAwait(false))
+                await ReapAsync(info).ConfigureAwait(false);
+        return new(created, marked, deleted, nextDeadline);
+
+        async ValueTask ReapAsync(EventLogObjectInfo info)
         {
-            if (LastSplit(info, merged) >= keepFrom && !await IsGarbageAsync(info, merged, cancellation).ConfigureAwait(false))
-                continue;
             if (info.DeleteAfter is not { } due)
             {
                 if (await storage.ScheduleDeletionAsync(info.Key, info.Version, options.DeletionDelay, cancellation)
@@ -103,7 +110,6 @@ internal sealed class EventLogMerger(IEventLogStorage storage, string topic, Eve
             else if (await storage.DeleteAsync(info.Key, info.Version, cancellation).ConfigureAwait(false)) deleted++;
             else Due(now);
         }
-        return new(created, marked, deleted, nextDeadline);
     }
 
     /// <summary>The first split to keep. The objects that no verified higher-level object covers represent the history
@@ -116,9 +122,10 @@ internal sealed class EventLogMerger(IEventLogStorage storage, string topic, Eve
     {
         var history = new List<(ulong FirstSplit, EventLogObjectInfo Info)>();
         foreach (var (id, info) in splits)
-            if (!await IsGarbageAsync(info, merged, cancellation).ConfigureAwait(false)) history.Add((id, info));
+            if (!await IsGarbageAsync(0, id, id, merged, cancellation).ConfigureAwait(false)) history.Add((id, info));
         foreach (var (m, info) in merged)
-            if (!await IsGarbageAsync(info, merged, cancellation).ConfigureAwait(false)) history.Add((m.FirstSplit, info));
+            if (!await IsGarbageAsync(m.Level, m.FirstSplit, m.LastSplit, merged, cancellation).ConfigureAwait(false))
+                history.Add((m.FirstSplit, info));
         history.Sort((a, b) => a.FirstSplit.CompareTo(b.FirstSplit));
         var index = 0;
         while (index < history.Count - 1 && history[index].Info.DeleteAfter != null) index++;
@@ -138,12 +145,6 @@ internal sealed class EventLogMerger(IEventLogStorage storage, string topic, Eve
         return history[index].FirstSplit;
     }
 
-    ulong LastSplit(EventLogObjectInfo info, List<(Merged Object, EventLogObjectInfo Info)> merged)
-    {
-        EventLogFormat.TryParseKey(topic, info.Key, out var level, out var number);
-        return level == 0 ? number : merged.First(m => m.Info.Key == info.Key).Object.LastSplit;
-    }
-
     ulong Span(int level)
     {
         ulong span = 1;
@@ -160,22 +161,14 @@ internal sealed class EventLogMerger(IEventLogStorage storage, string topic, Eve
         EventLogFormat.TryParseKey(topic, info.Key, out var level, out var firstOffset);
         if (header.Level != level || header.FirstOffset != firstOffset)
             throw new EventLogCorruptedException($"Merged object '{info.Key}' does not match its name.");
-        var merged = new Merged(info.Key, info.Version, header.Level, header.SplitId, header.LastSplitId, firstOffset);
+        var merged = new Merged(info.Version, header.Level, header.SplitId, header.LastSplitId);
         _known[info.Key] = merged;
         return merged;
     }
 
-    async ValueTask<bool> IsGarbageAsync(EventLogObjectInfo info, List<(Merged Object, EventLogObjectInfo Info)> merged,
-        CancellationToken cancellation)
+    async ValueTask<bool> IsGarbageAsync(int level, ulong first, ulong last,
+        List<(Merged Object, EventLogObjectInfo Info)> merged, CancellationToken cancellation)
     {
-        EventLogFormat.TryParseKey(topic, info.Key, out var level, out var number);
-        ulong first, last;
-        if (level == 0) first = last = number;
-        else
-        {
-            var self = merged.First(m => m.Info.Key == info.Key).Object;
-            (first, last) = (self.FirstSplit, self.LastSplit);
-        }
         foreach (var (cover, coverInfo) in merged)
         {
             if (cover.Level <= level || cover.FirstSplit > first || cover.LastSplit < last) continue;
@@ -238,7 +231,7 @@ internal sealed class EventLogMerger(IEventLogStorage storage, string topic, Eve
             throw new EventLogCorruptedException($"Merged object '{mergedKey}' differs from its deterministic content.");
         _verified.Add((mergedKey, stored.Version));
         var info = new EventLogObjectInfo(mergedKey, stored.Version, content.Length, null);
-        var entry = new Merged(mergedKey, stored.Version, (byte)level, first, last, firstOffset);
+        var entry = new Merged(stored.Version, (byte)level, first, last);
         _known[mergedKey] = entry;
         return (entry, info);
     }

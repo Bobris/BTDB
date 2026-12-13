@@ -203,11 +203,11 @@ public class SingleNodeTest
     public async Task NodeMetricsReportsLeaderReadyAndAppliedEventsWithNodeTags()
     {
         using var root = new TempDirectory();
-        var measurements = new ConcurrentDictionary<(string Instance, string Name), (long Value, string? NodeId)>();
+        var measurements = new ConcurrentDictionary<(string Meter, string Instance, string Name), (long Value, string? NodeId, Type InstrumentType)>();
         using var listener = new MeterListener();
         listener.InstrumentPublished = (instrument, meterListener) =>
         {
-            if (instrument.Meter.Name == BTDBNodeHosting.MeterName)
+            if (BTDBNodeHosting.MeterNames.Contains(instrument.Meter.Name))
                 meterListener.EnableMeasurementEvents(instrument);
         };
         void Record(Instrument instrument, long value)
@@ -220,27 +220,36 @@ public class SingleNodeTest
                     else if (tag.Key == "btdb.node.id") nodeId = tag.Value?.ToString();
                 }
             if (instance != null)
-                measurements[(instance, instrument.Name)] = (value, nodeId);
+                measurements[(instrument.Meter.Name, instance, instrument.Name)] = (value, nodeId, instrument.GetType());
         }
         listener.SetMeasurementEventCallback<int>((instrument, value, _, _) => Record(instrument, value));
         listener.SetMeasurementEventCallback<long>((instrument, value, _, _) => Record(instrument, value));
+        listener.SetMeasurementEventCallback<double>((instrument, value, _, _) => Record(instrument, (long)(value * 1000)));
         listener.Start();
 
         await using var node = await TestNode.StartAsync(root.Path, TestDomain.Options());
         await node.AddNoteAsync("measured");
+        _ = await node.Node.GetActionsOverviewAsync().WaitAsync(TestNode.Timeout);
         var instance = node.Services.GetRequiredService<NodeMetrics>().InstanceId;
         listener.RecordObservableInstruments();
 
-        Assert.Equal((1L, BTDBNodeHosting.SingleNode), measurements[(instance, "btdb.node.leader")]);
-        Assert.Equal((1L, BTDBNodeHosting.SingleNode), measurements[(instance, "btdb.node.ready")]);
-        var applied = measurements[(instance, "btdb.node.events.applied")];
+        Assert.Equal((1L, BTDBNodeHosting.SingleNode), (measurements[(BTDBNodeHosting.MeterName, instance, "btdb.node.leader")].Value, measurements[(BTDBNodeHosting.MeterName, instance, "btdb.node.leader")].NodeId));
+        Assert.Equal((1L, BTDBNodeHosting.SingleNode), (measurements[(BTDBNodeHosting.MeterName, instance, "btdb.node.ready")].Value, measurements[(BTDBNodeHosting.MeterName, instance, "btdb.node.ready")].NodeId));
+        Assert.Equal((long)ReplicationNodeRole.Leader, measurements[(BTDBNodeHosting.MeterName, instance, "btdb.node.role")].Value);
+        Assert.Equal(1L, measurements[(BTDBNodeHosting.MeterName, instance, "btdb.node.live_peers")].Value);
+        Assert.True(measurements.ContainsKey((BTDBNodeHosting.MeterName, instance, "btdb.node.restore.duration")));
+        var applied = measurements[(BTDBNodeHosting.MeterName, instance, "btdb.node.events.applied")];
         Assert.True(applied.Value >= 1);
         Assert.Equal(BTDBNodeHosting.SingleNode, applied.NodeId);
-        Assert.True(measurements[(instance, "btdb.node.restore.attempts")].Value >= 1);
-        Assert.Equal(0L, measurements[(instance, "btdb.node.restore.failures")].Value);
-        Assert.True(measurements[(instance, "btdb.node.leader.sessions")].Value >= 1);
-        Assert.Equal(0L, measurements[(instance, "btdb.node.leader.lost_sessions")].Value);
-        Assert.Equal(0L, measurements[(instance, "btdb.node.replication.failed_steps")].Value);
+        Assert.Equal(typeof(ObservableGauge<long>), applied.InstrumentType);
+        Assert.True(measurements[(BTDBNodeHosting.MeterName, instance, "btdb.node.restore.attempts")].Value >= 1);
+        Assert.Equal(0L, measurements[(BTDBNodeHosting.MeterName, instance, "btdb.node.restore.failures")].Value);
+        Assert.True(measurements[(BTDBNodeHosting.MeterName, instance, "btdb.node.leader.sessions")].Value >= 1);
+        Assert.Equal(0L, measurements[(BTDBNodeHosting.MeterName, instance, "btdb.node.leader.lost_sessions")].Value);
+        Assert.Equal(0L, measurements[(BTDBNodeHosting.MeterName, instance, "btdb.node.replication.failed_steps")].Value);
+        // Backend actions meter shares the same btdb.node.instance and btdb.node.id tags via IMeterFactory.
+        Assert.True(measurements.ContainsKey((BackendActionsHost.MeterName, instance, "btdb.backend_actions.workers")));
+        Assert.Equal(BTDBNodeHosting.SingleNode, measurements[(BackendActionsHost.MeterName, instance, "btdb.backend_actions.workers")].NodeId);
     }
 
     [Fact]
@@ -323,5 +332,175 @@ public class SingleNodeTest
         await stop.CancelAsync();
         await cancelled.Task.WaitAsync(TestNode.Timeout);
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => leaderTask.WaitAsync(TestNode.Timeout));
+    }
+
+    [Fact]
+    public async Task InitializersCanUseInjectedEventPublisherAndStartQueryAsyncWithoutDeadlocking()
+    {
+        using var root = new TempDirectory();
+        var builder = Microsoft.Extensions.Hosting.Host.CreateApplicationBuilder(new Microsoft.Extensions.Hosting.HostApplicationBuilderSettings
+        {
+            ContentRootPath = root.Path, DisableDefaults = true
+        });
+        builder.AddBTDBNode(TestDomain.Options());
+        builder.Services.AddBTDBNodeInitializer(async (node, _, cancellation) =>
+        {
+            Assert.False(node.IsReady);
+            // Using BTDBNode's IEventPublisher and StartQueryAsync directly inside an initializer must not deadlock on Ready.
+            IEventPublisher events = node;
+            var created = await events.PublishAndWaitAsync(new NoteAdded { Text = "via-node-in-initializer" }, cancellation);
+            using (await node.StartQueryAsync(cancellation))
+                Assert.Equal("via-node-in-initializer", Ambient.Relation<INoteTable>().FindByIdOrDefault(created.Id)?.Text);
+            await node.WaitForAppliedAsync(node.LastAppliedEventId, cancellation);
+        });
+        using var host = builder.Build();
+        await host.StartAsync();
+        try
+        {
+            var node = host.Services.GetRequiredService<BTDBNode>();
+            await node.WaitUntilReadyAsync().WaitAsync(TestNode.Timeout);
+            Assert.True(node.IsReady);
+            using (await node.StartQueryAsync())
+                Assert.Contains(Ambient.Relation<INoteTable>(), n => n.Text == "via-node-in-initializer");
+        }
+        finally
+        {
+            await host.StopAsync();
+        }
+    }
+
+    [Fact]
+    public async Task DirectEventPublisherPublishRefreshesActiveAmbientQueryAndBackendActionsWorkOutsideAmbientScope()
+    {
+        using var root = new TempDirectory();
+        await using var node = await TestNode.StartAsync(root.Path, TestDomain.Options());
+        await node.ReadyAsync();
+        var events = node.Services.GetRequiredService<IEventPublisher>();
+        var actions = node.Services.GetRequiredService<BackendActions.BackendActions>();
+
+        // Calling DI IEventPublisher inside a query scope refreshes the scope's read snapshot.
+        ulong id;
+        using (await node.Node.StartQueryAsync())
+        {
+            Assert.Empty(Ambient.Relation<INoteTable>());
+            id = (await events.PublishAndWaitAsync(new NoteAdded { Text = "refreshed" })).Id;
+            Assert.Equal("refreshed", Ambient.Relation<INoteTable>().FindByIdOrDefault(id)?.Text);
+        }
+
+        // BackendActions.EnqueueAsync works outside an ambient scope via DefaultPublisher.
+        Assert.False(Ambient.IsActive);
+        await actions.EnqueueAsync(new PingAction { Message = "no-ambient" });
+        Assert.Equal("no-ambient", await node.Services.GetRequiredService<PingActionHandler>().Ran.Task.WaitAsync(TestNode.Timeout));
+
+        // GetActionsOverviewAsync exposes the live coordinator overview.
+        var overview = await node.Node.GetActionsOverviewAsync().WaitAsync(TestNode.Timeout);
+        Assert.NotEqual(Guid.Empty, overview.CoordinatorSession);
+        Assert.Contains(overview.Workers, w => w.NodeId == BTDBNodeHosting.SingleNode);
+    }
+
+    [Fact]
+    public async Task WatchChangesAsyncStreamsInitialChangesHeartbeatsAndStopsOnNodeShutdown()
+    {
+        using var root = new TempDirectory();
+        var node = await TestNode.StartAsync(root.Path, TestDomain.Options());
+        try
+        {
+            await node.ReadyAsync();
+            using var cts = new CancellationTokenSource(TestNode.Timeout);
+            await using var enumerator = node.Node.WatchChangesAsync(TimeSpan.FromMilliseconds(50), cts.Token).GetAsyncEnumerator(cts.Token);
+
+            Assert.True(await enumerator.MoveNextAsync());
+            var lastSeen = enumerator.Current.EventId;
+            Assert.False(enumerator.Current.IsHeartbeat);
+
+            // Startup background events (such as CoordinatorActivated) may arrive before the first idle heartbeat.
+            NodeChangeNotification heartbeat;
+            do
+            {
+                Assert.True(await enumerator.MoveNextAsync());
+                heartbeat = enumerator.Current;
+                if (!heartbeat.IsHeartbeat)
+                {
+                    Assert.True(heartbeat.EventId > lastSeen);
+                    lastSeen = heartbeat.EventId;
+                }
+            } while (!heartbeat.IsHeartbeat);
+            Assert.Equal(lastSeen, heartbeat.EventId);
+
+            await node.AddNoteAsync("watched");
+            NodeChangeNotification changed;
+            do
+            {
+                Assert.True(await enumerator.MoveNextAsync());
+                changed = enumerator.Current;
+            } while (changed.IsHeartbeat);
+            Assert.True(changed.EventId > lastSeen);
+            Assert.Equal(node.Node.LastAppliedEventId, changed.EventId);
+
+            // Stopping the node ends WatchChangesAsync cleanly without throwing.
+            var next = enumerator.MoveNextAsync().AsTask();
+            await node.DisposeAsync();
+            Assert.False(await next.WaitAsync(TestNode.Timeout));
+        }
+        finally
+        {
+            await node.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task RunWhileLeaderAsyncStopsCleanlyWhenNodeStopsWithoutCallerCancellation()
+    {
+        using var root = new TempDirectory();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var leaderCancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var node = await TestNode.StartAsync(root.Path, TestDomain.Options());
+        await node.ReadyAsync();
+
+        var leaderTask = node.Node.RunWhileLeaderAsync(async (_, leader) =>
+        {
+            entered.TrySetResult();
+            try { await Task.Delay(Timeout.Infinite, leader); }
+            catch (OperationCanceledException) { leaderCancelled.TrySetResult(); throw; }
+        }); // CancellationToken.None
+
+        await entered.Task.WaitAsync(TestNode.Timeout);
+        await node.DisposeAsync();
+        await leaderCancelled.Task.WaitAsync(TestNode.Timeout);
+        await leaderTask.WaitAsync(TestNode.Timeout);
+    }
+
+    [Fact]
+    public async Task ConfigureEventPublisherPoisonSkippingAndHealthCheckDataWork()
+    {
+        using var root = new TempDirectory();
+        var configured = false;
+        var objectDbConfigured = false;
+        var options = TestDomain.Options() with
+        {
+            EnablePoisonEventSkipping = true,
+            ConfigureObjectDB = _ => objectDbConfigured = true,
+            ConfigureEventPublisher = o =>
+            {
+                configured = true;
+                return o with { MaximumBatchSize = 8 };
+            }
+        };
+        await using var node = await TestNode.StartAsync(root.Path, options);
+        await node.ReadyAsync();
+        Assert.True(configured);
+        Assert.True(objectDbConfigured);
+        await node.AddNoteAsync("configured");
+
+        var health = node.Services.GetRequiredService<HealthCheckService>();
+        var report = await health.CheckHealthAsync(check => check.Tags.Contains("ready"));
+        var entry = report.Entries["btdb-node"];
+        Assert.Equal(HealthStatus.Healthy, entry.Status);
+        Assert.Equal(BTDBNodeHosting.SingleNode, entry.Data["nodeId"]);
+        Assert.Equal(ReplicationNodeRole.Leader.ToString(), entry.Data["role"]);
+        Assert.True((ulong)entry.Data["lastAppliedEventId"] >= 1);
+
+        // Operator skip on active leader succeeds for a future event ID.
+        Assert.True(await node.Node.SkipEventAsync(node.Node.LastAppliedEventId + 1000, "operator test skip"));
     }
 }

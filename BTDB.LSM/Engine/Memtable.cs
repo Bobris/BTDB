@@ -55,6 +55,14 @@ interface IMemtable : ILsmComponent
     void RemoveRange(ReadOnlySpan<byte> start, ReadOnlySpan<byte> end);
 
     void SetTombstones(TombstoneSet tombstones);
+
+    /// First entry with key greater than (or equal to, when inclusive) key.
+    bool SeekGE(ReadOnlySpan<byte> key, bool inclusive, out LsmEntry entry);
+
+    /// Last entry with key lower than (or equal to, when inclusive) key.
+    bool SeekLE(ReadOnlySpan<byte> key, bool inclusive, out LsmEntry entry);
+
+    bool SeekLast(out LsmEntry entry);
 }
 
 /// Managed counted copy-on-write memtable: a persistent treap whose nodes aggregate entry count and delta sum, plus

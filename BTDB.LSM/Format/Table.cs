@@ -2,7 +2,6 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Threading;
 using System.Threading.Tasks;
 using BTDB.KVDBLayer;
 using BTDB.LSM.Engine;
@@ -627,54 +626,6 @@ sealed class TableReader : ILsmComponent
         return true;
     }
 
-    public bool SeekGE(ReadOnlySpan<byte> key, bool inclusive, out LsmEntry entry)
-    {
-        for (var block = Math.Max(0, CountBlocksBefore(key, true) - 1); block < BlockCount; block++)
-        {
-            using var pin = PinBlock(block);
-            var data = new RawBlock(pin.Span);
-            var index = data.LowerBound(key, inclusive);
-            if (index < data.Count)
-            {
-                entry = data.Entry(index);
-                return true;
-            }
-        }
-
-        entry = default;
-        return false;
-    }
-
-    public bool SeekLE(ReadOnlySpan<byte> key, bool inclusive, out LsmEntry entry)
-    {
-        var block = CountBlocksBefore(key, inclusive) - 1;
-        if (block >= 0)
-        {
-            using var pin = PinBlock(block);
-            var data = new RawBlock(pin.Span);
-            // The block's first key qualifies, so the result is inside this block.
-            entry = data.Entry(data.LowerBound(key, !inclusive) - 1);
-            return true;
-        }
-
-        entry = default;
-        return false;
-    }
-
-    public bool SeekLast(out LsmEntry entry)
-    {
-        if (!HasPoints)
-        {
-            entry = default;
-            return false;
-        }
-
-        using var pin = PinBlock(BlockCount - 1);
-        var data = new RawBlock(pin.Span);
-        entry = data.Entry(data.Count - 1);
-        return true;
-    }
-
     /// Size of one ranged read when a table is read sequentially for flush or compaction input.
     public const int SequentialReadSize = 4 * 1024 * 1024;
 
@@ -784,7 +735,11 @@ sealed class TableCursor(TableReader table) : IComponentCursor
     bool At(int block, int index)
     {
         using var pin = table.PinBlock(block);
-        var data = new RawBlock(pin.Span);
+        return At(block, new RawBlock(pin.Span), index);
+    }
+
+    bool At(int block, in RawBlock data, int index)
+    {
         Current = data.Entry(index, out _nextOffset);
         _count = data.Count;
         _block = block;
@@ -828,15 +783,10 @@ sealed class TableCursor(TableReader table) : IComponentCursor
         ResetReadahead();
         for (var block = Math.Max(0, table.CountBlocksBefore(key, true) - 1); block < table.BlockCount; block++)
         {
-            int index;
-            using (var pin = table.PinBlock(block))
-            {
-                var data = new RawBlock(pin.Span);
-                index = data.LowerBound(key, inclusive);
-                if (index >= data.Count) continue;
-            }
-
-            return At(block, index);
+            using var pin = table.PinBlock(block);
+            var data = new RawBlock(pin.Span);
+            var index = data.LowerBound(key, inclusive);
+            if (index < data.Count) return At(block, data, index);
         }
 
         return Invalid();
@@ -847,14 +797,10 @@ sealed class TableCursor(TableReader table) : IComponentCursor
         ResetReadahead();
         var block = table.CountBlocksBefore(key, inclusive) - 1;
         if (block < 0) return Invalid();
-        int index;
-        using (var pin = table.PinBlock(block))
-        {
-            // The block's first key qualifies, so the result is inside this block.
-            index = new RawBlock(pin.Span).LowerBound(key, !inclusive) - 1;
-        }
-
-        return At(block, index);
+        using var pin = table.PinBlock(block);
+        var data = new RawBlock(pin.Span);
+        // The block's first key qualifies, so the result is inside this block.
+        return At(block, data, data.LowerBound(key, !inclusive) - 1);
     }
 
     public bool SeekLast()
@@ -862,9 +808,9 @@ sealed class TableCursor(TableReader table) : IComponentCursor
         ResetReadahead();
         if (table.BlockCount == 0) return Invalid();
         var block = table.BlockCount - 1;
-        int count;
-        using (var pin = table.PinBlock(block)) count = new RawBlock(pin.Span).Count;
-        return At(block, count - 1);
+        using var pin = table.PinBlock(block);
+        var data = new RawBlock(pin.Span);
+        return At(block, data, data.Count - 1);
     }
 
     public bool Next()
@@ -889,9 +835,12 @@ sealed class TableCursor(TableReader table) : IComponentCursor
         if (!Valid) return false;
         if (_index > 0) return At(_block, _index - 1);
         if (_block == 0) return Invalid();
-        int count;
-        using (var pin = table.PinBlock(_block - 1)) count = new RawBlock(pin.Span).Count;
-        At(_block - 1, count - 1);
+        using (var pin = table.PinBlock(_block - 1))
+        {
+            var data = new RawBlock(pin.Span);
+            At(_block - 1, data, data.Count - 1);
+        }
+
         CrossedBlock(-1);
         return true;
     }

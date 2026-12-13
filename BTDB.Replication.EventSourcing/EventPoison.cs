@@ -137,9 +137,10 @@ internal static class EventSkips
     /// <summary>One conditional write of the change, reconciling an ambiguous outcome by retrying the same intent.
     /// True when the change landed or was not needed; false when rejected (stale version or not the leader).</summary>
     internal static async ValueTask<bool> TryUpdateAsync(IEventSkipDecisions decisions, (ulong EventId, string Reason)? add,
-        ulong canonicalEventId, TimeSpan retryInterval, TimeProvider time, CancellationToken cancellation)
+        ulong canonicalEventId, TimeSpan retryInterval, TimeProvider time, CancellationToken cancellation,
+        EventSkipSnapshot? snapshot = null)
     {
-        var snapshot = await decisions.ReadAsync(cancellation).ConfigureAwait(false);
+        snapshot ??= await decisions.ReadAsync(cancellation).ConfigureAwait(false);
         var value = Update(snapshot.Value, add, canonicalEventId);
         if (value == null) return true;
         while (true)

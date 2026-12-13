@@ -94,8 +94,6 @@ namespace ODbDump.Visitor
         public bool StartDictionary(ulong? dicid = null)
         {
             Print($"{CurrentFieldName}: Dictionary" + (dicid.HasValue ? " " + dicid.Value : ""));
-            _listItemIndexStack.Push(_itemIndex);
-            _itemIndex = 0;
             _indent++;
             return true;
         }
@@ -118,20 +116,16 @@ namespace ODbDump.Visitor
 
         public void EndDictValue()
         {
-            _itemIndex++;
         }
 
         public void EndDictionary()
         {
-            _itemIndex = _listItemIndexStack.Pop();
             _indent--;
         }
 
         public bool StartSet()
         {
             Print($"{CurrentFieldName}: Set");
-            _listItemIndexStack.Push(_itemIndex);
-            _itemIndex = 0;
             _indent++;
             return true;
         }
@@ -144,12 +138,10 @@ namespace ODbDump.Visitor
 
         public void EndSetKey()
         {
-            _itemIndex++;
         }
 
         public void EndSet()
         {
-            _itemIndex = _listItemIndexStack.Pop();
             _indent--;
         }
 
@@ -165,8 +157,6 @@ namespace ODbDump.Visitor
         public virtual bool StartRelation(ODBIteratorRelationInfo relationInfo)
         {
             Print($"Relation {relationInfo.Name} {relationInfo.Id}");
-            _listItemIndexStack.Push(_itemIndex);
-            _itemIndex = 0;
             _indent++;
             return true;
         }
@@ -192,13 +182,11 @@ namespace ODbDump.Visitor
 
         public void EndRelationValue()
         {
-            _itemIndex++;
             _indent--;
         }
 
         public virtual void EndRelation()
         {
-            _itemIndex = _listItemIndexStack.Pop();
             _indent--;
         }
 

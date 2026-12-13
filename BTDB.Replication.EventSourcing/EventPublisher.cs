@@ -71,12 +71,6 @@ public sealed class EventTooLargeException(Type eventType, int size, int maximum
 /// disposing any of them.</summary>
 public sealed class EventPublisher : IEventPublisher, IAsyncDisposable
 {
-    sealed class Pending(Event original)
-    {
-        internal readonly Event Original = original;
-        internal readonly TaskCompletionSource<object?> Completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    }
-
     readonly IEventTopic _topic;
     readonly Layer2EventCodec _codec;
     readonly SemaphoreSlim _publishing = new(1);
@@ -86,7 +80,7 @@ public sealed class EventPublisher : IEventPublisher, IAsyncDisposable
     readonly IEventDispatcher _dispatcher;
     readonly EventPublisherOptions _options;
     readonly TransactionLogCapture? _capture;
-    readonly ConcurrentDictionary<Guid, Pending> _pending = new();
+    readonly ConcurrentDictionary<Guid, TaskCompletionSource<object?>> _pending = new();
     readonly EventAttemptJournal? _attempts;
     Dictionary<ulong, string> _skips = new();
     ulong _windowEnd;
@@ -211,15 +205,16 @@ public sealed class EventPublisher : IEventPublisher, IAsyncDisposable
         var rejection = _dispatcher.Validate(ev);
         if (rejection != null) return (rejection, null);
         var stored = new StoredEvent { PublicationId = _options.NewPublicationId(), Event = ev };
-        var pending = new Pending(ev);
-        if (stored.PublicationId == Guid.Empty || !_pending.TryAdd(stored.PublicationId, pending))
+        var completion = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (stored.PublicationId == Guid.Empty || !_pending.TryAdd(stored.PublicationId, completion))
             throw new InvalidOperationException("Publication IDs must be nonempty and unique.");
         // Still published for the leader to consume, but this node will never consume it.
-        if (Volatile.Read(ref _consumptionStopped) is { } stopped) pending.Completion.TrySetException(StoppedWait(stopped));
-        return (null, PublishStoredAsync(stored, pending, cancellation));
+        if (Volatile.Read(ref _consumptionStopped) is { } stopped) completion.TrySetException(StoppedWait(stopped));
+        return (null, PublishStoredAsync(stored, completion, cancellation));
     }
 
-    async Task<object?> PublishStoredAsync(StoredEvent stored, Pending pending, CancellationToken cancellation)
+    async Task<object?> PublishStoredAsync(StoredEvent stored, TaskCompletionSource<object?> completion,
+        CancellationToken cancellation)
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation, _lifetime);
         try
@@ -236,10 +231,12 @@ public sealed class EventPublisher : IEventPublisher, IAsyncDisposable
             }
             finally { _publishing.Release(); }
             var offset = await writing.ConfigureAwait(false);
-            pending.Original.EventId = checked(offset + 1);
+            stored.Event.EventId = checked(offset + 1);
             // RunAsync resolves every pending result. Linking this wait to _lifetime can cancel
             // an already committed prefix before its asynchronous result continuation runs after a later failure.
-            return await pending.Completion.Task.WaitAsync(cancellation).ConfigureAwait(false);
+            var result = await completion.Task.WaitAsync(cancellation).ConfigureAwait(false);
+            Ambient.RefreshQueryIfActive(this);
+            return result;
         }
         finally { _pending.TryRemove(stored.PublicationId, out _); }
     }
@@ -294,7 +291,7 @@ public sealed class EventPublisher : IEventPublisher, IAsyncDisposable
             {
                 while (await channel.Reader.WaitToReadAsync(_lifetime).ConfigureAwait(false))
                 {
-                    var completed = new List<(Pending Pending, object? Result, Exception? Error)>();
+                    var completed = new List<(TaskCompletionSource<object?> Completion, object? Result, Exception? Error)>();
                     var postCommit = new List<Action>();
                     var cursor = _lastApplied;
                     Exception? failure = null;
@@ -376,9 +373,9 @@ public sealed class EventPublisher : IEventPublisher, IAsyncDisposable
                             failure = failure == null ? error : new AggregateException(failure, error);
                         }
                     }
-                    foreach (var (pending, result, error) in completed)
-                        if (error != null) pending.Completion.TrySetException(error);
-                        else pending.Completion.TrySetResult(result);
+                    foreach (var (completion, result, error) in completed)
+                        if (error != null) completion.TrySetException(error);
+                        else completion.TrySetResult(result);
                     if (failure != null) ExceptionDispatchInfo.Throw(failure);
                     if (AtWindowEnd(cursor))
                     {
@@ -420,8 +417,8 @@ public sealed class EventPublisher : IEventPublisher, IAsyncDisposable
             _stop.Cancel();
             _stopped = true;
             Applied(); // waiters see the stop
-            foreach (var pending in _pending.Values)
-                pending.Completion.TrySetException(_fault ?? new OperationCanceledException("Event publisher stopped."));
+            foreach (var completion in _pending.Values)
+                completion.TrySetException(_fault ?? new OperationCanceledException("Event publisher stopped."));
             if (reading != null)
                 try { await reading.ConfigureAwait(false); }
                 catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
@@ -454,7 +451,7 @@ public sealed class EventPublisher : IEventPublisher, IAsyncDisposable
         var stopped = new EventConsumptionStoppedException(eventId, error);
         Volatile.Write(ref _consumptionStopped, stopped);
         Applied(); // WaitForAppliedAsync waiters see the stop
-        foreach (var pending in _pending.Values) pending.Completion.TrySetException(StoppedWait(stopped));
+        foreach (var completion in _pending.Values) completion.TrySetException(StoppedWait(stopped));
         await Task.Delay(detachment.DrainTimeout, _options.TimeProvider, _lifetime).ConfigureAwait(false);
         throw stopped;
     }
@@ -521,7 +518,7 @@ public sealed class EventPublisher : IEventPublisher, IAsyncDisposable
                 var snapshot = await poison.Decisions.ReadAsync(linked.Token).ConfigureAwait(false);
                 if (EventSkips.Parse(snapshot.Value).TryGetValue(eventId, out var decided)) return decided;
                 if (await EventSkips.TryUpdateAsync(poison.Decisions, (eventId, reason), _canonicalEventId,
-                        poison.DecisionRetryInterval, _options.TimeProvider, linked.Token).ConfigureAwait(false))
+                        poison.DecisionRetryInterval, _options.TimeProvider, linked.Token, snapshot).ConfigureAwait(false))
                     return reason;
                 await Task.Delay(poison.DecisionRetryInterval, _options.TimeProvider, linked.Token).ConfigureAwait(false);
             }

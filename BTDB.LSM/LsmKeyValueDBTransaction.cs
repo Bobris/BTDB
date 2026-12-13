@@ -257,13 +257,12 @@ sealed class LsmKeyValueDBTransaction : IKeyValueDBTransaction
         if (count == 0) return 0;
         if (count <= _db.Options.PointDeleteRangeLimit)
         {
-            var keys = new List<byte[]>();
-            var found = _view.SeekGE(first, true, out var key, out _);
-            while (found && LsmKeys.Compare(key, end) < 0)
-            {
-                keys.Add(key);
-                found = _view.SeekGE(key, false, out key, out _);
-            }
+            var keys = new List<byte[]>((int)count);
+            var iterator = new MergingIterator(_view);
+            for (var found = iterator.SeekGE(first, true);
+                 found && LsmKeys.Compare(iterator.Key, end) < 0;
+                 found = iterator.Next())
+                keys.Add(iterator.Key);
 
             foreach (var erased in keys) EraseCore(erased);
             return count;

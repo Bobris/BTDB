@@ -94,39 +94,6 @@ sealed class LevelComponent : ILsmComponent
         return false;
     }
 
-    public bool SeekGE(ReadOnlySpan<byte> key, bool inclusive, out LsmEntry entry)
-    {
-        for (var table = FirstEndingAfter(key); table < _tables.Length; table++)
-        {
-            if (_tables[table].SeekGE(key, inclusive, out entry)) return true;
-        }
-
-        entry = default;
-        return false;
-    }
-
-    public bool SeekLE(ReadOnlySpan<byte> key, bool inclusive, out LsmEntry entry)
-    {
-        for (var table = LastStartingAtOrBefore(key); table >= 0; table--)
-        {
-            if (_tables[table].SeekLE(key, inclusive, out entry)) return true;
-        }
-
-        entry = default;
-        return false;
-    }
-
-    public bool SeekLast(out LsmEntry entry)
-    {
-        for (var table = _tables.Length - 1; table >= 0; table--)
-        {
-            if (_tables[table].SeekLast(out entry)) return true;
-        }
-
-        entry = default;
-        return false;
-    }
-
     public byte[] BlockFirstKey(int block)
     {
         int lo = 0, hi = _tables.Length - 1;

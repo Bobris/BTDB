@@ -15,7 +15,6 @@ namespace BTDB.BTreeLib;
 public class BTreeImpl12
 {
     readonly IOffHeapAllocator _allocator;
-    internal const int PtrSize = 12;
     internal const int MaxPrefixSize = 0xffff;
     internal const int MaxChildren = 30;
 

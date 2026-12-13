@@ -293,6 +293,11 @@ public interface IConsumeActionHandler<in TInput> where TInput : ActionInput
     void Consume(TInput input);
 }
 
+/// <summary>Excludes an action handler class from <see cref="BackendActions.RegisterGenerated"/>, when it is registered
+/// explicitly instead.</summary>
+[AttributeUsage(AttributeTargets.Class, Inherited = false)]
+public sealed class ManualActionHandlerAttribute : Attribute;
+
 /// <summary>Runs inside the consume that records the start, before execution. An exception finishes the attempt as
 /// <see cref="ActionOutcomeKind.Failed"/>; writes made before it stay, so validate before writing.</summary>
 public interface IActionWithBeforeStart<in TInput> where TInput : IActionInput

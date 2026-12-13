@@ -219,7 +219,6 @@ static class LsmAzureBenchmark
 
     static async Task PointReads(IKeyValueDB db, string prefix)
     {
-        var random = new Random(1);
         foreach (var phase in new[] { "cold", "warm" })
         {
             using var tr = db.StartReadOnlyTransaction();
@@ -227,7 +226,7 @@ static class LsmAzureBenchmark
             var latencies = new List<double>();
             var indexLatencies = new List<double>();
             var count = tr.GetKeyValueCount();
-            random = new Random(1);
+            var random = new Random(1);
             for (var s = 0; s < Samples; s++)
             {
                 var i = random.NextInt64(Keys);

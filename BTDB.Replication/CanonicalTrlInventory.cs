@@ -24,17 +24,14 @@ public sealed class CanonicalTrlInventory : IRemoteFileCollection
     // Newer versions of selected TRLs that were verified to still cover their selected length.
     readonly ConcurrentDictionary<uint, string> _followed = new();
 
-    CanonicalTrlInventory(IReplicationStorage storage, List<TrlHead> chain, TrlSuccessor root)
+    CanonicalTrlInventory(IReplicationStorage storage, List<TrlHead> chain)
     {
         _storage = storage;
         _chain = chain;
         _byId = chain.ToDictionary(head => head.FileId);
-        Root = root;
     }
 
     public TrlHead Tail => _chain[^1];
-
-    internal TrlSuccessor Root { get; }
 
     internal TrlHead GetHead(uint fileId) => _byId.TryGetValue(fileId, out var head) ? head :
         throw new FileNotFoundException("TRL is outside the selected canonical inventory.");
@@ -61,7 +58,7 @@ public sealed class CanonicalTrlInventory : IRemoteFileCollection
         for (var i = 1; i < chain.Count; i++)
             if (chain[i].FileId == chain[i - 1].FileId) throw new InvalidDataException("Duplicate canonical TRL identity.");
         // Native PreviousFileId headers and KVI references select the retained recovery closure during open.
-        return new(storage, chain, new(chain[0].Key, chain[0].FileId));
+        return new(storage, chain);
     }
 
     public async IAsyncEnumerable<RemoteFile> EnumerateAsync([EnumeratorCancellation] CancellationToken cancellation)

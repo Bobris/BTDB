@@ -79,35 +79,29 @@ sealed class LsmMerger
                 var existsBelow = false;
                 for (var i = 0; i < run.Length; i++)
                 {
-                    var atKey = has[i] && LsmKeys.Compare(enumerators[i].Current.Key, key) == 0;
-                    if (!decided)
+                    if (has[i] && LsmKeys.Compare(enumerators[i].Current.Key, key) == 0)
                     {
-                        if (atKey)
+                        var current = enumerators[i].Current;
+                        if (!decided)
                         {
                             decided = true;
-                            isSet = enumerators[i].Current.IsSet;
-                            value = enumerators[i].Current.Value;
-                            separated = enumerators[i].Current.IsSeparated;
+                            isSet = current.IsSet;
+                            value = current.Value;
+                            separated = current.IsSeparated;
                         }
-                        else if (run[i].Tombstones.Covers(key)) decided = true;
-                    }
 
-                    // Uncovered keys: the oldest point's ExistsBelow describes the state below the run.
-                    if (atKey && !covered) existsBelow = enumerators[i].Current.ExistsBelow;
-                }
-
-                if (covered) existsBelow = false;
-                var result = isSet || existsBelow
-                    ? new LsmEntry(key, isSet, existsBelow, isSet ? value : default, isSet && separated)
-                    : default;
-
-                for (var i = 0; i < run.Length; i++)
-                {
-                    if (has[i] && LsmKeys.Compare(enumerators[i].Current.Key, key) == 0)
+                        // Uncovered keys: the oldest point's ExistsBelow describes the state below the run.
+                        if (!covered) existsBelow = current.ExistsBelow;
                         has[i] = enumerators[i].MoveNext();
+                    }
+                    else if (!decided && run[i].Tombstones.Covers(key))
+                    {
+                        decided = true;
+                    }
                 }
 
-                if (result.Key != null) yield return result;
+                if (isSet || existsBelow)
+                    yield return new LsmEntry(key, isSet, existsBelow, isSet ? value : default, isSet && separated);
             }
         }
         finally

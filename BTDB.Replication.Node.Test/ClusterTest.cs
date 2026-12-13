@@ -34,6 +34,22 @@ public class ClusterTest(BlobStorageFixture azure) : IClassFixture<BlobStorageFi
         var protectedText = first.Services.GetRequiredService<IDataProtectionProvider>().CreateProtector("test").Protect("secret");
         Assert.Equal("secret", second.Services.GetRequiredService<IDataProtectionProvider>().CreateProtector("test").Unprotect(protectedText));
         Assert.True(Directory.Exists(Path.Combine(root.Path, "shared", "keys")));
+
+        // Live peer discovery resolves node IDs to their peer URLs across nodes and integrates with BTDBPeerHttp.
+        var peers = await TestNode.EventuallyAsync(() => Task.FromResult(
+            first.Node.GetLivePeers().Count == 2 && second.Node.GetLivePeers().Count == 2 ? first.Node.GetLivePeers() : null),
+            "both nodes visible in live peer discovery");
+        Assert.Equal(first.Node.PeerUrl, peers["node-1"]);
+        Assert.Equal(second.Node.PeerUrl, peers["node-2"]);
+        Assert.True(first.Node.TryGetPeerUrl("node-2", out var secondUrl));
+        Assert.Equal(second.Node.PeerUrl, secondUrl);
+        Assert.NotNull(first.Node.LeaderPeerUrl);
+        Assert.Equal(peers, first.Node.GetClusterStatus().LivePeerUrls);
+        var firstPeerHttp = first.Services.GetRequiredService<BTDBPeerHttp>();
+        Assert.True(firstPeerHttp.TryBuildPeerUri("node-2", "/internal/ping", out var peerUri));
+        Assert.Equal(BTDBPeerHttp.BuildUri(second.Node.PeerUrl!, "/internal/ping"), peerUri);
+        Assert.Equal(peerUri, firstPeerHttp.BuildPeerUri("node-2", "/internal/ping"));
+        Assert.False(firstPeerHttp.TryBuildPeerUri("missing-node", "/internal/ping", out _));
     }
 
     [Fact]
@@ -49,6 +65,9 @@ public class ClusterTest(BlobStorageFixture azure) : IClassFixture<BlobStorageFi
             using var proxied = new HttpRequestMessage(HttpMethod.Post, path);
             proxied.Headers.Add("X-Forwarded-For", "203.0.113.9");
             Assert.Equal(HttpStatusCode.NotFound, (await client.SendAsync(proxied)).StatusCode);
+            using var forwarded = new HttpRequestMessage(HttpMethod.Post, path);
+            forwarded.Headers.Add("Forwarded", "for=203.0.113.9");
+            Assert.Equal(HttpStatusCode.NotFound, (await client.SendAsync(forwarded)).StatusCode);
         }
     }
 
@@ -65,11 +84,7 @@ public class ClusterTest(BlobStorageFixture azure) : IClassFixture<BlobStorageFi
             : new() { ServiceUri = azure.Endpoint.ToString(), Container = container };
         var options = TestDomain.Options(cluster: cluster);
         if (azure.LiveCredential is { } credential)
-            options = new()
-            {
-                ClusterId = options.ClusterId, ApplicationGeneration = options.ApplicationGeneration, Relations = options.Relations,
-                Handlers = options.Handlers, Cluster = cluster, FlushToDisk = false, AzureCredential = credential
-            };
+            options = options with { AzureCredential = credential };
         await using var node = await TestNode.StartAsync(Path.Combine(root.Path, "node-1"), options);
         var id = await node.AddNoteAsync("in the container");
         Assert.Equal("in the container", await node.FindNoteAsync(id));
@@ -118,5 +133,23 @@ public class ClusterTest(BlobStorageFixture azure) : IClassFixture<BlobStorageFi
         // Idempotent re-upload of the same content succeeds cleanly.
         var (secondSha, _) = await blobs.PutAsync(new MemoryStream(payload), 1024);
         Assert.Equal(sha256, secondSha);
+        Assert.Equal(payload.Length, await blobs.GetLengthAsync(sha256));
+
+        // In-memory upload and delete also work on Azure.
+        var memPayload = "azure in-memory payload"u8.ToArray();
+        var (memSha, memSize) = await blobs.PutAsync(memPayload);
+        Assert.Equal(memPayload.Length, memSize);
+        Assert.Equal(memPayload.Length, await blobs.GetLengthAsync(memSha));
+        Assert.True(await blobs.DeleteAsync(memSha));
+        Assert.False(await blobs.ExistsAsync(memSha));
+
+        var reportWithBlobs = await reports.ReadAsync(CancellationToken.None);
+        Assert.NotNull(reportWithBlobs.Blobs);
+        Assert.Null(reportWithBlobs.Blobs.Error);
+        Assert.Equal(1, reportWithBlobs.Blobs.Count);
+        Assert.Equal(payload.Length, reportWithBlobs.Blobs.TotalLength);
+        Assert.NotNull(reportWithBlobs.Leader);
+        Assert.Null(reportWithBlobs.Leader.Error);
+        Assert.Equal("node-1", reportWithBlobs.Leader.NodeId);
     }
 }

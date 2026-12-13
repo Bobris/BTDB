@@ -159,8 +159,8 @@ sealed class WalRecordBuilder
                 case Tombstones:
                     for (var count = decoder.ReadVUInt64(); count > 0; count--)
                     {
-                        decoder.ReadByteArray();
-                        decoder.ReadByteArray();
+                        decoder.ReadBytes();
+                        decoder.ReadBytes();
                         decoder.ReadVInt64();
                     }
 
@@ -201,24 +201,24 @@ sealed class WalRecordBuilder
                     // Insert adds a node without looking for one, so a present key would be held twice.
                     if (memtable.TryGetNode(key, out _, out _))
                         throw new BTDBException("WAL replay inserts a key already in its memtable.");
-                    memtable.Insert(key, (flags & 1) != 0, (flags & 2) != 0, decoder.Take(decoder.ReadVUInt32()));
+                    memtable.Insert(key, (flags & 1) != 0, (flags & 2) != 0, decoder.ReadBytes());
                     break;
                 }
                 case Update:
                 {
-                    var key = decoder.ReadByteArray();
+                    var key = decoder.ReadBytes();
                     var isSet = decoder.ReadByte() != 0;
-                    if (!memtable.UpdateExisting(key, isSet, decoder.Take(decoder.ReadVUInt32())))
+                    if (!memtable.UpdateExisting(key, isSet, decoder.ReadBytes()))
                         throw new BTDBException("WAL replay updates a key missing from its memtable.");
                     break;
                 }
                 case Remove:
-                    memtable.Remove(decoder.ReadByteArray());
+                    memtable.Remove(decoder.ReadBytes());
                     break;
                 case RemoveRange:
                 {
-                    var start = decoder.ReadByteArray();
-                    memtable.RemoveRange(start, decoder.ReadByteArray());
+                    var start = decoder.ReadBytes();
+                    memtable.RemoveRange(start, decoder.ReadBytes());
                     break;
                 }
                 case Tombstones:

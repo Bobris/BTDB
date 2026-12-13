@@ -28,11 +28,12 @@ internal sealed record ActionMetadata(string? Name, int Cpu, int MaxConcurrent, 
 [EditorBrowsable(EditorBrowsableState.Never)]
 public abstract class GeneratedAction
 {
-    private protected GeneratedAction(Type handlerType, Type inputType, Func<object>? createHandler,
-        Func<IServiceProvider, object>? createFromServices)
+    private protected GeneratedAction(Type handlerType, Type inputType, ActionMetadata metadata,
+        Func<object>? createHandler, Func<IServiceProvider, object>? createFromServices)
     {
         HandlerType = handlerType;
         InputType = inputType;
+        Metadata = metadata;
         CreateHandler = createHandler;
         CreateFromServices = createFromServices;
     }
@@ -44,7 +45,7 @@ public abstract class GeneratedAction
     /// <summary>Constructs the handler by resolving its constructor parameters from an <see cref="IServiceProvider"/>,
     /// when it has a single unambiguous accessible constructor.</summary>
     public Func<IServiceProvider, object>? CreateFromServices { get; }
-    internal abstract ActionMetadata Metadata { get; }
+    internal ActionMetadata Metadata { get; }
     internal abstract void RegisterTo(BackendActions actions, Func<Type, object>? handlers,
         Dictionary<Type, object> instances);
 
@@ -67,12 +68,11 @@ public abstract class GeneratedAction
 public sealed class GeneratedAction<TInput, TResult>(Type handlerType, string? name, int cpu, int maxConcurrent,
     string? concurrencyGroup, bool singleRunningPerTenant, ActionPriority priority, ActionScheduleAttribute? schedule,
     Func<TInput>? createInput, Func<object>? createHandler, Func<IServiceProvider, object>? createFromServices = null)
-    : GeneratedAction(handlerType, typeof(TInput), createHandler, createFromServices)
+    : GeneratedAction(handlerType, typeof(TInput),
+        new(name, cpu, maxConcurrent, concurrencyGroup, singleRunningPerTenant, priority, schedule, createInput),
+        createHandler, createFromServices)
     where TInput : ActionInput<TResult> where TResult : class
 {
-    internal override ActionMetadata Metadata { get; } = new(name, cpu, maxConcurrent, concurrencyGroup,
-        singleRunningPerTenant, priority, schedule, createInput == null ? null : () => createInput());
-
     internal override void RegisterTo(BackendActions actions, Func<Type, object>? handlers,
         Dictionary<Type, object> instances) =>
         actions.Register((IActionHandler<TInput, TResult>)ResolveHandler(handlers, instances), Metadata);
@@ -82,12 +82,11 @@ public sealed class GeneratedAction<TInput, TResult>(Type handlerType, string? n
 public sealed class GeneratedAction<TInput>(Type handlerType, string? name, int cpu, int maxConcurrent,
     string? concurrencyGroup, bool singleRunningPerTenant, ActionPriority priority, ActionScheduleAttribute? schedule,
     Func<TInput>? createInput, Func<object>? createHandler, Func<IServiceProvider, object>? createFromServices = null)
-    : GeneratedAction(handlerType, typeof(TInput), createHandler, createFromServices)
+    : GeneratedAction(handlerType, typeof(TInput),
+        new(name, cpu, maxConcurrent, concurrencyGroup, singleRunningPerTenant, priority, schedule, createInput),
+        createHandler, createFromServices)
     where TInput : ActionInput
 {
-    internal override ActionMetadata Metadata { get; } = new(name, cpu, maxConcurrent, concurrencyGroup,
-        singleRunningPerTenant, priority, schedule, createInput == null ? null : () => createInput());
-
     internal override void RegisterTo(BackendActions actions, Func<Type, object>? handlers,
         Dictionary<Type, object> instances) =>
         actions.Register((IActionHandler<TInput>)ResolveHandler(handlers, instances), Metadata);
@@ -97,12 +96,11 @@ public sealed class GeneratedAction<TInput>(Type handlerType, string? name, int 
 public sealed class GeneratedConsumeAction<TInput>(Type handlerType, string? name, int cpu, int maxConcurrent,
     string? concurrencyGroup, bool singleRunningPerTenant, ActionPriority priority, ActionScheduleAttribute? schedule,
     Func<TInput>? createInput, Func<object>? createHandler, Func<IServiceProvider, object>? createFromServices = null)
-    : GeneratedAction(handlerType, typeof(TInput), createHandler, createFromServices)
+    : GeneratedAction(handlerType, typeof(TInput),
+        new(name, cpu, maxConcurrent, concurrencyGroup, singleRunningPerTenant, priority, schedule, createInput),
+        createHandler, createFromServices)
     where TInput : ActionInput
 {
-    internal override ActionMetadata Metadata { get; } = new(name, cpu, maxConcurrent, concurrencyGroup,
-        singleRunningPerTenant, priority, schedule, createInput == null ? null : () => createInput());
-
     internal override void RegisterTo(BackendActions actions, Func<Type, object>? handlers,
         Dictionary<Type, object> instances) =>
         actions.Register((IConsumeActionHandler<TInput>)ResolveHandler(handlers, instances), Metadata);
@@ -134,7 +132,7 @@ public static class GeneratedActions
     public static T ResolveOrDefault<T>(IServiceProvider services, T defaultValue) =>
         services.GetService(typeof(T)) is T value ? value : defaultValue;
 
-    internal static ActionMetadata? Metadata<TInput, TResult>() where TInput : ActionInput<TResult> where TResult : class
+    internal static ActionMetadata? Metadata<TInput>() where TInput : IActionInput
     {
         lock (Lock) return Actions.FirstOrDefault(a => a.InputType == typeof(TInput))?.Metadata;
     }

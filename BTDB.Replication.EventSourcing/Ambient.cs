@@ -18,6 +18,7 @@ public static class Ambient
 
     static readonly AsyncLocal<Context?> Current = new();
 
+    public static bool IsActive => Current.Value is { Active: true };
     public static bool IsQuery => GetContext().Query;
     public static bool IsReplay => GetContext().Replay;
     public static Event? CurrentEvent => GetContext().Event;
@@ -72,8 +73,7 @@ public static class Ambient
     {
         var context = GetContext();
         if (!context.Query) throw new InvalidOperationException("Cannot close the consumer's transaction.");
-        context.Transaction?.Dispose();
-        context.Transaction = null;
+        Interlocked.Exchange(ref context.Transaction, null)?.Dispose();
     }
 
     public static Scope StartQuery(EventPublisher publisher)
@@ -100,7 +100,7 @@ public static class Ambient
             if (!ReferenceEquals(Current.Value, context))
                 throw new InvalidOperationException("Dispose the ambient scope in the flow that owns it.");
             context.Active = false;
-            if (context.Query) context.Transaction?.Dispose();
+            if (context.Query) Interlocked.Exchange(ref context.Transaction, null)?.Dispose();
             Current.Value = null;
         }
     }
@@ -121,33 +121,14 @@ public static class Ambient
 
     /// <summary>Publishes with the query scope's publisher and returns after this node consumed the event; later reads
     /// of the scope see it.</summary>
-    public static ValueTask PublishEventAsync(PureEvent ev, CancellationToken cancellation = default)
-    {
-        var context = QueryContext();
-        return RefreshAfter(context, context.Publisher.PublishAsync(ev, cancellation));
-    }
+    public static ValueTask PublishEventAsync(PureEvent ev, CancellationToken cancellation = default) =>
+        QueryContext().Publisher.PublishAsync(ev, cancellation);
 
     /// <summary>Publishes with the query scope's publisher and returns the consume's result; later reads of the scope
     /// see the event.</summary>
     public static Task<TResult> PublishAndWaitEventAsync<TResult>(EventWithResult<TResult> ev,
-        CancellationToken cancellation = default) where TResult : class
-    {
-        var context = QueryContext();
-        return RefreshAfter(context, context.Publisher.PublishAndWaitAsync(ev, cancellation));
-    }
-
-    static async ValueTask RefreshAfter(Context context, ValueTask publishing)
-    {
-        await publishing.ConfigureAwait(false);
-        Refresh(context);
-    }
-
-    static async Task<TResult> RefreshAfter<TResult>(Context context, Task<TResult> publishing)
-    {
-        var result = await publishing.ConfigureAwait(false);
-        Refresh(context);
-        return result;
-    }
+        CancellationToken cancellation = default) where TResult : class =>
+        QueryContext().Publisher.PublishAndWaitAsync(ev, cancellation);
 
     static Context QueryContext()
     {
@@ -156,12 +137,17 @@ public static class Ambient
         return context;
     }
 
+    internal static void RefreshQueryIfActive(EventPublisher publisher)
+    {
+        if (Current.Value is { Active: true, Query: true } context && ReferenceEquals(context.Publisher, publisher))
+            Refresh(context);
+    }
+
     // The next read opens a snapshot that contains the consumed event.
     static void Refresh(Context context)
     {
         if (!context.Active) return;
-        context.Transaction?.Dispose();
-        context.Transaction = null;
+        Interlocked.Exchange(ref context.Transaction, null)?.Dispose();
     }
 
     static Context GetContext() => Current.Value is { Active: true } context ? context

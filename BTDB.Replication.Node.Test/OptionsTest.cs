@@ -271,4 +271,115 @@ public class OptionsTest
         http.Request.Headers.Authorization = "Basic secret-key";
         Assert.False(cluster.IsAuthorized(http));
     }
+
+    [Fact]
+    public void UpfrontValidationRejectsInvalidGenerationDelaysPortAndPeerUrl()
+    {
+        using var root = new TempDirectory();
+        HostApplicationBuilder NewBuilder() => Host.CreateApplicationBuilder(new HostApplicationBuilderSettings
+        {
+            ContentRootPath = root.Path, DisableDefaults = true
+        });
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => NewBuilder().AddBTDBNode(
+            TestDomain.Options() with { ApplicationGeneration = 0 }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => NewBuilder().AddBTDBNode(
+            TestDomain.Options() with { DeletionDelay = TimeSpan.Zero }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => NewBuilder().AddBTDBNode(
+            TestDomain.Options() with { LeaseDuration = TimeSpan.Zero }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => NewBuilder().AddBTDBNode(
+            TestDomain.Options() with { PeerPort = 0 }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => NewBuilder().AddBTDBNode(
+            TestDomain.Options() with { PeerPort = 70000 }));
+        Assert.Throws<ArgumentException>(() => NewBuilder().AddBTDBNode(TestDomain.Options(cluster: new()
+        {
+            NodeId = "n1", PeerUrl = "not-a-url", PeerKey = "k", SharedDirectory = "shared"
+        })));
+        Assert.Throws<ArgumentOutOfRangeException>(() => NodeStorage.Create(TestDomain.Options(cluster: new()
+        {
+            NodeId = "n1", PeerUrl = "http://127.0.0.1:5000", PeerKey = "k",
+            Azure = new() { ConnectionString = "UseDevelopmentStorage=true" }
+        }) with { LeaseDuration = TimeSpan.FromSeconds(10) }, root.Path));
+
+        // Trailing slash on PeerUrl is normalized consistently.
+        var trailingBuilder = NewBuilder();
+        trailingBuilder.AddBTDBNode(TestDomain.Options(cluster: new()
+        {
+            NodeId = "n1", PeerUrl = "http://127.0.0.1:5000/", PeerKey = "k", SharedDirectory = "shared-norm"
+        }), null, out var info);
+        Assert.Equal("http://127.0.0.1:5000", info.PeerUrl);
+    }
+
+    [Fact]
+    public void ReflectionFreeBindConfigurationMergesClusterIgnoresEmptyClusterAndBindsExtendedOptions()
+    {
+        // Blank Cluster section (e.g. empty Helm env vars) stays single-node.
+        var blankClusterConfig = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Cluster:NodeId"] = "",
+                ["Cluster:PeerUrl"] = "   ",
+                ["Cluster:PeerKey"] = "",
+                ["Cluster:Azure:ConnectionString"] = "",
+                ["ActionRunWorker"] = "false",
+                ["DeletionDelay"] = "12:00:00",
+                ["LeaseDuration"] = "00:00:30",
+                ["PeerPort"] = "9443",
+                ["EnablePoisonEventSkipping"] = "true",
+                ["DataProtection"] = "false",
+                ["BlobSpoolDirectory"] = "spool"
+            })
+            .Build();
+        var singleBound = BTDBNodeHosting.BindConfiguration(TestDomain.Options(), blankClusterConfig);
+        Assert.Null(singleBound.Cluster);
+        Assert.False(singleBound.ActionRunWorker);
+        Assert.Equal(TimeSpan.FromHours(12), singleBound.DeletionDelay);
+        Assert.Equal(TimeSpan.FromSeconds(30), singleBound.LeaseDuration);
+        Assert.Equal(9443, singleBound.PeerPort);
+        Assert.True(singleBound.EnablePoisonEventSkipping);
+        Assert.False(singleBound.DataProtection);
+        Assert.Equal("spool", singleBound.BlobSpoolDirectory);
+
+        // Existing code Cluster defaults merge with configuration overrides.
+        var overrideConfig = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Cluster:NodeId"] = "pod-1",
+                ["Cluster:Azure:Container"] = "env-container",
+                ["Cluster:Azure:CreateContainerIfNotExists"] = "false"
+            })
+            .Build();
+        var merged = BTDBNodeHosting.BindConfiguration(TestDomain.Options(cluster: new()
+        {
+            NodeId = "default-node", PeerUrl = "https://pod-1:8443", PeerKey = "secret",
+            Azure = new() { ServiceUri = "https://acct.blob.core.windows.net" }
+        }), overrideConfig);
+        Assert.NotNull(merged.Cluster);
+        Assert.Equal("pod-1", merged.Cluster.NodeId);
+        Assert.Equal("https://pod-1:8443", merged.Cluster.PeerUrl);
+        Assert.Equal("secret", merged.Cluster.PeerKey);
+        Assert.NotNull(merged.Cluster.Azure);
+        Assert.Equal("https://acct.blob.core.windows.net", merged.Cluster.Azure.ServiceUri);
+        Assert.Equal("env-container", merged.Cluster.Azure.Container);
+        Assert.False(merged.Cluster.Azure.CreateContainerIfNotExists);
+    }
+
+    [Fact]
+    public void HandlerFilterAndNamespacesScopeDiscoveredHandlersAndMeterNamesIncludeAllThreeMeters()
+    {
+        Assert.True(BTDBNodeHosting.MatchesHandlerFilter(typeof(NoteAddedHandler), ["BTDB.Replication.Node.Test"], null));
+        Assert.False(BTDBNodeHosting.MatchesHandlerFilter(typeof(NoteAddedHandler), ["BTDB.Replication.Node.Other"], null));
+        Assert.False(BTDBNodeHosting.MatchesHandlerFilter(typeof(NoteAddedHandler), ["BTDB.Replication.Node.Test"],
+            t => t != typeof(NoteAddedHandler)));
+
+        Assert.Contains(BTDBNodeHosting.MeterName, BTDBNodeHosting.MeterNames);
+        Assert.Contains(BTDB.Replication.Http.ReplicationHosting.MeterName, BTDBNodeHosting.MeterNames);
+        Assert.Contains(BTDB.BackendActions.BackendActionsHost.MeterName, BTDBNodeHosting.MeterNames);
+
+        var customTime = new CustomTimeProvider();
+        var resolvedEventLog = BTDBNodeHosting.ResolveEventLogOptions(TestDomain.Options(), customTime);
+        Assert.Same(customTime, resolvedEventLog.TimeProvider);
+    }
+
+    sealed class CustomTimeProvider : TimeProvider;
 }

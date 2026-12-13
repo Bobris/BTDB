@@ -19,7 +19,6 @@ interface IInternalODBLazyUlongList
 
 public class ODBLazyUlongList : ILazyUlongList, IInternalODBLazyUlongList, IAmLazyDBObject
 {
-    readonly IInternalObjectDBTransaction _tr;
     readonly IKeyValueDBTransaction _keyValueTr;
     readonly ulong _id;
     readonly byte[] _prefix;
@@ -33,7 +32,6 @@ public class ODBLazyUlongList : ILazyUlongList, IInternalODBLazyUlongList, IAmLa
 
     public ODBLazyUlongList(IInternalObjectDBTransaction tr, ulong id)
     {
-        _tr = tr;
         _keyValueTr = tr.KeyValueDBTransaction;
         _id = id;
         var length = PackUnpack.LengthVUInt(id);

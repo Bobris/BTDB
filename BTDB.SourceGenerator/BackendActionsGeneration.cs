@@ -44,7 +44,6 @@ record BackendActionHandlerInfo(
 /// BackendActions.RegisterGenerated needs no reflection.
 static class BackendActionsGeneration
 {
-    const string Namespace = "BTDB.BackendActions";
     const string HelperType = "global::BTDB.BackendActions.GeneratedActions";
 
     internal static void Register(IncrementalGeneratorInitializationContext context)
@@ -61,19 +60,11 @@ static class BackendActionsGeneration
 
     static BackendActionHandlerInfo? Analyze(GeneratorSyntaxContext syntaxContext, CancellationToken cancellation)
     {
-        if (syntaxContext.SemanticModel.GetDeclaredSymbol(syntaxContext.Node, cancellation) is not INamedTypeSymbol
-            handler)
-            return null;
-        // The syntax provider visits declarations with a base list, which need not include the first partial one.
-        // Analyze the first eligible declaration only, even when several parts declare interfaces.
-        if (handler.DeclaringSyntaxReferences.Length > 1 &&
-            handler.DeclaringSyntaxReferences.Select(r => r.GetSyntax(cancellation))
-                .OfType<ClassDeclarationSyntax>().First(d => d.BaseList != null) != syntaxContext.Node)
-            return null;
-        if (handler.IsAbstract || handler.IsStatic || handler.IsGenericType || !Accessible(handler)) return null;
+        var handler = HandlerGenerationHelpers.GetEligibleHandler(syntaxContext, cancellation);
+        if (handler == null || IsManual(handler)) return null;
         var actions = handler.AllInterfaces
             .Where(i => IsActionHandler(i) || IsConsumeActionHandler(i))
-            .Where(i => !ImplementedByRegisteredBase(handler, i))
+            .Where(i => !HandlerGenerationHelpers.ImplementedByRegisteredBase(handler, i))
             .Select(i => Action(
                 IsConsumeActionHandler(i) ? BackendActionKind.ConsumeOnly
                 : i.Arity == 2 ? BackendActionKind.WithResult : BackendActionKind.NoResult,
@@ -83,109 +74,23 @@ static class BackendActionsGeneration
         if (actions.Length == 0) return null;
         var name = handler.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
         var hint = "BackendActions." + handler.ToDisplayString().Replace('<', '[').Replace('>', ']') + ".g.cs";
-        var hasDefault = HasDefaultConstructor(handler) && !HasRequiredMembers(handler);
-        return new(hint, name, hasDefault, BuildServiceFactory(handler, HelperType), actions);
+        var (hasDefault, createFromServices) = HandlerGenerationHelpers.AnalyzeConstruction(handler, name, HelperType);
+        return new(hint, name, hasDefault, createFromServices, actions);
     }
 
     static bool IsActionHandler(INamedTypeSymbol type) => type is
     {
-        Name: "IActionHandler", Arity: 1 or 2, ContainingNamespace: var ns
-    } && ns.ToDisplayString() == Namespace;
+        Name: "IActionHandler", Arity: 1 or 2
+    } && type.InNamespace("BTDB", "BackendActions");
 
     static bool IsConsumeActionHandler(INamedTypeSymbol type) => type is
     {
-        Name: "IConsumeActionHandler", Arity: 1, ContainingNamespace: var ns
-    } && ns.ToDisplayString() == Namespace;
+        Name: "IConsumeActionHandler", Arity: 1
+    } && type.InNamespace("BTDB", "BackendActions");
 
-    // A concrete, non-generic base class that implements the interface itself gets the registration instead.
-    internal static bool ImplementedByRegisteredBase(INamedTypeSymbol handler, INamedTypeSymbol implemented)
-    {
-        for (var type = handler.BaseType; type != null; type = type.BaseType)
-            if (!type.IsAbstract && !type.IsGenericType && type.AllInterfaces.Contains(implemented, SymbolEqualityComparer.Default))
-                return true;
-        return false;
-    }
-
-    internal static bool Accessible(INamedTypeSymbol type)
-    {
-        for (ISymbol? current = type; current is INamedTypeSymbol named; current = named.ContainingType)
-            if (named.DeclaredAccessibility is not (Accessibility.Public or Accessibility.Internal))
-                return false;
-        return true;
-    }
-
-    internal static bool AccessibleFrom(ITypeSymbol type, IAssemblySymbol assembly)
-    {
-        switch (type)
-        {
-            case IArrayTypeSymbol array:
-                return AccessibleFrom(array.ElementType, assembly);
-            case INamedTypeSymbol named:
-                if (named.TypeKind == TypeKind.Error) return false;
-                for (ISymbol? current = named; current is INamedTypeSymbol containing; current = containing.ContainingType)
-                {
-                    var accessible = containing.DeclaredAccessibility == Accessibility.Public ||
-                                     containing.DeclaredAccessibility is Accessibility.Internal or Accessibility.ProtectedOrInternal &&
-                                     SymbolEqualityComparer.Default.Equals(containing.ContainingAssembly, assembly);
-                    if (!accessible) return false;
-                }
-                foreach (var arg in named.TypeArguments)
-                    if (!AccessibleFrom(arg, assembly)) return false;
-                return true;
-            default:
-                return false;
-        }
-    }
-
-    internal static bool HasDefaultConstructor(INamedTypeSymbol type) => type.InstanceConstructors.Any(c =>
-        c.Parameters.Length == 0 && c.DeclaredAccessibility is Accessibility.Public or Accessibility.Internal);
-
-    internal static bool HasRequiredMembers(INamedTypeSymbol type)
-    {
-        for (var current = type; current != null; current = current.BaseType)
-            foreach (var member in current.GetMembers())
-                if (member is IPropertySymbol { IsRequired: true } or IFieldSymbol { IsRequired: true })
-                    return true;
-        return false;
-    }
-
-    internal static string? BuildServiceFactory(INamedTypeSymbol handler, string helperType)
-    {
-        if (HasRequiredMembers(handler)) return null;
-        var handlerName = handler.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
-        if (HasDefaultConstructor(handler))
-            return "static _ => new " + handlerName + "()";
-        var usable = handler.InstanceConstructors
-            .Where(c => c.DeclaredAccessibility is Accessibility.Public or Accessibility.Internal)
-            .ToArray();
-        if (usable.Length != 1) return null;
-        var ctor = usable[0];
-        if (ctor.Parameters.Any(p =>
-                p.RefKind != RefKind.None || p.Type.IsRefLikeType || !AccessibleFrom(p.Type, handler.ContainingAssembly)))
-            return null;
-        var args = new string[ctor.Parameters.Length];
-        for (var i = 0; i < ctor.Parameters.Length; i++)
-        {
-            var p = ctor.Parameters[i];
-            var typeName = p.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
-            var isNullableRef = p.Type.IsReferenceType && p.NullableAnnotation == NullableAnnotation.Annotated;
-            if (p.HasExplicitDefaultValue)
-            {
-                var argType = isNullableRef ? typeName + "?" : typeName;
-                var literal = CSharpSyntaxUtilities.FormatLiteral(p.ExplicitDefaultValue, new(p.Type));
-                args[i] = helperType + ".ResolveOrDefault<" + argType + ">(sp, " + literal + ")";
-            }
-            else if (isNullableRef)
-            {
-                args[i] = "(" + typeName + "?)sp.GetService(typeof(" + typeName + "))";
-            }
-            else
-            {
-                args[i] = helperType + ".Resolve<" + typeName + ">(sp)";
-            }
-        }
-        return "static sp => new " + handlerName + "(" + string.Join(", ", args) + ")";
-    }
+    static bool IsManual(INamedTypeSymbol handler) => handler.GetAttributes().Any(a =>
+        a.AttributeClass is { Name: "ManualActionHandlerAttribute" } attr &&
+        attr.InNamespace("BTDB", "BackendActions"));
 
     static BackendActionInfo Action(BackendActionKind kind, INamedTypeSymbol input, ITypeSymbol? result)
     {
@@ -196,7 +101,7 @@ static class BackendActionsGeneration
         foreach (var attribute in input.GetAttributes())
         {
             if (attribute.AttributeClass is not { } attributeClass) continue;
-            if (attributeClass.Name == "BackendActionAttribute" && attributeClass.ContainingNamespace.ToDisplayString() == Namespace)
+            if (attributeClass.Name == "BackendActionAttribute" && attributeClass.InNamespace("BTDB", "BackendActions"))
             {
                 foreach (var argument in attribute.NamedArguments)
                     switch (argument.Key)
@@ -214,13 +119,13 @@ static class BackendActionsGeneration
         }
         return new(kind, input.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
             result?.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat), name, cpu, maxConcurrent, group, single,
-            priority, schedule, HasDefaultConstructor(input));
+            priority, schedule, HandlerGenerationHelpers.HasDefaultConstructor(input));
     }
 
     static bool IsSchedule(INamedTypeSymbol attribute)
     {
         for (var type = attribute.BaseType; type != null; type = type.BaseType)
-            if (type.Name == "ActionScheduleAttribute" && type.ContainingNamespace.ToDisplayString() == Namespace)
+            if (type.Name == "ActionScheduleAttribute" && type.InNamespace("BTDB", "BackendActions"))
                 return true;
         return false;
     }
@@ -244,15 +149,9 @@ static class BackendActionsGeneration
     static string Emit(BackendActionHandlerInfo handler)
     {
         var code = new StringBuilder();
-        code.Append("// <auto-generated/>\n#nullable enable\n\nnamespace BTDB.BackendActions.Generated;\n\n");
-        code.Append("file static class Registration\n{\n");
-        code.Append("    [global::System.Runtime.CompilerServices.ModuleInitializer]\n");
-        code.Append("    internal static void Register()\n    {\n");
-        var sharedFactory = handler.Actions.Count > 1 && handler.CreateFromServices != null;
-        if (sharedFactory)
-            code.Append("        global::System.Func<global::System.IServiceProvider, object> createFromServices = ")
-                .Append(handler.CreateFromServices).Append(";\n");
-        var factoryExpr = sharedFactory ? "createFromServices" : handler.CreateFromServices ?? "null";
+        var factoryExpr = HandlerGenerationHelpers.EmitRegistrationHeader(code, "BTDB.BackendActions.Generated",
+            handler.Actions.Count, handler.CreateFromServices);
+        var defaultCtor = handler.HandlerHasDefaultConstructor ? "static () => new " + handler.HandlerType + "()" : "null";
         foreach (var action in handler.Actions)
         {
             if (action.Kind == BackendActionKind.ConsumeOnly)
@@ -271,8 +170,7 @@ static class BackendActionsGeneration
             code.Append("            ").Append(action.Schedule ?? "null").Append(",\n");
             code.Append("            ").Append(action.InputHasDefaultConstructor ? "static () => new " + action.InputType + "()" : "null")
                 .Append(",\n");
-            code.Append("            ").Append(handler.HandlerHasDefaultConstructor
-                ? "static () => new " + handler.HandlerType + "()" : "null").Append(",\n");
+            code.Append("            ").Append(defaultCtor).Append(",\n");
             code.Append("            ").Append(factoryExpr).Append("));\n");
         }
         code.Append("    }\n}\n");

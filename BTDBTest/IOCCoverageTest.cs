@@ -497,39 +497,6 @@ public class IOCCoverageTest
     }
 
     [Fact]
-    public void UnusedTraitImplementationsBehave()
-    {
-        var scan = new ScanTraitImpl();
-        Assert.True(scan.MatchFilter(typeof(string)));
-        scan.Where(t => t.IsClass);
-        scan.Where(t => t != typeof(object));
-        Assert.True(scan.MatchFilter(typeof(string)));
-        Assert.False(scan.MatchFilter(typeof(object)));
-        Assert.False(scan.MatchFilter(typeof(int)));
-
-        var live = new LiveScopeTraitImpl();
-        Assert.Equal(Lifetime.AlwaysNew, live.Lifetime);
-        live.SingleInstance();
-        Assert.Equal(Lifetime.Singleton, live.Lifetime);
-        live.Scoped();
-        Assert.Equal(Lifetime.Scoped, live.Lifetime);
-
-        Assert.Equal(typeof(IContainer), Need.ContainerNeed.ClrType);
-        Assert.Equal(NeedKind.Internal, Need.ContainerNeed.Kind);
-        Assert.False(Need.ContainerNeed.Optional);
-        var need = new Need
-        {
-            ParentType = typeof(string), OptionalValue = 1, PropertyInfo = typeof(string).GetProperty("Length"),
-            ForcedKey = true, Key = "k"
-        };
-        Assert.Equal(1, need.OptionalValue);
-        Assert.Equal("Length", need.PropertyInfo!.Name);
-        Assert.Equal(typeof(string), need.ParentType);
-        Assert.True(need.ForcedKey);
-        Assert.Equal("k", need.Key);
-    }
-
-    [Fact]
     public void DependencyAttributeKeepsName()
     {
         Assert.Null(new DependencyAttribute().Name);

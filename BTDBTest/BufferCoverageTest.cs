@@ -367,37 +367,11 @@ public class BufferCoverageTest
         Assert.False(comparer.Equals(key, new ByteStructs.Key32(ByteBuffer.NewAsync(target, 2, 32))));
     }
 
-    [Theory]
-    [InlineData(new byte[] { }, new byte[] { }, 0)]
-    [InlineData(new byte[] { 1 }, new byte[] { }, 1)]
-    [InlineData(new byte[] { }, new byte[] { 1 }, -1)]
-    [InlineData(new byte[] { 1, 2 }, new byte[] { 1, 3 }, -1)]
-    [InlineData(new byte[] { 1, 3 }, new byte[] { 1, 2 }, 1)]
-    [InlineData(new byte[] { 1, 2 }, new byte[] { 1, 2, 0 }, -1)]
-    [InlineData(new byte[] { 1, 2, 0 }, new byte[] { 1, 2 }, 1)]
-    [InlineData(new byte[] { 5, 6 }, new byte[] { 5, 6 }, 0)]
-    public void CompareByteArrayIsLexicographic(byte[] a, byte[] b, int expected)
-    {
-        Assert.Equal(expected, BitArrayManipulation.CompareByteArray(a, a.Length, b, b.Length));
-        Assert.Equal(Math.Sign(a.AsSpan().SequenceCompareTo(b)), expected);
-    }
-
-    [Fact]
-    public unsafe void CreateReadOnlySpanFromPointer()
-    {
-        var data = new byte[] { 1, 2, 3 };
-        fixed (byte* p = data)
-        {
-            Assert.Equal(new byte[] { 2, 3 }, BitArrayManipulation.CreateReadOnlySpan((nuint)(p + 1), 2).ToArray());
-        }
-    }
-
     [Fact]
     public void TreeNodeUtilsHelpers()
     {
         Assert.Throws<InvalidOperationException>(TreeNodeUtils.ThrowCursorHaveToBeValid);
         Assert.Throws<InvalidOperationException>(TreeNodeUtils.ThrowCursorNotWritable);
-        TreeNodeUtils.AssertLittleEndian();
         Assert.Equal(4u, TreeNodeUtils.AlignUIntUpInt16(3));
         Assert.Equal(4u, TreeNodeUtils.AlignUIntUpInt32(3));
         Assert.Equal(8u, TreeNodeUtils.AlignUIntUpInt64(1));

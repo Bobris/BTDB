@@ -75,10 +75,8 @@ public class RelationQueryInterceptorGenerator : IIncrementalGenerator
         var invocation = (InvocationExpressionSyntax)syntaxContext.Node;
         var semanticModel = syntaxContext.SemanticModel;
         if (GetInterceptableLocation == null || LocationVersion == null || LocationData == null ||
-            !IsSupported(invocation, semanticModel, cancellationToken))
+            !TryGetSupportedDefinition(invocation, semanticModel, cancellationToken, out var definition))
             return null;
-        var method = (IMethodSymbol)semanticModel.GetSymbolInfo(invocation, cancellationToken).Symbol!;
-        var definition = (method.ReducedFrom ?? method).OriginalDefinition;
         object? location;
         try
         {
@@ -111,19 +109,21 @@ public class RelationQueryInterceptorGenerator : IIncrementalGenerator
 
     // An operator of System.Linq.Queryable whose receiver is IRelation.Query<T>() or such an operator, and whose
     // expression arguments are lambdas written here, so every execution builds the same expression shape.
-    static bool IsSupported(InvocationExpressionSyntax invocation, SemanticModel semanticModel,
-        CancellationToken cancellationToken)
+    static bool TryGetSupportedDefinition(InvocationExpressionSyntax invocation, SemanticModel semanticModel,
+        CancellationToken cancellationToken, out IMethodSymbol definition)
     {
+        definition = null!;
         if (invocation.Expression is not MemberAccessExpressionSyntax memberAccess) return false;
         var name = memberAccess.Name.Identifier.ValueText;
         if (!LinkOperators.Contains(name) && !TerminalOperators.Contains(name)) return false;
         if (semanticModel.GetSymbolInfo(invocation, cancellationToken).Symbol is not IMethodSymbol
             {
-                ReducedFrom: not null
+                ReducedFrom: { } reducedFrom
             } method ||
-            method.ContainingType.ToDisplayString() != "System.Linq.Queryable")
+            method.ContainingType.Name != "Queryable" ||
+            !method.ContainingType.InNamespace("System", "Linq"))
             return false;
-        var definition = method.ReducedFrom!.OriginalDefinition;
+        definition = reducedFrom.OriginalDefinition;
         if (definition.Parameters.Length - 1 != invocation.ArgumentList.Arguments.Count) return false;
         for (var i = 1; i < definition.Parameters.Length; i++)
         {
@@ -165,7 +165,7 @@ public class RelationQueryInterceptorGenerator : IIncrementalGenerator
             return true;
         // Only operators which are links can be followed by another operator.
         return invocation.Expression is MemberAccessExpressionSyntax { Name.Identifier.ValueText: var name } &&
-               LinkOperators.Contains(name) && IsSupported(invocation, semanticModel, cancellationToken);
+               LinkOperators.Contains(name) && TryGetSupportedDefinition(invocation, semanticModel, cancellationToken, out _);
     }
 
     static bool IsRelation(INamedTypeSymbol type) =>

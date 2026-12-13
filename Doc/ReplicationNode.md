@@ -17,6 +17,15 @@ dotnet add package BTDB.Replication.Node
 dotnet add package BTDB.SourceGenerator
 ```
 
+Enable `<AllowUnsafeBlocks>true</AllowUnsafeBlocks>` in the application `.csproj` (required by `BTDB.SourceGenerator`
+for generated relation and object metadata):
+
+```xml
+<PropertyGroup>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+</PropertyGroup>
+```
+
 The package brings `BTDB.Replication.Http`, `BTDB.Replication.Azure`, `BTDB.Replication.EventSourcing` and
 `BTDB.BackendActions` at the same version. `BTDB.SourceGenerator` generates the metadata of the application's events and
 backend actions.
@@ -35,13 +44,17 @@ app.UseBTDBNode();
 app.MapBTDBHealthChecks();
 app.MapPost("/api/todos", async (NewTodo todo, CancellationToken cancellation) =>
     await Ambient.PublishAndWaitEventAsync(new TodoAdded { Title = todo.Title }, cancellation))
-    .WithBTDBQuery();
+    .WithBTDBQuery()
+    .WithBTDBExceptionMapping();
 app.Run();
 ```
 
 Without `Cluster` the node needs no peers and no HTTP routes of its own: it keeps everything in `DataDirectory`
-(`data` under the content root by default) and leads at once. Passing an `IConfiguration` section to `AddBTDBNode`
-binds `DataDirectory`, `FlushToDisk`, `DataEventLogRetention`, `ActionWorkerCpu` and `Cluster` from configuration so the
+(`data` under the content root by default) and leads at once. `BTDBNodeOptions` is a `record` (`with`-cloneable), and
+`ApplicationGeneration` must be positive (starting at `1`). Passing an `IConfiguration` section to `AddBTDBNode` binds
+`DataDirectory`, `BlobSpoolDirectory`, `FlushToDisk`, `DataEventLogRetention`, `ActionWorkerCpu`, `ActionRunWorker`,
+`DeletionDelay`, `LeaseDuration`, `PeerPort`, `EnablePoisonEventSkipping`, `DataProtection` and `Cluster` (merging with
+any code-specified `Cluster` defaults, and ignoring an all-empty `Cluster` section) without reflection so the
 application does not need to duplicate those settings in its own options class. The overload
 `AddBTDBNode(options, configuration, out BTDBNodeInfo info)` also outputs the resolved `NodeId`, `IsCluster`, `PeerUrl`
 and `DataDirectory` before `builder.Build()` (for example for telemetry resource attributes or option validation) and
@@ -50,52 +63,76 @@ can host a single node too.
 
 Relations, event handlers (`IEventHandler<TEvent>`, `IEventHandler<TEvent, TResult>`) and backend action handlers
 (`IActionHandler<TInput, TResult>`, `IActionHandler<TInput>`, `IConsumeActionHandler<TInput>`) are discovered by
-`BTDB.SourceGenerator` automatically. If your domain types live in separate assemblies that may not have been loaded yet, list them in
-`DomainAssemblies` so `AddBTDBNode` runs their module initializers before discovery (it also runs them for `Upgrade` and
-any explicit `Relations`). When neither `Relations` nor `RelationNamespaces` is set, every source-generated relation
-interface is initialized; set `RelationNamespaces` (exact namespace or nested sub-namespaces, e.g. `["MyApp.Domain"]`)
-to scope discovery, or `Relations` for an explicit list (setting both combines them). `BackendActions.RelationTypes` are
-always added. Handlers are registered in the DI container automatically using source-generated AOT-safe factories
-(existing registrations in the container win). Setting `Handlers` overrides event handler discovery with a custom
-`EventDispatcher`, and registering a custom `BackendActions` singleton before `AddBTDBNode` overrides action handler
-discovery. Action handlers may take `BackendActions` in their constructor, for example to enqueue a follow-up from
-`OnFinished`.
+`BTDB.SourceGenerator` automatically. Annotate a handler with `[ManualEventHandler]` or `[ManualActionHandler]` to
+exclude it from automatic discovery, and use `[ActivatorUtilitiesConstructor]` when a handler has multiple constructors.
+If your domain types live in separate assemblies that may not have been loaded yet, list them in `DomainAssemblies` so
+`AddBTDBNode` runs their module initializers before discovery (it also runs them for `Upgrade` and any explicit
+`Relations`). When neither `Relations` nor `RelationNamespaces` is set, every source-generated relation interface is
+initialized; set `RelationNamespaces` (exact namespace or nested sub-namespaces, e.g. `["MyApp.Domain"]`) to scope
+relation discovery, `Relations` for an explicit list (setting both combines them), and `HandlerNamespaces` /
+`HandlerFilter` to scope discovered event and action handlers. `BackendActions.RelationTypes` are always added. Handlers
+are registered in the DI container automatically using source-generated AOT-safe factories (existing registrations in the
+container win). Setting `Handlers` overrides event handler discovery with a custom `EventDispatcher`, and registering a
+custom `BackendActions` singleton before `AddBTDBNode` overrides action handler discovery. Action handlers may take
+`BackendActions` in their constructor, for example to enqueue a follow-up from `OnFinished`.
 
 ### Serving requests
 
 `BTDBNode.IsReady` is true once the startup replay is visible, replication is ready and all registered
 `IBTDBNodeInitializer`s (`AddBTDBNodeInitializer<T>()` or delegate overload) have finished (and false while restoring,
-activating, detached during a rolling upgrade, restarting or stopping). `UseBTDBNode()` automatically answers `503 Service
-Unavailable` while `IsReady` is false so a reverse proxy configured to retry on 503 immediately forwards the request to
-a ready node. Peer routes, health checks (`MapBTDBHealthChecks()`) and endpoints marked with `.AllowWhenNotReady()`
-stay reachable while not ready.
+activating, detached during a rolling upgrade, restarting or stopping). `UseBTDBNode()` automatically answers
+`503 Service Unavailable` (with `Cache-Control: no-store` and `Retry-After: 1`) while `IsReady` is false so a reverse
+proxy configured to retry on 503 immediately forwards the request to a ready node. Peer routes, health checks
+(`MapBTDBHealthChecks()`) and endpoints marked with `.AllowWhenNotReady()` stay reachable while not ready.
 
-Add `.WithBTDBQuery()` to an endpoint or route group to open a BTDB query scope automatically (and answer 503 when not
-ready), then use `Ambient.Relation<T>()` for reads, `Ambient.PublishAndWaitEventAsync` for writes and
-`BackendActions.EnqueueAsync` for actions directly inside the handler. For background services or manual control,
-`BTDBNode.Ready` completes with the running `EventPublisher` once startup replay, replication readiness and initializers
-have finished, `WaitUntilReadyAsync` waits until `IsReady` is currently true (including recovery after a transient
-non-ready state), `Publisher` returns the publisher once replay finished (or null before that), `StartQueryAsync` opens
-a query scope (zero-allocation fast path once started, otherwise awaits `Ready` first), `TryStartQuery(out var scope)`
-opens a query scope only while `IsReady`, `RunWhileLeaderAsync` waits for readiness and runs a leader callback once per
-leader session, `GetClusterStatus()` returns a `NodeClusterStatusDto` snapshot safely even before readiness, and
-`BTDBNode` itself implements `IEventPublisher` (`PublishAsync`, `PublishAndWaitAsync`, `WaitForAppliedAsync`, also
-registered as `IEventPublisher` in DI).
+Add `.WithBTDBQuery()` to an endpoint or route group, or decorate an MVC Controller, action, Razor Page, SignalR hub or
+gRPC service with `[BTDBQuery]`, to open a BTDB query scope automatically (and answer 503 when not ready), then use
+`Ambient.Relation<T>()` for reads, `Ambient.PublishAndWaitEventAsync` (or injected `IEventPublisher`) for writes and
+`BackendActions.EnqueueAsync` for actions directly inside the handler. Both `Ambient.Publish*` and `IEventPublisher`
+refresh an active query scope's read snapshot after an event is consumed; call `Ambient.TemporaryCloseTransaction()`
+before slow external I/O or streaming blob reads so a read snapshot is not held open across long waits. Add
+`.WithBTDBExceptionMapping()` to map `ArgumentException` to `400 Bad Request`, `EventTooLargeException` to
+`413 Payload Too Large`, and detached `TimeoutException` (wrapping `EventConsumptionStoppedException`) to
+`503 Service Unavailable`.
+
+For background services or manual control:
+
+- `BTDBNode.Ready` completes with the running `EventPublisher` once startup replay, replication readiness and
+  initializers have finished; `WaitUntilReadyAsync` waits until `IsReady` is currently true (including recovery after a
+  transient non-ready state); `Publisher` returns the publisher once replay finished (or null before that);
+  `LastAppliedEventId` returns the current cursor (0 before startup).
+- `StartQueryAsync` opens a query scope (zero-allocation fast path once started, otherwise awaits `Ready` first);
+  `TryStartQuery(out var scope)` opens a query scope only while `IsReady`.
+- `BTDBNode` itself implements `IEventPublisher` (`PublishAsync`, `PublishAndWaitAsync`, `WaitForAppliedAsync`, also
+  registered as `IEventPublisher` in DI), and binds `BackendActions.DefaultPublisher` so `BackendActions.EnqueueAsync` /
+  `CancelAsync` / `SuspendAsync` also work outside an ambient query scope. Inside an `IBTDBNodeInitializer`,
+  `StartQueryAsync` and `IEventPublisher` methods dispatch directly to the running publisher without deadlocking on
+  `Ready` (note that every node in a cluster runs initializers on startup, so published seed events should be
+  idempotent).
+- `RunWhileLeaderAsync` waits for readiness and runs a leader callback once per leader session, stopping cleanly on
+  node shutdown as well as caller cancellation.
+- `WatchChangesAsync(heartbeatInterval, cancellation)` yields `NodeChangeNotification(EventId, IsHeartbeat)` items for
+  Server-Sent Events or live cache invalidation, ending cleanly on cancellation, shutdown or detachment.
+- `GetClusterStatus()` returns a `NodeClusterStatusDto` snapshot (including `LivePeerUrls` in cluster mode) safely even
+  before readiness (`MapBTDBClusterStatusEndpoint()` exposes it), `GetActionsOverviewAsync()` queries the active backend
+  actions coordinator's overview (`MapBTDBActionsOverviewEndpoint()` exposes it), and `SkipEventAsync(eventId, reason)`
+  records an operator poison-event skip on the active leader.
 
 `NodeId`, `Endpoint`, `PeerUrl` (null on a single node), `IsCluster`, `Role` (`Restoring`, `Follower`, `Activating`,
-`Leader`, ...) and `Canonical` describe the node.
+`Leader`, ...), `GetLivePeers()`, `TryGetPeerUrl(nodeId, out peerUrl)`, `LeaderPeerUrl` and `Canonical` describe the
+node.
 
 ## What it registers
 
 | Part | Registration |
 | --- | --- |
-| Replication | `AddBTDBReplicationSingleNode`, or `AddBTDBReplication` in a cluster: a 100 ms poll, a 250 ms lease retry, 2 s requests, 1 s confirmation, 1000 ppm clock drift and a 250 ms safety margin. |
-| EventLog | `AddBTDBEventLogSingleNode`, or `AddBTDBEventLog(PeerUrl, PeerKey)` in a cluster, with `BTDBNodeOptions.EventLog` and `DataEventLogRetention` (30 days by default for the `data` topic; `null` keeps it forever). |
-| The node | `BTDBNode` as `IReplicationNodeHost`, `IEventPublisher` and as a hosted service, registered after replication so it stops first. |
-| Peer HTTP | `BTDBPeerHttp`: a shared `HttpClient` carrying `Bearer <PeerKey>` in cluster mode (no redirects or cookies, 3 s connect timeout, infinite request timeout) and `IsAuthorized(HttpContext)` / `BuildUri`. |
-| Backend actions | `BackendActions` and a hosted `BackendActionsHost`: a 10 s worker timeout, a 15 s lease, a 3 s poll and `ActionWorkerCpu` (default: 100 CPU units per core, at least 1000); `ConfigureActions` adjusts them. |
-| Readiness & metrics | The health check `btdb-node` (tagged `ready`) and node metrics on meter `BTDB.Replication.Node` (`BTDBNodeHosting.MeterName`: `btdb.node.leader`, `btdb.node.ready`, `btdb.node.events.applied`, `btdb.node.restore.attempts`, `btdb.node.restore.failures`, `btdb.node.leader.sessions`, `btdb.node.leader.lost_sessions`, `btdb.node.replication.failed_steps`, tagged with `btdb.node.instance` and `btdb.node.id`). Backend actions metrics use `BackendActionsHost.MeterName` (`"BTDB.BackendActions"`) with the same node tags. |
-| Storage & blobs | `NodeStorage`, `INodeBlobStore` (content-addressed SHA-256 blobs under `blobs/`), `NodeStorageReport` and `BTDBNodeJsonContext` (`StorageReportDto`, `StorageVersionsDto`, `NodeClusterStatusDto`, added to ASP.NET Core HTTP JSON options). |
+| Replication | `AddBTDBReplicationSingleNode`, or `AddBTDBReplication` in a cluster: a 100 ms poll, a 250 ms lease retry, 2 s requests, 1 s confirmation, 1000 ppm clock drift, a 250 ms safety margin and optional `ProgressTimeouts`. |
+| EventLog | `AddBTDBEventLogSingleNode`, or `AddBTDBEventLog(PeerUrl, PeerKey)` in a cluster, with `BTDBNodeOptions.EventLog` (sharing a DI-registered `TimeProvider` instance when not overridden) and `DataEventLogRetention` (30 days by default for the `data` topic; `null` keeps it forever). |
+| The node | `BTDBNode` as `IReplicationNodeHost`, `IEventPublisher` and as a hosted service, registered after replication so it stops first. Deterministic consume failures, unreadable events, skipped events, role transitions and startup discovery summaries are logged automatically; `ConfigureEventPublisher`, `TypeNameMapper`, `ConfigureObjectDB` and `EnablePoisonEventSkipping` customize publisher and database behavior. |
+| Peer HTTP | `BTDBPeerHttp`: a shared `HttpClient` carrying `Bearer <PeerKey>` in cluster mode (HTTP/2 with HTTP/1.1 fallback, no redirects or cookies, 3 s connect timeout, infinite request timeout, customizable via `ConfigurePeerHttpHandler`), `IsAuthorized(HttpContext)`, `BuildUri`, `TryBuildPeerUri(nodeId, pathAndQuery, out uri)` and `BuildPeerUri`. `ReplicationLeaderChannel` is also available in DI for lease-fenced follower-to-leader RPCs. |
+| Backend actions | `BackendActions` (with `DefaultPublisher` bound and `OnFinishedFailed` / `OnScheduledStartFailed` logged by default) and a hosted `NodeActionsService` / `BackendActionsHost`: a 10 s worker timeout, a 15 s lease, a 3 s poll, `ActionWorkerCpu` (default: 100 CPU units per core, at least 1000) and `ActionRunWorker` (default: true); `ConfigureActions` adjusts them. |
+| Readiness & metrics | The health check `btdb-node` (tagged `ready`, reporting phase reason and node data) and node metrics on meter `BTDB.Replication.Node` (`BTDBNodeHosting.MeterName`: `btdb.node.leader`, `btdb.node.ready`, `btdb.node.role`, `btdb.node.live_peers`, `btdb.node.events.applied` gauge, `btdb.node.restore.duration`, `btdb.node.restore.attempts`, `btdb.node.restore.failures`, `btdb.node.leader.sessions`, `btdb.node.leader.lost_sessions`, `btdb.node.replication.failed_steps`, tagged with `btdb.node.instance` and `btdb.node.id`). Backend actions metrics use `BackendActionsHost.MeterName` (`"BTDB.BackendActions"`) via `IMeterFactory` with the same `btdb.node.instance` and `btdb.node.id` tags. `BTDBNodeHosting.MeterNames` lists all three meters (`BTDB.Replication.Node`, `BTDB.Replication`, `BTDB.BackendActions`). |
+| Storage & blobs | `NodeStorage`, `INodeBlobStore` (content-addressed SHA-256 blobs under `blobs/`, spooling uploads in `<DataDirectory>/tmp` or `BlobSpoolDirectory`), `NodeStorageReport` and `BTDBNodeJsonContext` (`StorageReportDto`, `StorageBlobsDto`, `StorageLeaderDto`, `StorageVersionsDto`, `NodeClusterStatusDto`, `ActionsOverview`, inserted into ASP.NET Core HTTP JSON options). |
 | Data Protection | Application name `ClusterId` and the key ring in the shared storage, so a cookie one node made is readable on every node; `DataProtection = false` leaves it to the application. |
 | Time | `TimeProvider.System`, unless the application registered another. |
 
@@ -118,37 +155,46 @@ A cluster node needs an identity, its peer address and the shared key, usually b
 ```
 
 - `NodeId` is unique and stable across restarts, such as a StatefulSet pod name.
-- `PeerUrl` is the node's origin as other nodes reach it, on the port it serves everything on. Use HTTPS between
-  machines: every peer request carries the peer key.
+- `PeerUrl` is the node's origin as other nodes reach it (trailing slashes are normalized). Use HTTPS between machines:
+  every peer request carries the peer key (a warning is logged for non-loopback `http://` peer URLs). Optionally set
+  `PeerPort` to restrict peer routes to a dedicated internal Kestrel port.
 - `PeerKey` authenticates the nodes' requests to each other.
 - `Azure` holds the shared state in one Blob container: set `ConnectionString` (Azurite locally) or `ServiceUri`.
-  With `ServiceUri` the node authenticates with `BTDBNodeOptions.AzureCredential`, by default the pod's workload
-  identity (`WorkloadIdentityCredential`; `NodeStorage.HasWorkloadIdentity` tells whether AKS injected one).
-  `Container` defaults to `ClusterId` and is created when missing. `KeyVaultKey` wraps the Data Protection key ring at
-  rest, so whoever reads the container cannot forge a cookie without the vault too.
+  With `ServiceUri` the node authenticates with `BTDBNodeOptions.AzureCredential`, defaulting to
+  `WorkloadIdentityCredential` when AKS injected a workload identity (`NodeStorage.HasWorkloadIdentity`), and
+  `DefaultAzureCredential` otherwise (for local development against live Azure). `Container` defaults to `ClusterId`;
+  when `CreateContainerIfNotExists` is true (default), the container is checked/created asynchronously during startup
+  using the retry-enabled client (tolerating 403 when container-scoped RBAC grants blob operations only). `KeyVaultKey`
+  wraps the Data Protection key ring at rest, so whoever reads the container cannot forge a cookie without the vault too.
 - `SharedDirectory` replaces `Azure` for nodes of one process, such as tests. It is relative to the content root.
 
-`UseBTDBNode()` installs the 503 readiness gate (active on both single-node and cluster hosts) and, in a cluster, maps
-the peer routes under `/_btdb` (replication and the EventLog). Nodes call each other directly, so it answers 404 to any
-request for them that came through a reverse proxy, recognised by `X-Forwarded-For`, which a proxy always adds and a
-client cannot remove. Pass the application's own peer-only prefixes too, such as `app.UseBTDBNode("/internal")`: in a
-cluster `UseBTDBNode` answers 404 when `X-Forwarded-For` is present and 401 unless the request carries
-`Authorization: Bearer <PeerKey>` (verified in constant time), while allowing authenticated peer calls even when
-`!IsReady`; in single-node mode those prefixes always answer 404. Use the registered `BTDBPeerHttp` (`Client` and
-`BuildUri`) to call peer routes between nodes. Call `UseBTDBNode` before `UseForwardedHeaders`, which consumes
-`X-Forwarded-For`.
+`UseBTDBNode()` installs the 503 readiness gate, `[BTDBQuery]` / `.WithBTDBQuery()` query-scope middleware (active on
+both single-node and cluster hosts) and, in a cluster, maps the peer routes under `/_btdb` (replication and the
+EventLog). Nodes call each other directly, so it answers 404 to any request for them that came through a reverse proxy
+(recognised by `X-Forwarded-For` or RFC 7239 `Forwarded`) or arrived on a port other than `PeerPort` when set. Pass the
+application's own peer-only prefixes too, such as `app.UseBTDBNode("/internal")`: in a cluster `UseBTDBNode` answers
+404 when proxied or on the wrong port and 401 unless the request carries `Authorization: Bearer <PeerKey>` (verified in
+constant time), while allowing authenticated peer calls even when `!IsReady`; in single-node mode those prefixes always
+answer 404. Use the registered `BTDBPeerHttp` (`Client`, `TryBuildPeerUri`, `BuildPeerUri` and `BuildUri`) to call peer
+routes between nodes. Call `UseBTDBNode` before `UseForwardedHeaders`, which consumes `X-Forwarded-For`, and avoid
+calling an explicit `app.UseRouting()` after `UseBTDBNode()` (if an application must call `UseRouting()` later, also
+call `app.UseBTDBQuery()` after `UseRouting()`). Forgetting `UseBTDBNode()` in a clustered web application fails startup
+with a clear error (and logs a warning in single-node web applications).
 
-`AddBTDBNode` rejects a cluster without `NodeId`, `PeerUrl` and `PeerKey`, Azure options with both or neither way to
-connect, a cluster without `Azure` or `SharedDirectory`, and a second node in one host.
+`AddBTDBNode` validates options upfront before opening storage: it rejects `ApplicationGeneration == 0`, non-positive
+`DeletionDelay`, `LeaseDuration` (or outside 15–60 whole seconds on Azure), `ActionWorkerCpu <= 0`, invalid `PeerPort`,
+a cluster without `NodeId`, valid `PeerUrl` and `PeerKey`, Azure options with both or neither way to connect, a cluster
+without `Azure` or `SharedDirectory`, and a second node in one host.
 
 ## Storage
 
-Every node keeps its own cache of the database in `<DataDirectory>/cache`. The state the nodes share lies under the same
-relative keys in either storage:
+Every node keeps its own cache of the database in `<DataDirectory>/cache` and spools streaming blob uploads in
+`<DataDirectory>/tmp` (overridable with `BlobSpoolDirectory`). The state the nodes share lies under the same relative
+keys in either storage:
 
 | Key | Content |
 | --- | --- |
-| `cluster/leader.json` (Azure) or `leader/` (local) | The leader document and lease (15 s). |
+| `cluster/leader.json` (Azure) or `leader/` (local) | The leader document and lease (`LeaseDuration`, 15 s by default). |
 | `eventlog/` | The EventLog; sealed objects of the `data` topic are kept for `DataEventLogRetention` (30 days by default; `null` keeps the whole history forever). |
 | `events/data.layer2` | The Layer2 metadata of the events' types. |
 | `db/main/` | The canonical database files. |
@@ -159,20 +205,25 @@ A single node keeps the shared state in `<DataDirectory>/shared` and its key rin
 replication's clients never retry, because BTDB reconciles ambiguous conditional writes itself, and the lease uses a
 client of its own, so a slow upload cannot delay a renewal.
 
-`INodeBlobStore` stores immutable binary payloads keyed by lowercase hex SHA-256 in the node's backing storage (`PutAsync`,
-`PutVerifiedFileAsync`, `ExistsAsync`, `OpenReadAsync`), with `BlobHash.IsValid` and `BlobHash.SpoolAsync` for streaming
-verification before storing. The application may also keep other objects beside these, under another prefix:
-`NodeStorage.Container` is a client of the container with the SDK's ordinary retries (null on local storage) and
-`NodeStorage.Directory` the shared directory (null on Azure). `Kind` and `Location` describe the storage without any
-credential.
+`INodeBlobStore` stores content-addressed binary payloads keyed by lowercase hex SHA-256 in the node's backing storage
+(`PutAsync(Stream, maxBytes)`, `PutAsync(ReadOnlyMemory<byte>)`, `PutVerifiedFileAsync`, `ExistsAsync`,
+`GetLengthAsync`, `OpenReadAsync`, `DeleteAsync`), with `BlobHash.IsValid` and `BlobHash.SpoolAsync` for streaming
+verification before storing (and fsync before rename on local storage when `FlushToDisk` is true). The application may
+also keep other objects beside these, under another prefix: `NodeStorage.Container` is a client of the container with
+the SDK's ordinary retries (null on local storage) and `NodeStorage.Directory` the shared directory (null on Azure).
+`Kind` and `Location` describe the storage without any credential.
 
 `NodeStorageReport.ReadAsync` lists what the storage holds: the database files with their types and states, the
-EventLog's objects and the metadata blob. `ReadVersionsAsync` counts earlier and soft-deleted blob versions by prefix,
-on Azure only. Their DTOs (`StorageReportDto`, `StorageVersionsDto`) are registered via `BTDBNodeJsonContext` and can be
-exposed directly with `MapBTDBStorageEndpoints(prefix, allowWhenNotReady: true)` (returning a `RouteGroupBuilder` for
-adding administrator authorization; pass `allowWhenNotReady: false` when that authorization reads from the database).
+EventLog's objects and metadata blob, `blobs/` count and total size (`Blobs`), and the non-credential `leader.json`
+summary (`Leader`: term, revision, application generation and leader node ID). `ReadVersionsAsync` counts earlier and
+soft-deleted blob versions by prefix, on Azure only. Their DTOs (`StorageReportDto`, `StorageBlobsDto`,
+`StorageLeaderDto`, `StorageVersionsDto`, `NodeClusterStatusDto`, `ActionsOverview`) are registered via
+`BTDBNodeJsonContext` and can be exposed directly with `MapBTDBStorageEndpoints(prefix, allowWhenNotReady: true)`,
+`MapBTDBClusterStatusEndpoint(pattern, allowWhenNotReady: true)` and `MapBTDBActionsOverviewEndpoint(pattern)`
+(returning route builders for adding administrator authorization; pass `allowWhenNotReady: false` when that
+authorization reads from the database).
 
-## Upgrades and restarts
+## Upgrades, resilience and restarts
 
 Raise `ApplicationGeneration` with every change to persisted relations. Only a leader writes the schema: it calls
 `InitializeRelations` with `Relations`, the generation and `Upgrade`, which moves data from an older generation when
@@ -181,12 +232,34 @@ holds the schema. A node of a newer generation therefore waits, not ready, takes
 and publishes the schema; its followers then restart to restore it. Older builds stop consuming at the first event
 they cannot read, let running requests finish and restart, and can never lead again.
 
+For long-lived production clusters:
+
+- Set `TypeNameMapper` (and `ConfigureObjectDB` for `IType2NameRegistry`) when renaming persisted event or relation
+  types across generations.
+- Set `EnablePoisonEventSkipping = true` (optionally tuned via `ConfigureEventPublisher`) so events that repeatedly
+  crash or fail fatally are skipped cluster-wide via `leader.json`, and use `BTDBNode.SkipEventAsync` for manual
+  operator skips on the active leader.
+- Set `ProgressTimeouts` to enable replication activation, publication and maintenance watchdogs; if progress stalls,
+  the node fences authority immediately and ends the process with exit code 75 (`RequestFatalRestart`) so its
+  orchestrator starts a fresh pod.
+
 The node stops the host (`IHostApplicationLifetime.StopApplication`) when replication asks for a restart or the
-application fails, and ends the process with exit code 75 when its local state must not be used again. Its
-orchestrator starts it anew.
+application fails.
+
+## Testing
+
+For ASP.NET Core integration tests (such as `WebApplicationFactory<Program>`):
+
+1. Point `DataDirectory` at an isolated per-test temporary directory and set `FlushToDisk = false` (and optionally
+   `DataProtection = false`) via configuration overrides so tests never touch the project's local `data/` directory or
+   collide when running in parallel.
+2. Register a fake `TimeProvider` singleton before `AddBTDBNode` when testing delayed or scheduled backend actions
+   (shared automatically with `EventPublisher`, `BackendActionsHost`, `EventLog` and `NodeStorageReport`).
+3. Await `await factory.Services.GetRequiredService<BTDBNode>().WaitUntilReadyAsync()` before issuing HTTP requests so
+   the readiness gate does not answer `503` during startup.
 
 ## Demo
 
 [TodoDemo](../TodoDemo/README.md) is a complete application on this package: a todo list with events, a backend
-action, live updates over Server-Sent Events, the storage report and a Solid 2.0 frontend, runnable as one node or as
-a cluster over Azurite.
+action, live updates over Server-Sent Events (`BTDBNode.WatchChangesAsync`), the storage report and a Solid 2.0
+frontend, runnable as one node or as a cluster over Azurite.

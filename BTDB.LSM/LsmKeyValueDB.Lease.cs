@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -287,7 +286,7 @@ public sealed partial class LsmKeyValueDB
         }
     }
 
-    System.Collections.Generic.Dictionary<ulong, Format.TableReader> OpenTables() =>
+    Dictionary<ulong, Format.TableReader> OpenTables() =>
         _state.Version.AllTables().ToDictionary(t => t.Table.FileNumber, t => t.Table);
 
     void StartWriterServices()
@@ -415,20 +414,7 @@ public sealed partial class LsmKeyValueDB
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (!_isWriter) return;
             // Holding the writer slot keeps commits out while the WAL drains.
-            var waiting = TakeWriterSlotAsync();
-            try
-            {
-                await waiting.WaitAsync(cancellation);
-            }
-            catch (OperationCanceledException)
-            {
-                // The slot may still be granted later; give it back then.
-                _ = waiting.ContinueWith(t => t.Result.Dispose(), CancellationToken.None,
-                    TaskContinuationOptions.OnlyOnRanToCompletion, TaskScheduler.Default);
-                throw;
-            }
-
-            using var slot = waiting.Result;
+            using var slot = await TakeWriterSlotAsync(cancellation);
             await _refreshLock.WaitAsync(CancellationToken.None);
             try
             {

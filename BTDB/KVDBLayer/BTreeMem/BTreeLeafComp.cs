@@ -474,17 +474,4 @@ class BTreeLeafComp : IBTreeLeafNode, IBTreeNode
     {
         return _keyValues[idx].Value;
     }
-
-    public void SetMemberValue(int idx, in ReadOnlySpan<byte> value)
-    {
-        if (value.Length == 0)
-        {
-            _keyValues[idx].Value = Array.Empty<byte>();
-            return;
-        }
-
-        var valueAsArray = GC.AllocateUninitializedArray<byte>(value.Length);
-        value.CopyTo(valueAsArray);
-        _keyValues[idx].Value = valueAsArray;
-    }
 }

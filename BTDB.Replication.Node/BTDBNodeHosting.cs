@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using BTDB.BackendActions;
@@ -7,7 +8,9 @@ using BTDB.Replication.Http;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
+using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -16,6 +19,11 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
 namespace BTDB.Replication.Node;
+
+/// <summary>Marks an ASP.NET Core endpoint, controller, action, Razor Page, SignalR hub or gRPC service to run inside
+/// a BTDB ambient query scope (returning <c>503 Service Unavailable</c> while <see cref="BTDBNode.IsReady"/> is false).</summary>
+[AttributeUsage(AttributeTargets.Class | AttributeTargets.Method)]
+public sealed class BTDBQueryAttribute : Attribute;
 
 /// <summary>Registers a <see cref="BTDBNode"/> with everything it runs on.</summary>
 public static class BTDBNodeHosting
@@ -29,7 +37,63 @@ public static class BTDBNodeHosting
     /// <summary>The <see cref="System.Diagnostics.Metrics.Meter"/> name for node-level metrics.</summary>
     public const string MeterName = "BTDB.Replication.Node";
 
+    /// <summary>All meter names emitted by a <see cref="BTDBNode"/> host (node, replication and backend actions), ready
+    /// to pass to OpenTelemetry <c>AddMeter</c>.</summary>
+    public static IReadOnlyList<string> MeterNames { get; } =
+        [MeterName, ReplicationHosting.MeterName, BackendActionsHost.MeterName];
+
     sealed class AllowWhenNotReadyMetadata;
+
+    sealed class BTDBQueryMetadata;
+
+    sealed class NodeHttpState
+    {
+        readonly Lock _lock = new();
+        readonly List<PathString> _exemptPaths = [];
+        int _missingRoutingWarned;
+
+        public bool MiddlewareConfigured { get; set; }
+
+        public void AddExemptPath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return;
+            var normalized = path.StartsWith('/') ? path : "/" + path;
+            if (normalized.Length > 1) normalized = normalized.TrimEnd('/');
+            lock (_lock) _exemptPaths.Add(new PathString(normalized));
+        }
+
+        public bool MatchesExemptPath(PathString path)
+        {
+            lock (_lock)
+            {
+                foreach (var prefix in _exemptPaths)
+                    if (path.StartsWithSegments(prefix))
+                        return true;
+                return false;
+            }
+        }
+
+        public bool TryMarkMissingRoutingWarned() => Interlocked.Exchange(ref _missingRoutingWarned, 1) == 0;
+    }
+
+    sealed class BTDBNodeStartupGuard(NodeSettings settings, NodeHttpState httpState, ILogger<BTDBNode> logger,
+        IServer? server = null) : IHostedService
+    {
+        public Task StartAsync(CancellationToken cancellationToken)
+        {
+            if (!httpState.MiddlewareConfigured)
+            {
+                if (settings.IsCluster)
+                    throw new InvalidOperationException("Call app.UseBTDBNode() before starting a clustered web application.");
+                if (server != null)
+                    logger.LogWarning(
+                        "BTDBNode is running in a web application without app.UseBTDBNode(); the 503 readiness gate and [BTDBQuery] middleware are not active.");
+            }
+            return Task.CompletedTask;
+        }
+
+        public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+    }
 
     /// <summary>
     /// Registers the node: its storage (<see cref="NodeStorage"/>), content-addressed blob store
@@ -38,15 +102,17 @@ public static class BTDBNodeHosting
     /// <see cref="IEventPublisher"/> and hosted service, <see cref="BTDBPeerHttp"/>, backend actions, the "btdb-node"
     /// readiness check (tagged "ready"), node metrics (<see cref="MeterName"/>), <see cref="NodeStorageReport"/>,
     /// <see cref="BTDBNodeJsonContext"/> and Data Protection. When <paramref name="configuration"/> is supplied,
-    /// <c>DataDirectory</c>, <c>FlushToDisk</c>, <c>DataEventLogRetention</c>, <c>ActionWorkerCpu</c> and
-    /// <c>Cluster</c> are bound from it. Module initializers of <see cref="BTDBNodeOptions.DomainAssemblies"/>,
-    /// <see cref="BTDBNodeOptions.Upgrade"/> and <see cref="BTDBNodeOptions.Relations"/> are run before discovery.
-    /// Generated event handlers (when <see cref="BTDBNodeOptions.Handlers"/> is null) and generated backend action
-    /// handlers (unless the application registered its own <see cref="BackendActions.BackendActions"/> before) are
-    /// registered as singletons using their source-generated DI factories, unless already registered in the container.
-    /// <see cref="TimeProvider"/> defaults to <see cref="TimeProvider.System"/>. Hosted services the application
-    /// registers later stop before the node, while the publisher still runs. In a web application call
-    /// <see cref="UseBTDBNode"/> after building it.
+    /// deployment settings (<c>DataDirectory</c>, <c>BlobSpoolDirectory</c>, <c>FlushToDisk</c>,
+    /// <c>DataEventLogRetention</c>, <c>ActionWorkerCpu</c>, <c>ActionRunWorker</c>, <c>DeletionDelay</c>,
+    /// <c>LeaseDuration</c>, <c>PeerPort</c>, <c>EnablePoisonEventSkipping</c>, <c>DataProtection</c> and
+    /// <c>Cluster</c>) are bound from it without reflection. Module initializers of
+    /// <see cref="BTDBNodeOptions.DomainAssemblies"/>, <see cref="BTDBNodeOptions.Upgrade"/> and
+    /// <see cref="BTDBNodeOptions.Relations"/> are run before discovery. Generated event handlers (when
+    /// <see cref="BTDBNodeOptions.Handlers"/> is null) and generated backend action handlers (unless the application
+    /// registered its own <see cref="BackendActions.BackendActions"/> before) are registered as singletons using their
+    /// source-generated DI factories, unless already registered in the container. <see cref="TimeProvider"/> defaults
+    /// to <see cref="TimeProvider.System"/>. Hosted services the application registers later stop before the node,
+    /// while the publisher still runs. In a web application call <see cref="UseBTDBNode"/> after building it.
     /// </summary>
     public static TBuilder AddBTDBNode<TBuilder>(this TBuilder builder, BTDBNodeOptions options,
         IConfiguration? configuration = null)
@@ -63,24 +129,11 @@ public static class BTDBNodeHosting
         ArgumentNullException.ThrowIfNull(builder);
         ArgumentNullException.ThrowIfNull(options);
         ArgumentException.ThrowIfNullOrWhiteSpace(options.ClusterId);
-        Assembly[]? domainAssemblies = null;
-        if (options.DomainAssemblies != null)
-        {
-            domainAssemblies = options.DomainAssemblies.ToArray();
-            foreach (var assembly in domainAssemblies) ArgumentNullException.ThrowIfNull(assembly);
-        }
-        Type[]? explicitRelations = null;
-        if (options.Relations != null)
-        {
-            explicitRelations = options.Relations.ToArray();
-            foreach (var type in explicitRelations) ArgumentNullException.ThrowIfNull(type);
-        }
-        string[]? relationNamespaces = null;
-        if (options.RelationNamespaces != null)
-        {
-            relationNamespaces = options.RelationNamespaces.ToArray();
-            foreach (var ns in relationNamespaces) ArgumentNullException.ThrowIfNull(ns);
-        }
+        ArgumentOutOfRangeException.ThrowIfZero(options.ApplicationGeneration);
+        var domainAssemblies = CopyNonNull(options.DomainAssemblies);
+        var explicitRelations = CopyNonNull(options.Relations);
+        var relationNamespaces = CopyNonNull(options.RelationNamespaces);
+        var handlerNamespaces = CopyNonNull(options.HandlerNamespaces);
         var services = builder.Services;
         if (services.Any(service => service.ServiceType == typeof(BTDBNode)))
             throw new InvalidOperationException("Register only one BTDB node per host.");
@@ -88,36 +141,62 @@ public static class BTDBNodeHosting
         var resolvedOptions = BindConfiguration(options, configuration);
         if (resolvedOptions.ActionWorkerCpu is <= 0)
             throw new ArgumentOutOfRangeException(nameof(options), "ActionWorkerCpu must be positive.");
-        var eventLogOptions = ResolveEventLogOptions(resolvedOptions);
+        if (resolvedOptions.DeletionDelay <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(options), "DeletionDelay must be positive.");
+        if (resolvedOptions.LeaseDuration <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(options), "LeaseDuration must be positive.");
+        if (resolvedOptions.PeerPort is <= 0 or > 65535)
+            throw new ArgumentOutOfRangeException(nameof(options), "PeerPort must be between 1 and 65535.");
+        var configuredTime = services.LastOrDefault(s => s.ServiceType == typeof(TimeProvider))?.ImplementationInstance as TimeProvider;
+        var eventLogOptions = ResolveEventLogOptions(resolvedOptions, configuredTime);
         var cluster = resolvedOptions.Cluster;
-        if (cluster != null && (string.IsNullOrWhiteSpace(cluster.NodeId) || string.IsNullOrWhiteSpace(cluster.PeerUrl) ||
-                                string.IsNullOrWhiteSpace(cluster.PeerKey)))
-            throw new InvalidOperationException("A cluster node needs Cluster:NodeId, Cluster:PeerUrl and Cluster:PeerKey.");
+        string? normalizedPeerUrl = null;
+        if (cluster != null)
+        {
+            if (string.IsNullOrWhiteSpace(cluster.NodeId) || string.IsNullOrWhiteSpace(cluster.PeerUrl) ||
+                string.IsNullOrWhiteSpace(cluster.PeerKey))
+                throw new InvalidOperationException("A cluster node needs Cluster:NodeId, Cluster:PeerUrl and Cluster:PeerKey.");
+            normalizedPeerUrl = NormalizePeerUrl(cluster.PeerUrl);
+        }
 
         InitializeDomainModules(domainAssemblies, resolvedOptions.Upgrade, explicitRelations);
 
         var contentRoot = builder.Environment.ContentRootPath;
         var dataDirectory = Path.GetFullPath(resolvedOptions.DataDirectory, contentRoot);
+        var spoolDirectory = resolvedOptions.BlobSpoolDirectory is { Length: > 0 } configuredSpool
+            ? Path.GetFullPath(configuredSpool, contentRoot)
+            : Path.Combine(dataDirectory, "tmp");
         var storage = NodeStorage.Create(resolvedOptions, contentRoot);
         var nodeId = cluster?.NodeId ?? SingleNode;
-        var endpoint = cluster?.PeerUrl ?? SingleNode;
-        nodeInfo = new(resolvedOptions.ClusterId, nodeId, cluster != null, cluster?.PeerUrl, dataDirectory);
+        var endpoint = normalizedPeerUrl ?? SingleNode;
+        nodeInfo = new(resolvedOptions.ClusterId, nodeId, cluster != null, normalizedPeerUrl, dataDirectory);
         var ownActions = !services.Any(service => service.ServiceType == typeof(BackendActions.BackendActions));
         var settings = new NodeSettings(resolvedOptions.ClusterId, nodeId, endpoint, cluster != null, resolvedOptions.ApplicationGeneration,
-            explicitRelations, relationNamespaces, resolvedOptions.Upgrade ?? NoUpgrade, resolvedOptions.Handlers,
-            Path.Combine(dataDirectory, "cache"), storage.Canonical,
+            explicitRelations, relationNamespaces, handlerNamespaces, resolvedOptions.HandlerFilter,
+            resolvedOptions.Upgrade ?? NoUpgrade, resolvedOptions.ConfigureObjectDB, resolvedOptions.TypeNameMapper,
+            resolvedOptions.EnablePoisonEventSkipping, resolvedOptions.ConfigureEventPublisher, eventLogOptions.MaxRecordSize, resolvedOptions.Handlers,
+            Path.Combine(dataDirectory, "cache"), storage.Canonical, storage.EnsureReadyAsync,
             resolvedOptions.FlushToDisk, resolvedOptions.Checkpoints, resolvedOptions.DeletionDelay,
-            resolvedOptions.ActionWorkerCpu, resolvedOptions.ConfigureActions, ownActions);
+            resolvedOptions.ActionWorkerCpu, resolvedOptions.ActionRunWorker, resolvedOptions.ConfigureActions, ownActions,
+            resolvedOptions.PeerPort);
 
         services.TryAddSingleton(TimeProvider.System);
         services.AddSingleton(nodeInfo);
+        services.AddSingleton<NodeHttpState>();
+        services.AddHostedService<BTDBNodeStartupGuard>(); // before BTDB's: verifies UseBTDBNode() first
         services.AddSingleton(storage.Leader);
         services.AddSingleton(storage.EventLog);
         services.AddSingleton(storage.EventMetadata);
         services.AddSingleton(storage);
-        services.TryAddSingleton(_ => NodeBlobStore.Create(storage));
+        services.TryAddSingleton(_ => NodeBlobStore.Create(storage, spoolDirectory, resolvedOptions.FlushToDisk));
         services.AddSingleton(settings);
-        services.AddSingleton(_ => new BTDBPeerHttp(cluster?.PeerKey));
+        services.AddSingleton(sp =>
+        {
+            var node = sp.GetRequiredService<BTDBNode>();
+            return new BTDBPeerHttp(cluster?.PeerKey,
+                id => node.TryGetPeerUrl(id, out var url) ? url : null,
+                resolvedOptions.ConfigurePeerHttpHandler);
+        });
         // The node owns (and disposes) its canonical storage.
         services.AddSingleton(sp => new BTDBNode(settings, sp, sp.GetRequiredService<ReplicationStatus>(),
             sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<ILogger<BTDBNode>>(),
@@ -126,9 +205,10 @@ public static class BTDBNodeHosting
         services.AddSingleton<IEventPublisher>(sp => sp.GetRequiredService<BTDBNode>());
         services.AddMetrics();
         services.AddSingleton<NodeMetrics>();
-        services.ConfigureHttpJsonOptions(json => json.SerializerOptions.TypeInfoResolverChain.Add(BTDBNodeJsonContext.Default));
+        services.ConfigureHttpJsonOptions(json => json.SerializerOptions.TypeInfoResolverChain.Insert(0, BTDBNodeJsonContext.Default));
         var replication = new ReplicationNodeOptions(resolvedOptions.ClusterId, endpoint, TimeSpan.FromMilliseconds(100),
-            TimeSpan.FromMilliseconds(250), TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(1), resolvedOptions.ApplicationGeneration);
+            TimeSpan.FromMilliseconds(250), TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(1), resolvedOptions.ApplicationGeneration,
+            ProgressTimeouts: resolvedOptions.ProgressTimeouts);
         if (cluster == null)
         {
             services.AddBTDBReplicationSingleNode(replication, 1000, TimeSpan.FromMilliseconds(250));
@@ -137,7 +217,7 @@ public static class BTDBNodeHosting
         else
         {
             services.AddBTDBReplication(replication, 1000, TimeSpan.FromMilliseconds(250));
-            services.AddBTDBEventLog(cluster.PeerUrl, cluster.PeerKey, eventLogOptions);
+            services.AddBTDBEventLog(normalizedPeerUrl!, cluster.PeerKey, eventLogOptions);
         }
         services.AddHostedService(sp => sp.GetRequiredService<BTDBNode>()); // after BTDB's: stops first
         services.AddHealthChecks().AddCheck<BTDBNodeHealthCheck>("btdb-node", tags: ["ready"]);
@@ -145,21 +225,61 @@ public static class BTDBNodeHosting
         if (ownActions)
         {
             foreach (var action in GeneratedActions.All)
-                if (action.CreateFromServices is { } factory)
+                if (action.CreateFromServices is { } factory &&
+                    MatchesHandlerFilter(action.HandlerType, handlerNamespaces, resolvedOptions.HandlerFilter))
                     services.TryAddSingleton(action.HandlerType, factory);
             services.AddSingleton(_ => new BackendActions.BackendActions());
         }
         if (resolvedOptions.Handlers == null)
         {
             foreach (var handler in GeneratedEventHandlers.All)
-                if (handler.CreateFromServices is { } factory)
+                if (handler.CreateFromServices is { } factory &&
+                    MatchesHandlerFilter(handler.HandlerType, handlerNamespaces, resolvedOptions.HandlerFilter))
                     services.TryAddSingleton(handler.HandlerType, factory);
         }
-        services.AddHostedService<NodeActionsService>(); // after the node: stops first, while the publisher still runs
+        services.AddSingleton<NodeActionsService>();
+        services.AddHostedService(sp => sp.GetRequiredService<NodeActionsService>()); // after the node: stops first, while the publisher still runs
         services.AddSingleton<NodeStorageReport>();
         if (resolvedOptions.DataProtection)
             storage.PersistKeys(services.AddDataProtection().SetApplicationName(resolvedOptions.ClusterId));
         return builder;
+    }
+
+    static T[]? CopyNonNull<T>(IReadOnlyList<T>? items) where T : class
+    {
+        if (items == null) return null;
+        var copy = items.ToArray();
+        foreach (var item in copy) ArgumentNullException.ThrowIfNull(item);
+        return copy;
+    }
+
+    internal static bool MatchesHandlerFilter(Type handlerType, string[]? namespaces, Func<Type, bool>? filter)
+    {
+        if (namespaces != null)
+        {
+            var typeNs = handlerType.Namespace;
+            var matched = false;
+            if (typeNs != null)
+                foreach (var ns in namespaces)
+                    if (string.Equals(typeNs, ns, StringComparison.Ordinal) ||
+                        (typeNs.Length > ns.Length && typeNs.StartsWith(ns, StringComparison.Ordinal) && typeNs[ns.Length] == '.'))
+                    {
+                        matched = true;
+                        break;
+                    }
+            if (!matched) return false;
+        }
+        return filter?.Invoke(handlerType) ?? true;
+    }
+
+    internal static string NormalizePeerUrl(string peerUrl)
+    {
+        if (!Uri.TryCreate(peerUrl, UriKind.Absolute, out var uri) ||
+            (uri.Scheme != "https" && uri.Scheme != "http") ||
+            uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0 || uri.AbsolutePath != "/")
+            throw new ArgumentException("Cluster:PeerUrl must be an HTTP or HTTPS origin (scheme, host and optional port).",
+                nameof(peerUrl));
+        return peerUrl.TrimEnd('/');
     }
 
     internal static BTDBNodeOptions BindConfiguration(BTDBNodeOptions options, IConfiguration? configuration)
@@ -168,34 +288,101 @@ public static class BTDBNodeHosting
         var dataDirectory = configuration["DataDirectory"] is { Length: > 0 } configuredDirectory
             ? configuredDirectory
             : options.DataDirectory;
-        var flushToDisk = configuration.GetValue<bool?>("FlushToDisk") ?? options.FlushToDisk;
-        var cluster = options.Cluster ?? configuration.GetSection("Cluster").Get<NodeClusterOptions>();
+        var blobSpoolDirectory = configuration["BlobSpoolDirectory"] is { Length: > 0 } configuredSpool
+            ? configuredSpool
+            : options.BlobSpoolDirectory;
+        var flushToDisk = ParseOptionalBool(configuration["FlushToDisk"], "FlushToDisk") ?? options.FlushToDisk;
+        var dataProtection = ParseOptionalBool(configuration["DataProtection"], "DataProtection") ?? options.DataProtection;
+        var enablePoison = ParseOptionalBool(configuration["EnablePoisonEventSkipping"], "EnablePoisonEventSkipping")
+            ?? options.EnablePoisonEventSkipping;
+        var cluster = BindCluster(options.Cluster, configuration.GetSection("Cluster"));
         var retentionSection = configuration.GetSection("DataEventLogRetention");
         var dataEventLogRetention = retentionSection.Value != null
-            ? (retentionSection.Value.Length == 0 ? null : configuration.GetValue<TimeSpan?>("DataEventLogRetention"))
+            ? (retentionSection.Value.Length == 0 ? null : ParseOptionalTimeSpan(retentionSection.Value, "DataEventLogRetention"))
             : options.DataEventLogRetention;
-        var actionWorkerCpu = configuration.GetValue<int?>("ActionWorkerCpu") ?? options.ActionWorkerCpu;
-        return new()
+        var actionWorkerCpu = ParseOptionalInt(configuration["ActionWorkerCpu"], "ActionWorkerCpu") ?? options.ActionWorkerCpu;
+        var actionRunWorker = ParseOptionalBool(configuration["ActionRunWorker"], "ActionRunWorker") ?? options.ActionRunWorker;
+        var deletionDelay = ParseOptionalTimeSpan(configuration["DeletionDelay"], "DeletionDelay") ?? options.DeletionDelay;
+        var leaseDuration = ParseOptionalTimeSpan(configuration["LeaseDuration"], "LeaseDuration") ?? options.LeaseDuration;
+        var peerPort = ParseOptionalInt(configuration["PeerPort"], "PeerPort") ?? options.PeerPort;
+        return options with
         {
-            ClusterId = options.ClusterId,
-            ApplicationGeneration = options.ApplicationGeneration,
-            DomainAssemblies = options.DomainAssemblies,
-            Relations = options.Relations,
-            RelationNamespaces = options.RelationNamespaces,
-            Handlers = options.Handlers,
-            Upgrade = options.Upgrade,
             DataDirectory = dataDirectory,
+            BlobSpoolDirectory = blobSpoolDirectory,
             Cluster = cluster,
             FlushToDisk = flushToDisk,
             DataEventLogRetention = dataEventLogRetention,
-            EventLog = options.EventLog,
             ActionWorkerCpu = actionWorkerCpu,
-            ConfigureActions = options.ConfigureActions,
-            Checkpoints = options.Checkpoints,
-            DeletionDelay = options.DeletionDelay,
-            DataProtection = options.DataProtection,
-            AzureCredential = options.AzureCredential
+            ActionRunWorker = actionRunWorker,
+            DeletionDelay = deletionDelay,
+            LeaseDuration = leaseDuration,
+            PeerPort = peerPort,
+            EnablePoisonEventSkipping = enablePoison,
+            DataProtection = dataProtection
         };
+    }
+
+    static NodeClusterOptions? BindCluster(NodeClusterOptions? existing, IConfigurationSection section)
+    {
+        var nodeId = NonEmpty(section["NodeId"]);
+        var peerUrl = NonEmpty(section["PeerUrl"]);
+        var peerKey = NonEmpty(section["PeerKey"]);
+        var sharedDirectory = NonEmpty(section["SharedDirectory"]);
+        var azure = BindAzure(existing?.Azure, section.GetSection("Azure"));
+        if (existing == null && nodeId == null && peerUrl == null && peerKey == null && sharedDirectory == null &&
+            azure == null)
+            return null;
+        return new()
+        {
+            NodeId = nodeId ?? existing?.NodeId ?? "",
+            PeerUrl = peerUrl ?? existing?.PeerUrl ?? "",
+            PeerKey = peerKey ?? existing?.PeerKey ?? "",
+            SharedDirectory = sharedDirectory ?? existing?.SharedDirectory,
+            Azure = azure
+        };
+    }
+
+    static NodeAzureOptions? BindAzure(NodeAzureOptions? existing, IConfigurationSection section)
+    {
+        var connectionString = NonEmpty(section["ConnectionString"]);
+        var serviceUri = NonEmpty(section["ServiceUri"]);
+        var container = NonEmpty(section["Container"]);
+        var keyVaultKey = NonEmpty(section["KeyVaultKey"]);
+        var createIfNotExists = ParseOptionalBool(section["CreateContainerIfNotExists"], "Cluster:Azure:CreateContainerIfNotExists");
+        var hasConfigValues = connectionString != null || serviceUri != null || container != null ||
+                              keyVaultKey != null || createIfNotExists != null;
+        if (existing == null && !hasConfigValues) return null;
+        return new()
+        {
+            ConnectionString = connectionString ?? existing?.ConnectionString ?? "",
+            ServiceUri = serviceUri ?? existing?.ServiceUri ?? "",
+            Container = container ?? existing?.Container ?? "",
+            KeyVaultKey = keyVaultKey ?? existing?.KeyVaultKey ?? "",
+            CreateContainerIfNotExists = createIfNotExists ?? existing?.CreateContainerIfNotExists ?? true
+        };
+    }
+
+    static string? NonEmpty(string? value) => string.IsNullOrWhiteSpace(value) ? null : value;
+
+    static bool? ParseOptionalBool(string? value, string key)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        if (bool.TryParse(value, out var parsed)) return parsed;
+        throw new FormatException($"Configuration value '{key}' ('{value}') is not a valid boolean.");
+    }
+
+    static int? ParseOptionalInt(string? value, string key)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)) return parsed;
+        throw new FormatException($"Configuration value '{key}' ('{value}') is not a valid integer.");
+    }
+
+    static TimeSpan? ParseOptionalTimeSpan(string? value, string key)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        if (TimeSpan.TryParse(value, CultureInfo.InvariantCulture, out var parsed)) return parsed;
+        throw new FormatException($"Configuration value '{key}' ('{value}') is not a valid TimeSpan.");
     }
 
     static void InitializeDomainModules(Assembly[]? domainAssemblies, Action<BTDB.ODBLayer.IObjectDBTransaction, ulong>? upgrade,
@@ -211,12 +398,14 @@ public static class BTDBNodeHosting
                 RuntimeHelpers.RunModuleConstructor(type.Module.ModuleHandle);
     }
 
-    internal static EventLogOptions ResolveEventLogOptions(BTDBNodeOptions options)
+    internal static EventLogOptions ResolveEventLogOptions(BTDBNodeOptions options, TimeProvider? configuredTime = null)
     {
         if (options.DataEventLogRetention is { } retention && retention <= TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(options.DataEventLogRetention),
                 "DataEventLogRetention must be positive, or null to keep forever.");
         var baseOptions = options.EventLog ?? new EventLogOptions();
+        if (configuredTime != null && ReferenceEquals(baseOptions.TimeProvider, TimeProvider.System))
+            baseOptions = baseOptions with { TimeProvider = configuredTime };
         if (options.DataEventLogRetention is not { } maxAge)
             return baseOptions;
         var dataRetention = new EventLogRetention(MaxAge: maxAge);
@@ -234,13 +423,18 @@ public static class BTDBNodeHosting
     /// <list type="bullet">
     /// <item>In a cluster, maps the peer routes under <see cref="PeerRoutePrefix"/>, answers <c>404 Not Found</c> to
     /// any request for them or for the application's <paramref name="peerOnlyPrefixes"/> that came through a reverse
-    /// proxy (recognised by <c>X-Forwarded-For</c>), and answers <c>401 Unauthorized</c> to any request for
+    /// proxy (recognised by <c>X-Forwarded-For</c> or RFC 7239 <c>Forwarded</c>) or on the wrong port when
+    /// <see cref="BTDBNodeOptions.PeerPort"/> is configured, and answers <c>401 Unauthorized</c> to any request for
     /// <paramref name="peerOnlyPrefixes"/> without a valid <c>Authorization: Bearer &lt;PeerKey&gt;</c> header. Outside
     /// cluster mode, requests for <paramref name="peerOnlyPrefixes"/> always answer <c>404 Not Found</c>. Call it before
     /// <c>UseForwardedHeaders</c>, which consumes <c>X-Forwarded-For</c>.</item>
-    /// <item>Answers <c>503 Service Unavailable</c> to every other request while <see cref="BTDBNode.IsReady"/> is false,
-    /// so a reverse proxy configured to retry on 503 immediately forwards the request to a ready node. Peer routes,
-    /// health checks and endpoints marked with <see cref="AllowWhenNotReady{TBuilder}"/> stay reachable.</item>
+    /// <item>Answers <c>503 Service Unavailable</c> (with <c>Cache-Control: no-store</c> and <c>Retry-After: 1</c>) to
+    /// every other request while <see cref="BTDBNode.IsReady"/> is false, so a reverse proxy configured to retry on 503
+    /// immediately forwards the request to a ready node. Peer routes, health checks and endpoints marked with
+    /// <see cref="AllowWhenNotReady{TBuilder}"/> stay reachable.</item>
+    /// <item>Opens an ambient BTDB query scope automatically for any endpoint marked with
+    /// <see cref="WithBTDBQuery{TBuilder}"/> or <see cref="BTDBQueryAttribute"/> (working for Minimal APIs, MVC
+    /// Controllers, Razor Pages, SignalR hubs and gRPC services).</item>
     /// </list>
     /// </summary>
     public static WebApplication UseBTDBNode(this WebApplication app, params ReadOnlySpan<string> peerOnlyPrefixes)
@@ -249,6 +443,9 @@ public static class BTDBNodeHosting
         var settings = app.Services.GetRequiredService<NodeSettings>();
         var node = app.Services.GetRequiredService<BTDBNode>();
         var peerHttp = app.Services.GetRequiredService<BTDBPeerHttp>();
+        var httpState = app.Services.GetRequiredService<NodeHttpState>();
+        var logger = app.Services.GetRequiredService<ILogger<BTDBNode>>();
+        httpState.MiddlewareConfigured = true;
         var appPeerPrefixes = new PathString[peerOnlyPrefixes.Length];
         for (var i = 0; i < peerOnlyPrefixes.Length; i++)
         {
@@ -267,7 +464,8 @@ public static class BTDBNodeHosting
                 var isAppPeer = !isBtdbPeer && MatchesAny(path, appPeerPrefixes);
                 if (isBtdbPeer || isAppPeer)
                 {
-                    if (http.Request.Headers.ContainsKey("X-Forwarded-For"))
+                    if (IsProxiedPeerRequest(http) ||
+                        settings.PeerPort is { } peerPort && http.Connection.LocalPort != peerPort)
                     {
                         http.Response.StatusCode = StatusCodes.Status404NotFound;
                         return Task.CompletedTask;
@@ -297,16 +495,58 @@ public static class BTDBNodeHosting
         }
 
         PathString[] readyExemptPrefixes = settings.IsCluster ? [btdbPeerPrefix, .. appPeerPrefixes] : [];
-        app.Use((http, next) =>
+        app.Use(async (http, next) =>
         {
-            if (!node.IsReady && !IsAllowedWhenNotReady(http, readyExemptPrefixes))
+            var hasRouting = http.Features.Get<IEndpointFeature>() != null;
+            if (!node.IsReady)
             {
-                http.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
-                return Task.CompletedTask;
+                if (!hasRouting && httpState.TryMarkMissingRoutingWarned())
+                    logger.LogWarning(
+                        "app.UseRouting() appears to run after app.UseBTDBNode(); avoid explicit app.UseRouting() after UseBTDBNode() (or call UseBTDBQuery() after UseRouting()) so AllowWhenNotReady() and [BTDBQuery] metadata are visible.");
+                if (!IsAllowedWhenNotReady(http, readyExemptPrefixes, httpState))
+                {
+                    WriteNotReady(http);
+                    return;
+                }
             }
-            return next(http);
+            if (hasRouting && RequiresBTDBQuery(http))
+            {
+                await InvokeWithBTDBQueryAsync(http, next, node);
+                return;
+            }
+            await next(http);
         });
         return app;
+    }
+
+    /// <summary>Opens an ambient BTDB query scope for endpoints marked with <see cref="BTDBQueryAttribute"/> or
+    /// <see cref="WithBTDBQuery{TBuilder}"/>. Only needed when an application explicitly calls <c>app.UseRouting()</c>
+    /// after <see cref="UseBTDBNode"/>; standard <see cref="WebApplication"/> apps get this automatically from
+    /// <see cref="UseBTDBNode"/>.</summary>
+    public static IApplicationBuilder UseBTDBQuery(this IApplicationBuilder app)
+    {
+        ArgumentNullException.ThrowIfNull(app);
+        var node = app.ApplicationServices.GetRequiredService<BTDBNode>();
+        return app.Use(async (http, next) =>
+        {
+            if (RequiresBTDBQuery(http) && !Ambient.IsActive)
+            {
+                await InvokeWithBTDBQueryAsync(http, next, node);
+                return;
+            }
+            await next(http);
+        });
+    }
+
+    static async Task InvokeWithBTDBQueryAsync(HttpContext http, RequestDelegate next, BTDBNode node)
+    {
+        if (!node.TryStartQuery(out var scope))
+        {
+            WriteNotReady(http);
+            return;
+        }
+        using (scope)
+            await next(http);
     }
 
     /// <summary>Registers a startup initializer that runs after event replay and replication readiness, before
@@ -348,10 +588,45 @@ public static class BTDBNodeHosting
         ArgumentNullException.ThrowIfNull(endpoints);
         ArgumentException.ThrowIfNullOrWhiteSpace(prefix);
         var group = endpoints.MapGroup(prefix);
-        if (allowWhenNotReady) group.AllowWhenNotReady();
+        if (allowWhenNotReady)
+        {
+            group.AllowWhenNotReady();
+            endpoints.ServiceProvider.GetService<NodeHttpState>()?.AddExemptPath(prefix);
+        }
         group.MapGet("", (NodeStorageReport report, CancellationToken cancellation) => report.ReadAsync(cancellation));
         group.MapGet("/versions", (NodeStorageReport report, CancellationToken cancellation) => report.ReadVersionsAsync(cancellation));
         return group;
+    }
+
+    /// <summary>Maps <c>GET {pattern}</c> returning <see cref="NodeClusterStatusDto"/> (safe even while not ready).
+    /// Returns the endpoint builder so the application can attach authorization or filters.</summary>
+    public static RouteHandlerBuilder MapBTDBClusterStatusEndpoint(this IEndpointRouteBuilder endpoints,
+        string pattern = "/cluster", bool allowWhenNotReady = true)
+    {
+        ArgumentNullException.ThrowIfNull(endpoints);
+        ArgumentException.ThrowIfNullOrWhiteSpace(pattern);
+        var route = endpoints.MapGet(pattern, (BTDBNode node) => node.GetClusterStatus());
+        if (allowWhenNotReady)
+        {
+            route.AllowWhenNotReady();
+            endpoints.ServiceProvider.GetService<NodeHttpState>()?.AddExemptPath(pattern);
+        }
+        return route;
+    }
+
+    /// <summary>Maps <c>GET {pattern}</c> returning the backend actions coordinator's <see cref="ActionsOverview"/>
+    /// (answering <c>503 Service Unavailable</c> while the coordinator is unreachable). Returns the endpoint builder so
+    /// the application can attach administrator authorization or filters.</summary>
+    public static RouteHandlerBuilder MapBTDBActionsOverviewEndpoint(this IEndpointRouteBuilder endpoints,
+        string pattern = "/actions/overview")
+    {
+        ArgumentNullException.ThrowIfNull(endpoints);
+        ArgumentException.ThrowIfNullOrWhiteSpace(pattern);
+        return endpoints.MapGet(pattern, async (BTDBNode node, CancellationToken cancellation) =>
+        {
+            try { return Results.Ok(await node.GetActionsOverviewAsync(cancellation)); }
+            catch (IOException) { return Results.StatusCode(StatusCodes.Status503ServiceUnavailable); }
+        });
     }
 
     /// <summary>Maps the liveness and readiness probes. Liveness runs no checks so a restoring or catching-up node is
@@ -362,6 +637,9 @@ public static class BTDBNodeHosting
         where TBuilder : IEndpointRouteBuilder
     {
         ArgumentNullException.ThrowIfNull(endpoints);
+        var httpState = endpoints.ServiceProvider.GetService<NodeHttpState>();
+        httpState?.AddExemptPath(livePath);
+        httpState?.AddExemptPath(readyPath);
         endpoints.MapHealthChecks(livePath, new HealthCheckOptions { Predicate = _ => false }).AllowWhenNotReady();
         endpoints.MapHealthChecks(readyPath, new HealthCheckOptions { Predicate = check => check.Tags.Contains("ready") })
             .AllowWhenNotReady();
@@ -377,19 +655,75 @@ public static class BTDBNodeHosting
     }
 
     /// <summary>Opens a BTDB query scope for the endpoint's handler; answers <c>503 Service Unavailable</c> while
-    /// <see cref="BTDBNode.IsReady"/> is false.</summary>
+    /// <see cref="BTDBNode.IsReady"/> is false. Works for Minimal APIs, MVC Controllers, Razor Pages, SignalR hubs and
+    /// gRPC services when <see cref="UseBTDBNode"/> is registered (and also via an endpoint filter fallback for Minimal
+    /// APIs).</summary>
     public static TBuilder WithBTDBQuery<TBuilder>(this TBuilder builder)
+        where TBuilder : IEndpointConventionBuilder
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        builder.WithMetadata(new BTDBQueryMetadata());
+        return builder.AddEndpointFilter(async (context, next) =>
+        {
+            if (Ambient.IsActive) return await next(context);
+            var node = context.HttpContext.RequestServices.GetRequiredService<BTDBNode>();
+            if (!node.TryStartQuery(out var scope))
+            {
+                WriteNotReady(context.HttpContext);
+                return Results.Empty;
+            }
+            using (scope)
+                return await next(context);
+        });
+    }
+
+    /// <summary>Maps common BTDB event-publishing exceptions on Minimal API endpoints or route groups to HTTP status
+    /// codes: <see cref="ArgumentException"/> to <c>400 Bad Request</c>, <see cref="EventTooLargeException"/> to
+    /// <c>413 Payload Too Large</c>, and detached <see cref="TimeoutException"/> (wrapping
+    /// <see cref="EventConsumptionStoppedException"/>) to <c>503 Service Unavailable</c> with
+    /// <c>Cache-Control: no-store</c> and <c>Retry-After: 1</c>.</summary>
+    public static TBuilder WithBTDBExceptionMapping<TBuilder>(this TBuilder builder)
         where TBuilder : IEndpointConventionBuilder
     {
         ArgumentNullException.ThrowIfNull(builder);
         return builder.AddEndpointFilter(async (context, next) =>
         {
-            var node = context.HttpContext.RequestServices.GetRequiredService<BTDBNode>();
-            if (!node.TryStartQuery(out var scope))
-                return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
-            using (scope)
+            try
+            {
                 return await next(context);
+            }
+            catch (ArgumentException invalid)
+            {
+                return Results.BadRequest(invalid.Message);
+            }
+            catch (EventTooLargeException tooLarge)
+            {
+                return Results.Problem(tooLarge.Message, statusCode: StatusCodes.Status413PayloadTooLarge);
+            }
+            catch (TimeoutException detached) when (detached.InnerException is EventConsumptionStoppedException)
+            {
+                WriteNotReady(context.HttpContext);
+                return Results.Empty;
+            }
         });
+    }
+
+    static bool IsProxiedPeerRequest(HttpContext http) =>
+        http.Request.Headers.ContainsKey("X-Forwarded-For") ||
+        http.Request.Headers.ContainsKey("Forwarded");
+
+    static void WriteNotReady(HttpContext http)
+    {
+        http.Response.Headers.CacheControl = "no-store";
+        http.Response.Headers.RetryAfter = "1";
+        http.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+    }
+
+    static bool RequiresBTDBQuery(HttpContext http)
+    {
+        var endpoint = http.GetEndpoint();
+        return endpoint?.Metadata.GetMetadata<BTDBQueryMetadata>() != null ||
+               endpoint?.Metadata.GetMetadata<BTDBQueryAttribute>() != null;
     }
 
     static bool MatchesAny(PathString path, PathString[] prefixes)
@@ -400,11 +734,13 @@ public static class BTDBNodeHosting
         return false;
     }
 
-    static bool IsAllowedWhenNotReady(HttpContext http, PathString[] peerPrefixes)
+    static bool IsAllowedWhenNotReady(HttpContext http, PathString[] peerPrefixes, NodeHttpState httpState)
     {
         if (MatchesAny(http.Request.Path, peerPrefixes)) return true;
         var endpoint = http.GetEndpoint();
-        return endpoint?.Metadata.GetMetadata<AllowWhenNotReadyMetadata>() != null ||
-               endpoint?.DisplayName == "Health checks";
+        if (endpoint != null)
+            return endpoint.Metadata.GetMetadata<AllowWhenNotReadyMetadata>() != null ||
+                   endpoint.DisplayName == "Health checks";
+        return httpState.MatchesExemptPath(http.Request.Path);
     }
 }

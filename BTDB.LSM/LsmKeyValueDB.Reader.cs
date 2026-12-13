@@ -5,7 +5,6 @@ using System.Threading;
 using System.Threading.Tasks;
 using BTDB.KVDBLayer;
 using BTDB.LSM.Engine;
-using BTDB.LSM.Format;
 
 namespace BTDB.LSM;
 

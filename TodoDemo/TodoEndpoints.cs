@@ -27,11 +27,7 @@ public static class TodoEndpoints
 
         var todos = api.MapGroup("/todos")
             .WithBTDBQuery()
-            .AddEndpointFilter(async (context, next) =>
-            {
-                try { return await next(context); }
-                catch (ArgumentException invalid) { return TypedResults.BadRequest(invalid.Message); }
-            });
+            .WithBTDBExceptionMapping();
         todos.MapGet("", List);
         todos.MapPost("", AddAsync);
         todos.MapPatch("/{id}", ChangeAsync);
@@ -40,7 +36,7 @@ public static class TodoEndpoints
 
         api.MapGet("/node", GetNode).AllowWhenNotReady();
         api.MapGet("/events", (BTDBNode node, CancellationToken cancellation) =>
-            TypedResults.ServerSentEvents(ChangesAsync(node.Publisher!, cancellation)));
+            TypedResults.ServerSentEvents(ChangesAsync(node, cancellation)));
         // A real application lets only its admins read these.
         api.MapBTDBStorageEndpoints();
     }
@@ -89,34 +85,10 @@ public static class TodoEndpoints
 
     /// <summary>"changed" after every batch consumed on this node, "ping" when nothing did for 20 s, so proxies keep
     /// the stream open.</summary>
-    static async IAsyncEnumerable<SseItem<ulong>> ChangesAsync(EventPublisher publisher,
+    static async IAsyncEnumerable<SseItem<ulong>> ChangesAsync(BTDBNode node,
         [EnumeratorCancellation] CancellationToken cancellation)
     {
-        var seen = publisher.LastAppliedEventId;
-        yield return new(seen, "changed");
-        while (!cancellation.IsCancellationRequested)
-        {
-            bool changed;
-            using (var ping = CancellationTokenSource.CreateLinkedTokenSource(cancellation))
-            {
-                ping.CancelAfter(TimeSpan.FromSeconds(20));
-                try
-                {
-                    await publisher.WaitForAppliedAsync(seen + 1, ping.Token);
-                    changed = true;
-                }
-                catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
-                {
-                    changed = false;
-                }
-                catch (Exception error) when (cancellation.IsCancellationRequested || publisher.Completion.IsCompleted ||
-                                              error.InnerException is EventConsumptionStoppedException)
-                {
-                    yield break;
-                }
-            }
-            if (changed) seen = publisher.LastAppliedEventId;
-            yield return new(seen, changed ? "changed" : "ping");
-        }
+        await foreach (var change in node.WatchChangesAsync(TimeSpan.FromSeconds(20), cancellation))
+            yield return new(change.EventId, change.IsHeartbeat ? "ping" : "changed");
     }
 }

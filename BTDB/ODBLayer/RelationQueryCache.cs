@@ -633,8 +633,6 @@ sealed class RelationQueryExecution
     /// Something this execution built could not be cached, so what depends on it is not cached either.
     bool _uncached;
 
-    internal bool IsCached => _template != null && !_uncached;
-
     public Dictionary<Expression, int> RootIndexes
     {
         get

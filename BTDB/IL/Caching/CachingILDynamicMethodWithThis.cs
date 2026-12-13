@@ -37,7 +37,7 @@ class CachingILDynamicMethodWithThis : IILDynamicMethodWithThis
     {
         lock (_cachingILBuilder.Lock)
         {
-            var item = new CacheItem(_name, _delegate, _thisType, _ilGen, InitLocals);
+            var item = new CacheItem(_delegate, _thisType, _ilGen, InitLocals);
             item = (CacheItem)_cachingILBuilder.FindInCache(item);
             if (item.Object == null)
             {
@@ -55,16 +55,14 @@ class CachingILDynamicMethodWithThis : IILDynamicMethodWithThis
 
     internal class CacheItem
     {
-        readonly string _name;
         readonly Type _delegate;
         readonly Type _thisType;
         readonly CachingILGen _ilGen;
         readonly bool _initLocals;
         internal Func<object, object>? Object;
 
-        public CacheItem(string name, Type @delegate, Type thisType, CachingILGen ilGen, bool initLocals)
+        public CacheItem(Type @delegate, Type thisType, CachingILGen ilGen, bool initLocals)
         {
-            _name = name;
             _delegate = @delegate;
             _thisType = thisType;
             _ilGen = ilGen;

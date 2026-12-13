@@ -30,15 +30,7 @@ abstract class QueryNode
     public Type Type { get; }
 }
 
-class QueryByIdQueryNode : QueryNode
-{
-    public QueryByIdQueryNode(uint relationId, Type type) : base(type)
-    {
-        RelationId = relationId;
-    }
-
-    public uint RelationId { get; }
-}
+class QueryByIdQueryNode(Type type) : QueryNode(type);
 
 class WhereQueryNode : QueryNode
 {
@@ -274,7 +266,7 @@ class RelationQuery<T> : IOrderedQueryable<T>, IQueryProvider, IRelationQueryCha
         _transaction = transaction;
         _relationInfo = relationInfo;
         _loaderInfo = loaderInfo;
-        _queryNode = new(relationInfo.Id, typeof(T));
+        _queryNode = new(typeof(T));
         _expression = Expression.Constant(this);
     }
 
@@ -1357,7 +1349,7 @@ static class RelationQueryAstBuilder
                 throw Unsupported(expression);
             // Only the default equality of the element type is supported, which a HashSet may override.
             if (source.GetType().IsGenericType && source.GetType().GetGenericTypeDefinition() == typeof(HashSet<>) &&
-                !RelationQueryTypes.HasDefaultComparer(source, storage))
+                !RelationQueryTypes.HasDefaultComparer(source))
                 throw Unsupported(expression);
             return new InSetQueryNode(operand, RelationQueryTypes.CreateSet(storage, items));
         }
@@ -1628,7 +1620,7 @@ static class RelationQueryTypes
         }
     }
 
-    public static bool HasDefaultComparer(object set, Type storage)
+    public static bool HasDefaultComparer(object set)
     {
         return set switch
         {
@@ -1719,8 +1711,6 @@ sealed class RelationQueryPlan
 
     /// Computes Projection, indexed by value version.
     public RelationQueryProgram?[]? ProjectionValuePrograms { get; internal set; }
-
-    public bool ProjectionCanThrow { get; internal set; }
 
     /// Projection is computed by the scanning programs of each matching row.
     public bool ProjectionIsEager { get; internal set; }
@@ -1994,7 +1984,6 @@ sealed class RelationQueryCompiler
         for (var i = 0; i < results.Length; i++) results[i] = AddSelector(projection[i]);
         var primaryKeyFields = _primaryKeyFields.ToArray();
         plan.Projection = results;
-        plan.ProjectionCanThrow = _selectors.Exists(s => CanThrow(s.Node));
         if (_selectors.TrueForAll(s => UsesOnlyFields(s.Node, primaryKeyFields)))
         {
             plan.ProjectionKeyProgram = BuildProgram([], null, _relationInfo.Prefix.Length, 0, _selectors,

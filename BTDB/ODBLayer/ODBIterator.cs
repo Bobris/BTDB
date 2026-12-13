@@ -15,8 +15,6 @@ using BTDB.StreamLayer;
 
 namespace BTDB.ODBLayer;
 
-delegate void SkipperFun(ref MemReader reader);
-
 delegate object? LoaderFun(ref MemReader reader);
 
 public class ODBIterator

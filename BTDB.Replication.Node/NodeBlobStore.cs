@@ -14,6 +14,9 @@ public interface INodeBlobStore
 {
     Task<bool> ExistsAsync(string sha256, CancellationToken cancellation = default);
 
+    /// <summary>Returns the stored blob's byte length, or null when it does not exist.</summary>
+    Task<long?> GetLengthAsync(string sha256, CancellationToken cancellation = default);
+
     /// <summary>Opens the blob for reading, or null when it does not exist.</summary>
     Task<Stream?> OpenReadAsync(string sha256, CancellationToken cancellation = default);
 
@@ -28,6 +31,13 @@ public interface INodeBlobStore
     /// it.</summary>
     /// <exception cref="InvalidDataException">Content exceeded <paramref name="maxBytes"/>.</exception>
     Task<(string Sha256, long Size)> PutAsync(Stream content, long maxBytes, CancellationToken cancellation = default);
+
+    /// <summary>Hashes <paramref name="content"/> in memory with SHA-256 and stores it without creating a spool file.</summary>
+    Task<(string Sha256, long Size)> PutAsync(ReadOnlyMemory<byte> content, CancellationToken cancellation = default);
+
+    /// <summary>Deletes the blob if it exists (for example for data erasure or garbage collection). Returns true when a
+    /// blob was deleted.</summary>
+    Task<bool> DeleteAsync(string sha256, CancellationToken cancellation = default);
 }
 
 /// <summary>Validation and streaming SHA-256 spooling helpers for <see cref="INodeBlobStore"/>.</summary>
@@ -45,12 +55,21 @@ public static class BlobHash
     /// <summary>Copies a stream to a temporary file while computing lowercase hex SHA-256, at most
     /// <paramref name="maxBytes"/> bytes.</summary>
     /// <exception cref="InvalidDataException">Content exceeded <paramref name="maxBytes"/>.</exception>
+    public static Task<(string File, string Sha256, long Size)> SpoolAsync(Stream content, long maxBytes,
+        CancellationToken cancellation = default) =>
+        SpoolAsync(content, maxBytes, null, cancellation);
+
+    /// <summary>Copies a stream to a temporary file in <paramref name="spoolDirectory"/> (or the system temp directory
+    /// when null) while computing lowercase hex SHA-256, at most <paramref name="maxBytes"/> bytes.</summary>
+    /// <exception cref="InvalidDataException">Content exceeded <paramref name="maxBytes"/>.</exception>
     public static async Task<(string File, string Sha256, long Size)> SpoolAsync(Stream content, long maxBytes,
-        CancellationToken cancellation = default)
+        string? spoolDirectory, CancellationToken cancellation = default)
     {
         ArgumentNullException.ThrowIfNull(content);
         ArgumentOutOfRangeException.ThrowIfNegative(maxBytes);
-        var file = Path.Combine(Path.GetTempPath(), "btdb-blob-" + Guid.NewGuid().ToString("N"));
+        var dir = string.IsNullOrWhiteSpace(spoolDirectory) ? Path.GetTempPath() : spoolDirectory;
+        Directory.CreateDirectory(dir);
+        var file = Path.Combine(dir, "btdb-blob-" + Guid.NewGuid().ToString("N"));
         var buffer = ArrayPool<byte>.Shared.Rent(81920);
         try
         {
@@ -83,17 +102,17 @@ public static class BlobHash
 
 internal static class NodeBlobStore
 {
-    internal static INodeBlobStore Create(NodeStorage storage) =>
+    internal static INodeBlobStore Create(NodeStorage storage, string? spoolDirectory = null, bool flushToDisk = true) =>
         storage.Container is { } container
-            ? new AzureNodeBlobStore(container)
+            ? new AzureNodeBlobStore(container, spoolDirectory)
             : storage.Directory is { } directory
-                ? new FileNodeBlobStore(Path.Combine(directory, NodeStorage.BlobsPrefix.TrimEnd('/')))
+                ? new FileNodeBlobStore(Path.Combine(directory, NodeStorage.BlobsPrefix.TrimEnd('/')), spoolDirectory, flushToDisk)
                 : throw new InvalidOperationException("NodeStorage has neither a Container nor a Directory.");
 
     internal static async Task<(string Sha256, long Size)> PutFromStreamAsync(INodeBlobStore store, Stream content,
-        long maxBytes, CancellationToken cancellation)
+        long maxBytes, string? spoolDirectory, CancellationToken cancellation)
     {
-        var (file, sha256, size) = await BlobHash.SpoolAsync(content, maxBytes, cancellation).ConfigureAwait(false);
+        var (file, sha256, size) = await BlobHash.SpoolAsync(content, maxBytes, spoolDirectory, cancellation).ConfigureAwait(false);
         try
         {
             await store.PutVerifiedFileAsync(sha256, file, cancellation).ConfigureAwait(false);
@@ -113,12 +132,26 @@ internal static class NodeBlobStore
     }
 }
 
-sealed class FileNodeBlobStore(string directory) : INodeBlobStore
+sealed class FileNodeBlobStore(string directory, string? spoolDirectory, bool flushToDisk) : INodeBlobStore
 {
     string PathOf(string sha256) => Path.Combine(directory, sha256[..2], sha256);
 
     public Task<bool> ExistsAsync(string sha256, CancellationToken cancellation = default) =>
         Task.FromResult(BlobHash.IsValid(sha256) && File.Exists(PathOf(sha256)));
+
+    public Task<long?> GetLengthAsync(string sha256, CancellationToken cancellation = default)
+    {
+        if (!BlobHash.IsValid(sha256)) return Task.FromResult<long?>(null);
+        try
+        {
+            var info = new FileInfo(PathOf(sha256));
+            return Task.FromResult<long?>(info.Exists ? info.Length : null);
+        }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return Task.FromResult<long?>(null);
+        }
+    }
 
     public Task<Stream?> OpenReadAsync(string sha256, CancellationToken cancellation = default)
     {
@@ -142,14 +175,14 @@ sealed class FileNodeBlobStore(string directory) : INodeBlobStore
             File.Delete(verifiedFile);
             return Task.CompletedTask;
         }
-        var parent = Path.GetDirectoryName(target)!;
-        Directory.CreateDirectory(parent);
-        var staged = Path.Combine(parent, sha256 + "." + Guid.NewGuid().ToString("N") + ".tmp");
+        var staged = CreateStagedPath(target, sha256);
         try
         {
             File.Move(verifiedFile, staged);
-            try { File.Move(staged, target, overwrite: false); }
-            catch (IOException) when (File.Exists(target)) { File.Delete(staged); }
+            if (flushToDisk)
+                using (var fs = new FileStream(staged, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                    fs.Flush(flushToDisk: true);
+            CommitStaged(staged, target);
         }
         catch
         {
@@ -161,15 +194,87 @@ sealed class FileNodeBlobStore(string directory) : INodeBlobStore
 
     public Task<(string Sha256, long Size)> PutAsync(Stream content, long maxBytes,
         CancellationToken cancellation = default) =>
-        NodeBlobStore.PutFromStreamAsync(this, content, maxBytes, cancellation);
+        NodeBlobStore.PutFromStreamAsync(this, content, maxBytes, spoolDirectory, cancellation);
+
+    public async Task<(string Sha256, long Size)> PutAsync(ReadOnlyMemory<byte> content,
+        CancellationToken cancellation = default)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        var sha256 = Convert.ToHexStringLower(SHA256.HashData(content.Span));
+        var target = PathOf(sha256);
+        if (File.Exists(target)) return (sha256, content.Length);
+        var staged = CreateStagedPath(target, sha256);
+        try
+        {
+            await using (var output = new FileStream(staged, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920,
+                             useAsync: true))
+            {
+                await output.WriteAsync(content, cancellation).ConfigureAwait(false);
+                if (flushToDisk) output.Flush(flushToDisk: true);
+            }
+            CommitStaged(staged, target);
+        }
+        catch
+        {
+            if (File.Exists(staged)) File.Delete(staged);
+            throw;
+        }
+        return (sha256, content.Length);
+    }
+
+    static string CreateStagedPath(string target, string sha256)
+    {
+        var parent = Path.GetDirectoryName(target)!;
+        Directory.CreateDirectory(parent);
+        return Path.Combine(parent, sha256 + "." + Guid.NewGuid().ToString("N") + ".tmp");
+    }
+
+    static void CommitStaged(string staged, string target)
+    {
+        try { File.Move(staged, target, overwrite: false); }
+        catch (IOException) when (File.Exists(target)) { File.Delete(staged); }
+    }
+
+    public Task<bool> DeleteAsync(string sha256, CancellationToken cancellation = default)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        if (!BlobHash.IsValid(sha256)) return Task.FromResult(false);
+        var target = PathOf(sha256);
+        if (!File.Exists(target)) return Task.FromResult(false);
+        try
+        {
+            File.Delete(target);
+            return Task.FromResult(true);
+        }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return Task.FromResult(false);
+        }
+    }
 }
 
-sealed class AzureNodeBlobStore(BlobContainerClient container) : INodeBlobStore
+sealed class AzureNodeBlobStore(BlobContainerClient container, string? spoolDirectory) : INodeBlobStore
 {
+    static readonly BlobUploadOptions IfNoneMatchOptions = new()
+    {
+        Conditions = new BlobRequestConditions { IfNoneMatch = ETag.All }
+    };
+
     BlobClient Blob(string sha256) => container.GetBlobClient($"{NodeStorage.BlobsPrefix}{sha256[..2]}/{sha256}");
 
     public async Task<bool> ExistsAsync(string sha256, CancellationToken cancellation = default) =>
         BlobHash.IsValid(sha256) && await Blob(sha256).ExistsAsync(cancellation).ConfigureAwait(false);
+
+    public async Task<long?> GetLengthAsync(string sha256, CancellationToken cancellation = default)
+    {
+        if (!BlobHash.IsValid(sha256)) return null;
+        try
+        {
+            var properties = await Blob(sha256).GetPropertiesAsync(cancellationToken: cancellation).ConfigureAwait(false);
+            return properties.Value.ContentLength;
+        }
+        catch (RequestFailedException error) when (error.Status == 404) { return null; }
+    }
 
     public async Task<Stream?> OpenReadAsync(string sha256, CancellationToken cancellation = default)
     {
@@ -185,10 +290,7 @@ sealed class AzureNodeBlobStore(BlobContainerClient container) : INodeBlobStore
         {
             try
             {
-                await Blob(sha256).UploadAsync(stream, new BlobUploadOptions
-                {
-                    Conditions = new BlobRequestConditions { IfNoneMatch = ETag.All }
-                }, cancellation).ConfigureAwait(false);
+                await Blob(sha256).UploadAsync(stream, IfNoneMatchOptions, cancellation).ConfigureAwait(false);
             }
             catch (RequestFailedException error) when (error.Status is 409 or 412) { }
         }
@@ -197,5 +299,24 @@ sealed class AzureNodeBlobStore(BlobContainerClient container) : INodeBlobStore
 
     public Task<(string Sha256, long Size)> PutAsync(Stream content, long maxBytes,
         CancellationToken cancellation = default) =>
-        NodeBlobStore.PutFromStreamAsync(this, content, maxBytes, cancellation);
+        NodeBlobStore.PutFromStreamAsync(this, content, maxBytes, spoolDirectory, cancellation);
+
+    public async Task<(string Sha256, long Size)> PutAsync(ReadOnlyMemory<byte> content,
+        CancellationToken cancellation = default)
+    {
+        var sha256 = Convert.ToHexStringLower(SHA256.HashData(content.Span));
+        try
+        {
+            await Blob(sha256).UploadAsync(BinaryData.FromBytes(content), IfNoneMatchOptions, cancellation)
+                .ConfigureAwait(false);
+        }
+        catch (RequestFailedException error) when (error.Status is 409 or 412) { }
+        return (sha256, content.Length);
+    }
+
+    public async Task<bool> DeleteAsync(string sha256, CancellationToken cancellation = default)
+    {
+        if (!BlobHash.IsValid(sha256)) return false;
+        return (await Blob(sha256).DeleteIfExistsAsync(cancellationToken: cancellation).ConfigureAwait(false)).Value;
+    }
 }

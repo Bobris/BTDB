@@ -50,8 +50,12 @@ public sealed partial class BackendActions
             Suspended = suspended?.ToList() ?? new(),
             SuspendedTenants = suspendedTenants?.ToList() ?? new()
         };
-        if (!Ambient.IsQuery) Import(ev);
-        else await Ambient.PublishEventAsync(ev, cancellation).ConfigureAwait(false);
+        if (Ambient.IsActive && !Ambient.IsQuery)
+        {
+            Import(ev);
+            return;
+        }
+        await PublishExternalAsync(ev, cancellation).ConfigureAwait(false);
     }
 
     /// <summary>Imports actions in the current consume, keeping their IDs. They queue in their old relative order,

@@ -16,15 +16,6 @@ static class TreeNodeUtils
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static void AssertLittleEndian()
-    {
-        if (!BitConverter.IsLittleEndian)
-        {
-            throw new NotSupportedException("Only Little Endian platform supported");
-        }
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static unsafe void WriteInt32Aligned(IntPtr ptr, int value)
     {
         *(int*)ptr = value;

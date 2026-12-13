@@ -22,7 +22,7 @@ public sealed class AzureBlobFileCollection : IFileCollection, IAsyncDisposable
     readonly IBlobStorageBackend _blobStorageBackend;
     readonly string _localCacheDirectory;
     readonly bool _deleteLocalCacheDirectoryOnDispose;
-    readonly ConcurrentDictionary<uint, AzureBlobFile> _files;
+    readonly ConcurrentDictionary<uint, AzureBlobFile> _files = new();
     readonly IAzureBlobFileCollectionLogger? _logger;
 
     readonly Channel<RemoteOperation> _remoteOperations = Channel.CreateUnbounded<RemoteOperation>(
@@ -37,14 +37,13 @@ public sealed class AzureBlobFileCollection : IFileCollection, IAsyncDisposable
     bool _disposed;
 
     AzureBlobFileCollection(AzureBlobFileCollectionOptions options, string localCacheDirectory,
-        bool deleteLocalCacheDirectoryOnDispose, ConcurrentDictionary<uint, AzureBlobFile> files, int maxFileId)
+        bool deleteLocalCacheDirectoryOnDispose, IReadOnlyDictionary<uint, BlobFileInfo> remoteFiles)
     {
-        _blobStorageBackend = options.CreateBlobStorageBackend();
+        _blobStorageBackend = options.BlobStorageBackend!;
         _localCacheDirectory = localCacheDirectory;
         _deleteLocalCacheDirectoryOnDispose = deleteLocalCacheDirectoryOnDispose;
-        _files = files;
         _logger = options.Logger;
-        _maxFileId = maxFileId;
+        PopulateFiles(localCacheDirectory, remoteFiles);
         _transactionLogTimer = new(options.TransactionLogFlushPeriod, options.TimeProvider);
         _remoteWorkerTask = Task.Run(ProcessRemoteOperationsAsync);
         _transactionLogTimerTask = Task.Run(RunTransactionLogTimerAsync);
@@ -57,7 +56,7 @@ public sealed class AzureBlobFileCollection : IFileCollection, IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(options);
         options.Validate();
-        var blobStorageBackend = options.CreateBlobStorageBackend();
+        var blobStorageBackend = options.BlobStorageBackend!;
 
         var localCacheDirectory = options.LocalCacheDirectory;
         var deleteLocalCacheDirectoryOnDispose = options.DeleteLocalCacheDirectoryOnDispose;
@@ -71,15 +70,15 @@ public sealed class AzureBlobFileCollection : IFileCollection, IAsyncDisposable
         var localFiles = EnumerateLocalFiles(localCacheDirectory);
         var remoteFiles = await EnumerateRemoteFilesAsync(blobStorageBackend, cancellationToken);
         var filesToUpload = new HashSet<uint>();
-        var downloadFiles = new List<RemoteFileState>();
+        var downloadFiles = new List<BlobFileInfo>();
 
         foreach (var fileId in localFiles.Keys.Union(remoteFiles.Keys))
         {
-            var hasLocal = localFiles.TryGetValue(fileId, out var localFile);
+            var hasLocal = localFiles.TryGetValue(fileId, out var localLength);
             var hasRemote = remoteFiles.TryGetValue(fileId, out var remoteFile);
             if (!hasRemote)
             {
-                if (hasLocal && localFile.Length > 0)
+                if (hasLocal && localLength > 0)
                 {
                     filesToUpload.Add(fileId);
                 }
@@ -87,13 +86,13 @@ public sealed class AzureBlobFileCollection : IFileCollection, IAsyncDisposable
                 continue;
             }
 
-            if (!hasLocal || remoteFile.Length > localFile.Length)
+            if (!hasLocal || remoteFile!.Length > localLength)
             {
-                downloadFiles.Add(remoteFile);
+                downloadFiles.Add(remoteFile!);
                 continue;
             }
 
-            if (localFile.Length > remoteFile.Length)
+            if (localLength > remoteFile.Length)
             {
                 filesToUpload.Add(fileId);
             }
@@ -108,21 +107,13 @@ public sealed class AzureBlobFileCollection : IFileCollection, IAsyncDisposable
             async (remoteFile, ct) =>
             {
                 var downloadsLeft = Interlocked.Decrement(ref remainingDownloads);
-                options.Logger?.InitialDownloadExecuting(remoteFile.BlobName, downloadsLeft, remoteFile.Length);
-                await blobStorageBackend.DownloadToAsync(remoteFile.BlobName,
-                    Path.Combine(localCacheDirectory, remoteFile.BlobName), ct);
+                options.Logger?.InitialDownloadExecuting(remoteFile.Name, downloadsLeft, remoteFile.Length);
+                await blobStorageBackend.DownloadToAsync(remoteFile.Name,
+                    Path.Combine(localCacheDirectory, remoteFile.Name), ct);
             });
 
         var collection = new AzureBlobFileCollection(options, localCacheDirectory, deleteLocalCacheDirectoryOnDispose,
-            new(), 0);
-        var files = collection.CreateFiles(localCacheDirectory, remoteFiles, out var maxId);
-        collection._files.Clear();
-        foreach (var pair in files)
-        {
-            collection._files[pair.Key] = pair.Value;
-        }
-
-        collection._maxFileId = maxId;
+            remoteFiles);
         foreach (var fileId in filesToUpload.OrderBy(id => id))
         {
             if (collection._files.TryGetValue(fileId, out var file))
@@ -136,46 +127,41 @@ public sealed class AzureBlobFileCollection : IFileCollection, IAsyncDisposable
         return collection;
     }
 
-    ConcurrentDictionary<uint, AzureBlobFile> CreateFiles(string localCacheDirectory,
-        IReadOnlyDictionary<uint, RemoteFileState> remoteFiles, out int maxId)
+    void PopulateFiles(string localCacheDirectory, IReadOnlyDictionary<uint, BlobFileInfo> remoteFiles)
     {
-        var files = new ConcurrentDictionary<uint, AzureBlobFile>();
-        maxId = 0;
         foreach (var filePath in Directory.EnumerateFiles(localCacheDirectory))
         {
-            if (!TryParseFileName(Path.GetFileName(filePath), out var index, out var blobName, out var humanHint))
+            var blobName = Path.GetFileName(filePath);
+            if (!TryParseFileName(blobName, out var index, out var humanHint))
                 continue;
             var remoteLength = remoteFiles.TryGetValue(index, out var remoteFile) ? remoteFile.Length : 0;
-            var file = CreateAzureBlobFile(index, humanHint, blobName, filePath, remoteLength, writable: false);
-            files[index] = file;
-            if (index > maxId) maxId = (int)index;
+            _files[index] = CreateAzureBlobFile(index, humanHint, blobName, filePath, remoteLength, writable: false);
+            if (index > _maxFileId) _maxFileId = (int)index;
         }
-
-        return files;
     }
 
-    static Dictionary<uint, LocalFileState> EnumerateLocalFiles(string localCacheDirectory)
+    static Dictionary<uint, long> EnumerateLocalFiles(string localCacheDirectory)
     {
-        var result = new Dictionary<uint, LocalFileState>();
+        var result = new Dictionary<uint, long>();
         foreach (var filePath in Directory.EnumerateFiles(localCacheDirectory))
         {
             var fileName = Path.GetFileName(filePath);
-            if (!TryParseFileName(fileName, out var index, out _, out var humanHint)) continue;
-            result[index] = new LocalFileState(fileName, humanHint, new FileInfo(filePath).Length);
+            if (!TryParseFileName(fileName, out var index, out _)) continue;
+            result[index] = new FileInfo(filePath).Length;
         }
 
         return result;
     }
 
-    static async Task<Dictionary<uint, RemoteFileState>> EnumerateRemoteFilesAsync(
+    static async Task<Dictionary<uint, BlobFileInfo>> EnumerateRemoteFilesAsync(
         IBlobStorageBackend blobStorageBackend,
         CancellationToken cancellationToken)
     {
-        var result = new Dictionary<uint, RemoteFileState>();
+        var result = new Dictionary<uint, BlobFileInfo>();
         await foreach (var blob in blobStorageBackend.ListFilesAsync(cancellationToken))
         {
-            if (!TryParseFileName(blob.Name, out var index, out _, out var humanHint)) continue;
-            result[index] = new RemoteFileState(blob.Name, humanHint, blob.Length);
+            if (!TryParseFileName(blob.Name, out var index, out _)) continue;
+            result[index] = blob;
         }
 
         return result;
@@ -364,7 +350,6 @@ public sealed class AzureBlobFileCollection : IFileCollection, IAsyncDisposable
             (offset, destination) => file.RandomRead(destination, (ulong)offset, false), CancellationToken.None);
 
         file.RemoteLength = targetLength;
-        file.ClearDirtyUpTo(targetLength);
     }
 
     async Task DeleteFileAsync(AzureBlobFile file)
@@ -408,8 +393,7 @@ public sealed class AzureBlobFileCollection : IFileCollection, IAsyncDisposable
         return humanHint switch
         {
             "trl" => new TransactionLogBlobFile(this, index, blobName, filePath, remoteLength, openWritable: writable),
-            "pvl" => new PureValueBlobFile(this, index, blobName, filePath, remoteLength, writable),
-            "kvi" => new KeyIndexBlobFile(this, index, blobName, filePath, remoteLength, writable),
+            "pvl" or "kvi" => new BufferedBlobFile(this, index, blobName, filePath, remoteLength, writable),
             _ => throw new NotSupportedException(
                 $"AzureBlobFileCollection supports only BTDB KVDB file types 'trl', 'pvl', and 'kvi'. Unsupported file type: '{humanHint}'.")
         };
@@ -439,9 +423,8 @@ public sealed class AzureBlobFileCollection : IFileCollection, IAsyncDisposable
         };
     }
 
-    static bool TryParseFileName(string fileName, out uint index, out string blobName, out string humanHint)
+    static bool TryParseFileName(string fileName, out uint index, out string humanHint)
     {
-        blobName = fileName;
         humanHint = "";
         index = 0;
         var extensionSeparator = fileName.IndexOf('.');
@@ -477,7 +460,7 @@ public sealed class AzureBlobFileCollection : IFileCollection, IAsyncDisposable
         public abstract long RemoteLength { get; set; }
         public abstract long GetLocalLength();
         public virtual void MarkTransactionLogDirty() => throw new InvalidOperationException();
-        public virtual void ClearDirtyUpTo(long uploadedLength) => RemoteLength = uploadedLength;
+        protected abstract unsafe byte* Pointer { get; }
         public abstract IMemReader GetExclusiveReader();
         public abstract void AdvisePrefetch();
         public abstract void RandomRead(Span<byte> data, ulong position, bool doNotCache);
@@ -512,6 +495,49 @@ public sealed class AzureBlobFileCollection : IFileCollection, IAsyncDisposable
         protected void NotifyFinalize()
         {
             _owner.ScheduleFileFinalize(this);
+        }
+
+        protected sealed class MappedFileReader(AzureBlobFile owner, ulong valueSize) : IMemReader
+        {
+            public void Init(ref MemReader reader)
+            {
+                unsafe
+                {
+                    reader.Start = (nint)owner.Pointer;
+                    reader.Current = reader.Start;
+                    reader.End = reader.Start + (nint)valueSize;
+                }
+            }
+
+            public void FillBuf(ref MemReader memReader, nuint advisePrefetchLength)
+            {
+                if (memReader.Current == memReader.End) PackUnpack.ThrowEndOfStreamException();
+            }
+
+            public long GetCurrentPosition(in MemReader memReader)
+            {
+                return memReader.Current - memReader.Start;
+            }
+
+            public void ReadBlock(ref MemReader memReader, ref byte buffer, nuint length)
+            {
+                PackUnpack.ThrowEndOfStreamException();
+            }
+
+            public void SkipBlock(ref MemReader memReader, nuint length)
+            {
+                PackUnpack.ThrowEndOfStreamException();
+            }
+
+            public void SetCurrentPosition(ref MemReader memReader, long position)
+            {
+                throw new NotSupportedException();
+            }
+
+            public bool Eof(ref MemReader memReader)
+            {
+                return memReader.Current == memReader.End;
+            }
         }
     }
 
@@ -596,21 +622,20 @@ public sealed class AzureBlobFileCollection : IFileCollection, IAsyncDisposable
             }
         }
 
-        public override void ClearDirtyUpTo(long uploadedLength)
-        {
-            lock (_lock)
-            {
-                _remoteLength = uploadedLength;
-                if (_dirtyUntilLength <= uploadedLength)
-                {
-                    _dirtyUntilLength = 0;
-                }
-            }
-        }
+        protected override unsafe byte* Pointer => _pointer;
 
         public override IMemReader GetExclusiveReader()
         {
-            return new Reader(this);
+            var valueSize = (ulong)GetLocalLength();
+            if (valueSize != 0)
+            {
+                lock (_lock)
+                {
+                    EnsureMapped();
+                }
+            }
+
+            return new MappedFileReader(this, valueSize);
         }
 
         public override void AdvisePrefetch()
@@ -655,7 +680,11 @@ public sealed class AzureBlobFileCollection : IFileCollection, IAsyncDisposable
             NotifyHardFlush();
         }
 
-        public override void HardFlushTruncateSwitchToReadOnlyMode()
+        public override void HardFlushTruncateSwitchToReadOnlyMode() => FinalizeWritable(mapReadOnly: true);
+
+        public override void HardFlushTruncateSwitchToDisposedMode() => FinalizeWritable(mapReadOnly: false);
+
+        void FinalizeWritable(bool mapReadOnly)
         {
             lock (_lock)
             {
@@ -670,27 +699,7 @@ public sealed class AzureBlobFileCollection : IFileCollection, IAsyncDisposable
 
                 _writer = null;
                 _readOnly = true;
-                EnsureMapped();
-            }
-
-            NotifyFinalize();
-        }
-
-        public override void HardFlushTruncateSwitchToDisposedMode()
-        {
-            lock (_lock)
-            {
-                UnmapContent();
-                if (_stream is not null)
-                {
-                    _stream.SetLength(_localLength);
-                    _cachedLength = _localLength;
-                    _stream.Dispose();
-                    _stream = null;
-                }
-
-                _writer = null;
-                _readOnly = true;
+                if (mapReadOnly) EnsureMapped();
             }
 
             NotifyFinalize();
@@ -755,65 +764,6 @@ public sealed class AzureBlobFileCollection : IFileCollection, IAsyncDisposable
             _accessor = null;
             _memoryMappedFile!.Dispose();
             _memoryMappedFile = null;
-        }
-
-        sealed class Reader : IMemReader
-        {
-            readonly TransactionLogBlobFile _owner;
-            readonly ulong _valueSize;
-
-            public Reader(TransactionLogBlobFile owner)
-            {
-                _owner = owner;
-                _valueSize = (ulong)_owner.GetLocalLength();
-                if (_valueSize != 0)
-                {
-                    lock (_owner._lock)
-                    {
-                        _owner.EnsureMapped();
-                    }
-                }
-            }
-
-            public void Init(ref MemReader reader)
-            {
-                unsafe
-                {
-                    reader.Start = (nint)_owner._pointer;
-                    reader.Current = reader.Start;
-                    reader.End = reader.Start + (nint)_valueSize;
-                }
-            }
-
-            public void FillBuf(ref MemReader memReader, nuint advisePrefetchLength)
-            {
-                if (memReader.Current == memReader.End) PackUnpack.ThrowEndOfStreamException();
-            }
-
-            public long GetCurrentPosition(in MemReader memReader)
-            {
-                return memReader.Current - memReader.Start;
-            }
-
-            public void ReadBlock(ref MemReader memReader, ref byte buffer, nuint length)
-            {
-                PackUnpack.ThrowEndOfStreamException();
-            }
-
-            public void SkipBlock(ref MemReader memReader, nuint length)
-            {
-                PackUnpack.ThrowEndOfStreamException();
-            }
-
-            public void SetCurrentPosition(ref MemReader memReader, long position)
-            {
-                throw new NotSupportedException();
-            }
-
-            public bool Eof(ref MemReader memReader)
-            {
-                return memReader.Current == memReader.End;
-            }
         }
 
         sealed class Writer : IMemWriter
@@ -896,7 +846,7 @@ public sealed class AzureBlobFileCollection : IFileCollection, IAsyncDisposable
         }
     }
 
-    abstract class BufferedBlobFile : AzureBlobFile
+    sealed class BufferedBlobFile : AzureBlobFile
     {
         readonly object _stateLock = new();
         MemoryMappedFile? _memoryMappedFile;
@@ -909,7 +859,7 @@ public sealed class AzureBlobFileCollection : IFileCollection, IAsyncDisposable
         bool _disposed;
         const int WriterBufferSize = 128 * 1024;
 
-        protected BufferedBlobFile(AzureBlobFileCollection owner, uint index, string blobName, string fileName,
+        public BufferedBlobFile(AzureBlobFileCollection owner, uint index, string blobName, string fileName,
             long remoteLength, bool writable) :
             base(owner, index, blobName, fileName)
         {
@@ -960,7 +910,7 @@ public sealed class AzureBlobFileCollection : IFileCollection, IAsyncDisposable
         public override IMemReader GetExclusiveReader()
         {
             EnsureReadableMapping();
-            return new ReadOnlyMappedReader(this, (ulong)GetLocalLength());
+            return new MappedFileReader(this, (ulong)GetLocalLength());
         }
 
         public override void AdvisePrefetch()
@@ -1025,7 +975,7 @@ public sealed class AzureBlobFileCollection : IFileCollection, IAsyncDisposable
             }
         }
 
-        protected unsafe byte* Pointer => _pointer;
+        protected override unsafe byte* Pointer => _pointer;
 
         void EnsureReadableMapping()
         {
@@ -1063,63 +1013,10 @@ public sealed class AzureBlobFileCollection : IFileCollection, IAsyncDisposable
         void FinalizeWritableCore()
         {
             if (_stream is null) return;
-            CloseReadableMapping();
             _stream.SetLength(_localLength);
             _stream.Dispose();
             _stream = null;
             _writer = null;
-        }
-
-        sealed class ReadOnlyMappedReader : IMemReader
-        {
-            readonly BufferedBlobFile _owner;
-            readonly ulong _valueSize;
-
-            public ReadOnlyMappedReader(BufferedBlobFile owner, ulong valueSize)
-            {
-                _owner = owner;
-                _valueSize = valueSize;
-            }
-
-            public void Init(ref MemReader reader)
-            {
-                unsafe
-                {
-                    reader.Start = (nint)_owner.Pointer;
-                    reader.Current = reader.Start;
-                    reader.End = reader.Start + (nint)_valueSize;
-                }
-            }
-
-            public void FillBuf(ref MemReader memReader, nuint advisePrefetchLength)
-            {
-                if (memReader.Current == memReader.End) PackUnpack.ThrowEndOfStreamException();
-            }
-
-            public long GetCurrentPosition(in MemReader memReader)
-            {
-                return memReader.Current - memReader.Start;
-            }
-
-            public void ReadBlock(ref MemReader memReader, ref byte buffer, nuint length)
-            {
-                PackUnpack.ThrowEndOfStreamException();
-            }
-
-            public void SkipBlock(ref MemReader memReader, nuint length)
-            {
-                PackUnpack.ThrowEndOfStreamException();
-            }
-
-            public void SetCurrentPosition(ref MemReader memReader, long position)
-            {
-                throw new NotSupportedException();
-            }
-
-            public bool Eof(ref MemReader memReader)
-            {
-                return memReader.Current == memReader.End;
-            }
         }
 
         sealed class BufferedWriter : IMemWriter
@@ -1179,24 +1076,6 @@ public sealed class AzureBlobFileCollection : IFileCollection, IAsyncDisposable
         }
     }
 
-    sealed class PureValueBlobFile : BufferedBlobFile
-    {
-        public PureValueBlobFile(AzureBlobFileCollection owner, uint index, string blobName, string fileName,
-            long remoteLength, bool writable) :
-            base(owner, index, blobName, fileName, remoteLength, writable)
-        {
-        }
-    }
-
-    sealed class KeyIndexBlobFile : BufferedBlobFile
-    {
-        public KeyIndexBlobFile(AzureBlobFileCollection owner, uint index, string blobName, string fileName,
-            long remoteLength, bool writable) :
-            base(owner, index, blobName, fileName, remoteLength, writable)
-        {
-        }
-    }
-
     abstract record RemoteOperation;
 
     sealed record UploadFileOperation(AzureBlobFile File) : RemoteOperation;
@@ -1206,8 +1085,4 @@ public sealed class AzureBlobFileCollection : IFileCollection, IAsyncDisposable
     sealed record DeleteFileOperation(AzureBlobFile File) : RemoteOperation;
 
     sealed record BarrierOperation(TaskCompletionSource Completion) : RemoteOperation;
-
-    sealed record LocalFileState(string FileName, string HumanHint, long Length);
-
-    sealed record RemoteFileState(string BlobName, string HumanHint, long Length);
 }

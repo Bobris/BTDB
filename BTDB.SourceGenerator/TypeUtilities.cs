@@ -1,5 +1,4 @@
 using System;
-using System.Globalization;
 
 namespace BTDB.SourceGenerator;
 
@@ -78,17 +77,16 @@ public static class TypeUtilities
     /// </summary>
     public static string RemoveGlobalPrefix(string type)
     {
-        return RemoveGlobalPrefix(type.AsSpan()).ToString();
+        const string globalPrefix = "global::";
+        return type.StartsWith(globalPrefix, StringComparison.Ordinal)
+            ? type.Substring(globalPrefix.Length)
+            : type;
     }
 
     /// <summary>
     /// Checks if a type string represents an unsigned integral type
     /// </summary>
-    public static bool IsUnsignedIntegralType(string type)
-    {
-        return NormalizeIntegralType(type.AsSpan()) is IntegralType.Byte or IntegralType.UInt16 or IntegralType.UInt32
-            or IntegralType.UInt64;
-    }
+    public static bool IsUnsignedIntegralType(string type) => IsUnsignedIntegralType(type.AsSpan());
 
     /// <summary>
     /// Checks if a type string represents an unsigned integral type (ReadOnlySpan overload for performance)
@@ -102,11 +100,7 @@ public static class TypeUtilities
     /// <summary>
     /// Checks if a type string represents a signed integral type
     /// </summary>
-    public static bool IsSignedIntegralType(string type)
-    {
-        return NormalizeIntegralType(type.AsSpan()) is IntegralType.SByte or IntegralType.Int16 or IntegralType.Int32
-            or IntegralType.Int64;
-    }
+    public static bool IsSignedIntegralType(string type) => IsSignedIntegralType(type.AsSpan());
 
     /// <summary>
     /// Checks if a type string represents a signed integral type (ReadOnlySpan overload for performance)

@@ -1,23 +1,32 @@
 using System.Globalization;
+using System.Text.Json;
+using Azure.Storage.Blobs.Models;
 using BTDB.KVDBLayer;
 using BTDB.Replication.EventLog;
 
 namespace BTDB.Replication.Node;
 
 /// <summary>
-/// The admins' view of the replicated state's storage: every canonical file of the database and every object of the
-/// EventLog with its size, read from storage at each call. The application maps it to its own routes and decides who
-/// may read it.
+/// The admins' view of the replicated state's storage: every canonical file of the database, every object of the
+/// EventLog with its size, content-addressed blob totals and the non-credential leader document summary, read from
+/// storage at each call. The application maps it to its own routes and decides who may read it.
 /// </summary>
 public sealed class NodeStorageReport(BTDBNode node, NodeStorage storage, IEventLogStorage eventLog, IVersionedBlob eventMetadata,
-    TimeProvider time)
+    TimeProvider time, IReplicationLeaderStorage? leaderStorage = null)
 {
     public async Task<StorageReportDto> ReadAsync(CancellationToken cancellation)
     {
         var readAt = time.GetUtcNow().UtcDateTime;
         var database = ReadDatabaseAsync(node.Canonical, cancellation);
         var log = ReadEventLogAsync(eventLog, eventMetadata, cancellation);
-        return new(storage.Kind, storage.Location, node.NodeId, readAt, await database, await log);
+        var blobs = ReadBlobsAsync(storage, cancellation);
+        var leader = leaderStorage != null ? ReadLeaderAsync(leaderStorage, cancellation) : Task.FromResult<StorageLeaderDto?>(null);
+        await Task.WhenAll(database, log, blobs, leader).ConfigureAwait(false);
+        return new(storage.Kind, storage.Location, node.NodeId, readAt, database.Result, log.Result)
+        {
+            Blobs = blobs.Result,
+            Leader = leader.Result
+        };
     }
 
     /// <summary>Lists the whole container with versions, so it takes a while on a busy one: asked for separately.</summary>
@@ -127,6 +136,65 @@ public sealed class NodeStorageReport(BTDBNode node, NodeStorage storage, IEvent
         catch (Exception error) when (error is not OperationCanceledException)
         {
             return new(NodeStorage.EventLogPrefix, [], NodeStorage.EventMetadataKey, null, error.Message);
+        }
+    }
+
+    internal static async Task<StorageBlobsDto> ReadBlobsAsync(NodeStorage storage, CancellationToken cancellation)
+    {
+        try
+        {
+            long count = 0;
+            long totalLength = 0;
+            if (storage.Container is { } container)
+            {
+                await foreach (var blob in container.GetBlobsAsync(BlobTraits.None, BlobStates.None, NodeStorage.BlobsPrefix,
+                                   cancellation).ConfigureAwait(false))
+                {
+                    count++;
+                    totalLength += blob.Properties.ContentLength ?? 0;
+                }
+            }
+            else if (storage.Directory is { } directory)
+            {
+                var blobsDir = Path.Combine(directory, NodeStorage.BlobsPrefix.TrimEnd('/'));
+                if (Directory.Exists(blobsDir))
+                {
+                    foreach (var file in Directory.EnumerateFiles(blobsDir, "*", SearchOption.AllDirectories))
+                    {
+                        cancellation.ThrowIfCancellationRequested();
+                        if (!BlobHash.IsValid(Path.GetFileName(file))) continue;
+                        count++;
+                        totalLength += new FileInfo(file).Length;
+                    }
+                }
+            }
+            return new(NodeStorage.BlobsPrefix, count, totalLength, null);
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            return new(NodeStorage.BlobsPrefix, 0, 0, error.Message);
+        }
+    }
+
+    internal static async Task<StorageLeaderDto?> ReadLeaderAsync(IReplicationLeaderStorage leaderStorage,
+        CancellationToken cancellation)
+    {
+        try
+        {
+            var record = await leaderStorage.ReadAsync(cancellation).ConfigureAwait(false);
+            using var doc = JsonDocument.Parse(record.Json);
+            var root = doc.RootElement;
+            var term = root.TryGetProperty("term", out var termProp) && termProp.TryGetUInt64(out var t) ? t : 0;
+            var revision = root.TryGetProperty("revision", out var revProp) && revProp.TryGetUInt64(out var r) ? r : 0;
+            var generation = root.TryGetProperty("applicationGeneration", out var genProp) && genProp.TryGetUInt64(out var g) ? g : 0;
+            var nodeId = root.TryGetProperty("nodeId", out var nodeProp) && nodeProp.ValueKind == JsonValueKind.String
+                ? nodeProp.GetString()
+                : null;
+            return new(term, revision, generation, nodeId, null);
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            return new(0, 0, 0, null, error.Message);
         }
     }
 

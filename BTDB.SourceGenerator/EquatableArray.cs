@@ -1,7 +1,6 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
-using System.Collections.Immutable;
 using System.Runtime.CompilerServices;
 
 namespace BTDB.SourceGenerator;
@@ -24,7 +23,7 @@ public readonly struct EquatableArray<T> : IEquatable<EquatableArray<T>>, IEnume
     /// <summary>
     /// Creates a new <see cref="EquatableArray{T}"/> instance.
     /// </summary>
-    /// <param name="array">The input <see cref="ImmutableArray"/> to wrap.</param>
+    /// <param name="array">The input array to wrap.</param>
     public EquatableArray(T[] array)
     {
         _array = array;

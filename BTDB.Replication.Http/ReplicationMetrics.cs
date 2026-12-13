@@ -10,7 +10,7 @@ internal sealed class ReplicationMetrics : IDisposable
 
     public ReplicationMetrics(IMeterFactory factory, ReplicationStatus status, IReplicationScheduler clock)
     {
-        _meter = factory.Create("BTDB.Replication");
+        _meter = factory.Create(ReplicationHosting.MeterName);
         _meter.CreateObservableGauge("btdb.replication.ready", () => status.Current.Ready ? 1 : 0,
             description: "Local replication readiness; not publication authority or Blob durability.");
         _meter.CreateObservableGauge("btdb.replication.role", () => (int)status.Current.Role,

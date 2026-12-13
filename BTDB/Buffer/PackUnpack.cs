@@ -606,10 +606,6 @@ public static class PackUnpack
             ref Unsafe.AddByteOffset(ref MemoryMarshal.GetReference(p), delta), p.Length - delta);
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    static Vector<byte> LoadVector(ref byte start, nuint offset)
-        => Unsafe.ReadUnaligned<Vector<byte>>(ref Unsafe.AddByteOffset(ref start, (nint)offset));
-
     // Next methods are heavily inspired by dotnet source code
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

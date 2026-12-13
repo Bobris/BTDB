@@ -1,7 +1,6 @@
 using System;
 using System.Globalization;
 using System.IO;
-using System.Security.Cryptography;
 using System.Text;
 using BTDB.ODBLayer;
 using Force.Crc32;
@@ -11,27 +10,21 @@ namespace ODbDump.Visitor
     enum HashType
     {
         None,
-        Sha256,
         Crc32
     }
 
     class ToFilesVisitorForComparison : ToConsoleVisitorForComparison, IDisposable
     {
-        readonly bool _hashStrings;
-        readonly HashAlgorithm? _hashAlgorithm;
+        readonly Crc32Algorithm? _hashAlgorithm;
         protected StreamWriter? Output;
         readonly string _fileSuffix;
 
         public ToFilesVisitorForComparison(HashType hashType)
         {
-            _hashStrings = hashType != HashType.None;
             switch (hashType)
             {
                 case HashType.None:
                     _fileSuffix = ".txt";
-                    break;
-                case HashType.Sha256:
-                    (_hashAlgorithm, _fileSuffix) = (SHA256.Create(), "-SHA256.txt");
                     break;
                 case HashType.Crc32:
                     (_hashAlgorithm, _fileSuffix) = (new Crc32Algorithm(), "-CRC32.txt");
@@ -64,14 +57,10 @@ namespace ODbDump.Visitor
 
         public override void ScalarAsObject(object? content)
         {
-            if (_hashStrings && content is string str)
+            if (_hashAlgorithm != null && content is string str)
             {
-                var hash = _hashAlgorithm!.ComputeHash(Encoding.UTF8.GetBytes(str));
-                var sb = new StringBuilder();
-                foreach (var @byte in hash)
-                    sb.Append(@byte.ToString("X2"));
-
-                ScalarAsText(sb.ToString());
+                var hash = _hashAlgorithm.ComputeHash(Encoding.UTF8.GetBytes(str));
+                ScalarAsText(Convert.ToHexString(hash));
             }
             else
             {

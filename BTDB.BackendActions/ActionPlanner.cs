@@ -272,8 +272,6 @@ internal sealed class ActionPlanner
     MinTree _leastUsed = new(0);
     int _classSerial;
     int _nextWorker, _readyWorkers;
-    /// <summary>The current plan's number; never 0, the value that excludes no class.</summary>
-    int _plan = 1;
     /// <summary>Elements examined: lane heads, tenants, queue entries and reported attempts. Tests check that it does
     /// not grow with the backlog.</summary>
     internal long Work;
@@ -600,20 +598,20 @@ internal sealed class ActionPlanner
         if (_settled && now < NextReservation() || _readyWorkers == 0) return assignments;
         EndStaleReservations();
         DueReservations(now);
-        _plan++;
         ActionPriority? leastUrgentStarted = null;
         var served = new List<TenantQueue>();
         // A reserved action has waited long enough: it starts as soon as its worker has room, before the rounds.
-        foreach (var worker in _reserved.ToList())
-        {
-            Work++;
-            if (_actions[worker.ReservedFor!.Value] is { Lane: { } lane } reserved && lane.Listed &&
-                lane.Head == reserved && PickWorker(reserved) is { } picked)
+        if (_reserved.Count != 0)
+            foreach (var worker in _reserved.ToList())
             {
-                Start(reserved, picked, now, assignments, ref leastUrgentStarted);
-                Served(lane.Tenant, served);
+                Work++;
+                if (_actions[worker.ReservedFor!.Value] is { Lane: { } lane } reserved && lane.Listed &&
+                    lane.Head == reserved && PickWorker(reserved) is { } picked)
+                {
+                    Start(reserved, picked, now, assignments, ref leastUrgentStarted);
+                    Served(lane.Tenant, served);
+                }
             }
-        }
         // The rounds: tenants by the actions started for them in this plan, then by consumption. The least entry over
         // the classes that may start is the next tenant and, of its lanes that may start, the one whose first action
         // comes first.
@@ -740,12 +738,13 @@ internal sealed class ActionPlanner
             var room = share.Rooms.Max;
             if (room == double.PositiveInfinity) continue;
             OrderedOperations++;
-            var blocked = new List<ActionClass>();
+            List<ActionClass>? blocked = null;
             foreach (var actionClass in unmarked.Reverse())
             {
                 if (actionClass.Cpu <= room) break;
-                blocked.Add(actionClass);
+                (blocked ??= new()).Add(actionClass);
             }
+            if (blocked == null) continue;
             foreach (var actionClass in blocked)
             {
                 Work++;
@@ -797,7 +796,7 @@ internal sealed class ActionPlanner
     void Reserve(PlannedAction action)
     {
         OrderedOperations++;
-        var (_, index) = _leastUsed.First();
+        var index = _leastUsed.FirstIndex();
         if (index < 0) return;
         var best = _slots[index]!;
         best.ReservedFor = action.Id;
@@ -810,6 +809,7 @@ internal sealed class ActionPlanner
     // for an action that waits for something else.
     void EndStaleReservations()
     {
+        if (_reserved.Count == 0) return;
         foreach (var worker in _reserved.ToList())
         {
             Work++;
@@ -1519,8 +1519,8 @@ internal sealed class MinTree
         for (node /= 2; node >= 1; node /= 2) _tree[node] = Math.Min(_tree[2 * node], _tree[2 * node + 1]);
     }
 
-    internal (long Key, int Index) First() =>
-        _tree[1] == long.MaxValue ? (long.MaxValue, -1) : (_tree[1], (int)(uint)_tree[1]);
+    internal int FirstIndex() =>
+        _tree[1] == long.MaxValue ? -1 : (int)(uint)_tree[1];
 }
 
 /// <summary>Counts of live slots: the live slots before a slot, and the slot of a given place, both in O(log W).</summary>

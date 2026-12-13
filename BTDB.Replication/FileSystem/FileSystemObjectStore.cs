@@ -79,8 +79,6 @@ internal sealed class FileSystemObjectStore : IDisposable
         }
     }
 
-    public string Root => _shared.Root;
-
     public bool FlushToDisk { get; }
 
     /// <summary>Flush to the operating system and, unless disabled, to the disk.</summary>

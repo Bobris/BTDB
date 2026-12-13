@@ -153,7 +153,6 @@ internal sealed class EventLogTopic : IEventTopic, IAsyncDisposable
     }
 
     public string Name { get; }
-    internal EventLogStorageReader Reader => _reader;
 
     public bool IsOwner
     {
@@ -536,9 +535,8 @@ internal sealed class EventLogTopic : IEventTopic, IAsyncDisposable
     /// the pass runs separately from the lane and losing ownership cancels it. Only the owner writes the topic, so
     /// while it committed nothing since the last successful pass and no deletion deadline is due, a pass would find
     /// nothing to do and is skipped, and an idle topic is not listed.</summary>
-    internal async Task<EventLogMerger.PassResult?> MergeAsync(EventLogOwnerLane lane, CancellationToken cancellation)
+    async Task MergeAsync(EventLogOwnerLane lane, CancellationToken cancellation)
     {
-        EventLogMerger.PassResult? result = null;
         try
         {
             var next = lane.NextOffset;
@@ -548,7 +546,7 @@ internal sealed class EventLogTopic : IEventTopic, IAsyncDisposable
                        (_mergeDeadline is not { } deadline || deadline > _options.TimeProvider.GetUtcNow());
             if (!idle && lane.IsInstalled && !lane.IsStopped)
             {
-                result = await _merger.RunPassAsync(cancellation).ConfigureAwait(false);
+                var result = await _merger.RunPassAsync(cancellation).ConfigureAwait(false);
                 lock (_lock)
                     if (_lane == lane)
                     {
@@ -562,10 +560,9 @@ internal sealed class EventLogTopic : IEventTopic, IAsyncDisposable
                     }
             }
         }
-        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { return null; }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { return; }
         catch (Exception) { } // storage trouble: the next pass retries
         ScheduleMerge(lane);
-        return result;
     }
 
     internal async Task<EventLogMerger.PassResult?> MergeNowAsync()
@@ -930,11 +927,8 @@ internal sealed class EventLogTopic : IEventTopic, IAsyncDisposable
         {
             _timer?.Dispose();
             var cts = _cts!;
-            _timer = _topic._service.Scheduler.Schedule(_topic._options.OwnerTimeout, () =>
-            {
-                try { cts.Cancel(); }
-                catch (ObjectDisposedException) { }
-            }, "event log owner timeout");
+            _timer = _topic._service.Scheduler.Schedule(_topic._options.OwnerTimeout,
+                () => ReplicationTimeouts.Cancel(cts), "event log owner timeout");
         }
 
         public async ValueTask<EventLogLiveMessage?> NextAsync()
@@ -1009,7 +1003,7 @@ internal sealed class EventLogTopic : IEventTopic, IAsyncDisposable
         }
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
         EventLogOwnerLane? lane;
         Subscriber[] subscribers;
@@ -1026,6 +1020,6 @@ internal sealed class EventLogTopic : IEventTopic, IAsyncDisposable
         lane?.Stop();
         foreach (var subscriber in subscribers) subscriber.Channel.Writer.TryComplete();
         FailOutstanding(new ObjectDisposedException(nameof(EventLogService)));
-        await Task.CompletedTask;
+        return ValueTask.CompletedTask;
     }
 }

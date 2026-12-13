@@ -80,8 +80,6 @@ sealed class LsmView
         return (min, max);
     }
 
-    public bool Exists(ReadOnlySpan<byte> key) => ExistsFrom(0, key);
-
     public bool ExistsFrom(int first, ReadOnlySpan<byte> key) => TryGetFrom(first, key, out _);
 
     public bool TryGet(ReadOnlySpan<byte> key, out LsmValue value) => TryGetFrom(0, key, out value);
@@ -103,30 +101,10 @@ sealed class LsmView
         return false;
     }
 
-    /// First live key greater than (or equal to, when inclusive) key.
-    public bool SeekGE(ReadOnlySpan<byte> key, bool inclusive, out byte[] liveKey, out LsmValue value)
-    {
-        var iterator = new MergingIterator(this);
-        var found = iterator.SeekGE(key, inclusive);
-        liveKey = found ? iterator.Key : [];
-        value = found ? iterator.Value : default;
-        return found;
-    }
-
-    /// Last live key lower than (or equal to, when inclusive) key; unbounded means no upper bound.
-    public bool SeekLE(ReadOnlySpan<byte> key, bool unbounded, bool inclusive, out byte[] liveKey,
-        out LsmValue value)
-    {
-        var iterator = new MergingIterator(this);
-        var found = iterator.SeekLE(key, unbounded, inclusive);
-        liveKey = found ? iterator.Key : [];
-        value = found ? iterator.Value : default;
-        return found;
-    }
-
     /// Positions iterator (over this view) on the live key with the given rank; index must be in [0, Count).
-    public void Select(long index, MergingIterator iterator, int selectFinalBlocks = 2)
+    public void Select(long index, MergingIterator iterator)
     {
+        const int selectFinalBlocks = 2;
         byte[]? low = null;
         long? lowRank = 0; // exact rank of low when known
         byte[]? high = null;

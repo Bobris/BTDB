@@ -17,9 +17,7 @@ public sealed class TypeRef : IEquatable<TypeRef>
     {
         Name = type.Name;
         FullyQualifiedName = type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
-        IsValueType = type.IsValueType;
         TypeKind = type.TypeKind;
-        SpecialType = type.SpecialType;
     }
 
     public string Name { get; }
@@ -29,11 +27,7 @@ public sealed class TypeRef : IEquatable<TypeRef>
     /// </summary>
     public string FullyQualifiedName { get; }
 
-    public bool IsValueType { get; }
     public TypeKind TypeKind { get; }
-    public SpecialType SpecialType { get; }
-
-    public bool CanBeNull => !IsValueType || SpecialType is SpecialType.System_Nullable_T;
 
     public bool Equals(TypeRef? other) => other != null && FullyQualifiedName == other.FullyQualifiedName;
     public override bool Equals(object? obj) => Equals(obj as TypeRef);

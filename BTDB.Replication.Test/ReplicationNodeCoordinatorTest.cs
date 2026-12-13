@@ -224,7 +224,6 @@ public partial class ReplicationNodeCoordinatorTest
 
     sealed class Host : IReplicationNodeHost, IKeyValueDBLogger
     {
-        readonly Cluster _cluster;
         readonly string _name;
         readonly DeterministicScheduler.Scope _scope;
         readonly object _progressLock = new();
@@ -264,7 +263,6 @@ public partial class ReplicationNodeCoordinatorTest
 
         public Host(Cluster cluster, string name)
         {
-            _cluster = cluster;
             _name = name;
             _scope = cluster.Clock.CreateScope(name);
             Storage = new(cluster);

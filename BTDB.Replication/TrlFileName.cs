@@ -1,5 +1,10 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
+using BTDB.KVDBLayer;
 
 namespace BTDB.Replication;
 
@@ -40,5 +45,41 @@ public static class TrlFileName
         foreach (var c in key)
             if (!(char.IsAsciiLetterOrDigit(c) || c is '/' or '-' or '_' or '.'))
                 throw new FormatException("Object keys must use the restricted ASCII object namespace.");
+    }
+
+    // Native files use a nonzero decimal ID and .trl, .pvl or .kvi.
+    internal static bool TryParseNativeFileName(string name, out uint id, out KVFileType type)
+    {
+        var dot = name.LastIndexOf('.');
+        type = dot <= 0 ? KVFileType.Unknown : name[dot..] switch
+        {
+            ".pvl" => KVFileType.PureValues, ".kvi" => KVFileType.KeyIndex, ".trl" => KVFileType.TransactionLog,
+            _ => KVFileType.Unknown
+        };
+        id = 0;
+        return type != KVFileType.Unknown &&
+               uint.TryParse(name.AsSpan(0, dot), NumberStyles.None, CultureInfo.InvariantCulture, out id) && id != 0;
+    }
+
+    // Native KVI references define its closure. Protect retained TRLs from old deletion marks before publication.
+    internal static async ValueTask ProtectKeyIndexTrlsAsync(IReplicationStorage storage, KeyIndexSnapshot snapshot,
+        CancellationToken cancellation)
+    {
+        var first = snapshot.TransactionLogFileId;
+        var required = new HashSet<uint> { snapshot.TransactionLogFileId };
+        foreach (var source in snapshot.Sources)
+        {
+            if (source.FileType != KVFileType.TransactionLog) continue;
+            required.Add(source.FileId);
+            if (source.FileId < first) first = source.FileId;
+        }
+        await foreach (var file in storage.EnumerateMaintenanceAsync(cancellation).ConfigureAwait(false))
+        {
+            if (file.FileType != KVFileType.TransactionLog) continue;
+            required.Remove(file.FileId);
+            if (file.FileId >= first && file.DeleteAfter != null)
+                await storage.CancelDeletionAsync(file, cancellation).ConfigureAwait(false);
+        }
+        if (required.Count != 0) throw new FileNotFoundException("A required checkpoint TRL is missing.");
     }
 }

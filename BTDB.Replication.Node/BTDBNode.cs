@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using BTDB.BackendActions;
+using BTDB.EventStoreLayer;
 using BTDB.KVDBLayer;
 using BTDB.ODBLayer;
 using BTDB.Replication.EventLog;
@@ -28,6 +30,8 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
     public const string Database = "main";
     public const string DataTopic = "data";
     internal static readonly TrlSuccessor Genesis = new("1.trl", 1);
+    static readonly IReadOnlyDictionary<string, string> EmptyPeers =
+        new Dictionary<string, string>(StringComparer.Ordinal).AsReadOnly();
 
     readonly NodeSettings _settings;
     readonly IServiceProvider _services;
@@ -42,13 +46,18 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
     readonly CancellationTokenSource _stopping = new();
     readonly TaskCompletionSource<EventPublisher> _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
     readonly ConcurrentDictionary<Type, object> _lateHandlers = new();
+    readonly AsyncLocal<bool> _inInitializer = new();
     ReplicationFileSet? _files;
     BTreeKeyValueDB? _db;
     ObjectDB? _objects;
     LeaderTrlProgress? _progress;
     EventPublisher? _publisher;
     Task? _application;
-    int _started, _checking, _actionsRegistered, _initialized;
+    Task? _schemaCheck;
+    int _started, _checking, _actionsRegistered, _initialized, _disposed;
+    int _lastReportedRole = -1;
+    volatile bool _stopped;
+    volatile bool _runningInitializers;
     bool _schemaReady;
 
     internal BTDBNode(NodeSettings settings, IServiceProvider services, ReplicationStatus status, TimeProvider time,
@@ -80,6 +89,9 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
 
     public ReplicationNodeRole Role => _status.Current.Role;
 
+    /// <summary>Last event ID applied to this node's database (0 before the publisher starts).</summary>
+    public ulong LastAppliedEventId => Publisher?.LastAppliedEventId ?? 0;
+
     /// <summary>The running publisher; completes once startup replay is visible and <see cref="IsReady"/> has become
     /// true (so the node serves requests without 503).</summary>
     public Task<EventPublisher> Ready => _ready.Task;
@@ -90,9 +102,35 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
     /// <summary>True once startup replay, replication readiness and all <see cref="IBTDBNodeInitializer"/>s have
     /// completed and the node is currently ready (not restoring, activating, detached, restarting or stopping). HTTP
     /// requests that need the database answer 503 while false.</summary>
-    public bool IsReady => Volatile.Read(ref _initialized) != 0 &&
-                           Publisher is { Completion.IsCompleted: false } && _status.Current.Ready &&
-                           !_stopping.IsCancellationRequested;
+    public bool IsReady => !_stopped && Volatile.Read(ref _initialized) != 0 &&
+                           Publisher is { Completion.IsCompleted: false } && _status.Current.Ready;
+
+    /// <summary>Live cluster nodes mapped from <c>NodeId</c> to their peer URL, from presence. Empty in single-node
+    /// mode or before the publisher starts.</summary>
+    public IReadOnlyDictionary<string, string> GetLivePeers() =>
+        IsCluster && Publisher is { } publisher ? publisher.Cluster.LiveNodeEndpoints : EmptyPeers;
+
+    /// <summary>Looks up a live peer's URL by its <paramref name="nodeId"/> from cluster presence.</summary>
+    public bool TryGetPeerUrl(string nodeId, [NotNullWhen(true)] out string? peerUrl)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(nodeId);
+        return GetLivePeers().TryGetValue(nodeId, out peerUrl);
+    }
+
+    /// <summary>The selected replication leader's peer URL from presence, or null in single-node mode or when not
+    /// currently known.</summary>
+    public string? LeaderPeerUrl =>
+        IsCluster && Publisher is { } publisher && publisher.Cluster.LeaderNodeId is { } leaderId &&
+        publisher.Cluster.LiveNodeEndpoints.TryGetValue(leaderId, out var url)
+            ? url
+            : null;
+
+    EventPublisher? ActivePublisherForCaller()
+    {
+        if (_ready.Task.IsCompletedSuccessfully) return _ready.Task.Result;
+        if (_inInitializer.Value && Publisher is { } initPublisher) return initPublisher;
+        return null;
+    }
 
     /// <summary>Waits until <see cref="IsReady"/> is currently true (returns immediately if ready, or awaits startup
     /// and recovery after a transient non-ready state). Fails if startup fails or the node stops.</summary>
@@ -100,7 +138,7 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
     {
         var publisher = await _ready.Task.WaitAsync(cancellation).ConfigureAwait(false);
         if (IsReady) return publisher;
-        if (_stopping.IsCancellationRequested || publisher.Completion.IsCompleted)
+        if (_stopped || publisher.Completion.IsCompleted)
         {
             if (publisher.Completion.IsFaulted) await publisher.Completion.ConfigureAwait(false);
             throw new InvalidOperationException("The BTDB node is no longer running.");
@@ -118,23 +156,24 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
             }
         }
         try { await waitReady.ConfigureAwait(false); }
-        catch (OperationCanceledException) when (!cancellation.IsCancellationRequested && _stopping.IsCancellationRequested)
+        catch (OperationCanceledException) when (!cancellation.IsCancellationRequested && _stopped)
         {
             throw new InvalidOperationException("The BTDB node is no longer running.");
         }
-        if (_stopping.IsCancellationRequested || publisher.Completion.IsCompleted)
+        if (_stopped || publisher.Completion.IsCompleted)
             throw new InvalidOperationException("The BTDB node is no longer running.");
         return publisher;
     }
 
-    /// <summary>Opens a query scope immediately once <see cref="Ready"/> completed, otherwise awaits <see cref="Ready"/>
-    /// first and opens the scope in the caller's execution context. Zero-allocation fast path once started.</summary>
+    /// <summary>Opens a query scope immediately once <see cref="Ready"/> completed (or inside an
+    /// <see cref="IBTDBNodeInitializer"/>), otherwise awaits <see cref="Ready"/> first and opens the scope in the
+    /// caller's execution context. Zero-allocation fast path once started.</summary>
     public QueryScopeAwaitable StartQueryAsync(CancellationToken cancellation = default)
     {
         if (cancellation.IsCancellationRequested)
             return new(Task.FromCanceled<EventPublisher>(cancellation));
-        if (_ready.Task.IsCompletedSuccessfully)
-            return new(_ready.Task.Result);
+        if (ActivePublisherForCaller() is { } publisher)
+            return new(publisher);
         return new(Ready.WaitAsync(cancellation));
     }
 
@@ -150,12 +189,13 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
         return false;
     }
 
-    /// <summary>Publishes with the node's publisher, awaiting <see cref="Ready"/> first while the node is starting.</summary>
+    /// <summary>Publishes with the node's publisher, awaiting <see cref="Ready"/> first while the node is starting.
+    /// Inside an <see cref="IBTDBNodeInitializer"/>, publishes immediately without deadlocking on <see cref="Ready"/>.</summary>
     public ValueTask PublishAsync(PureEvent ev, CancellationToken cancellation = default)
     {
         ArgumentNullException.ThrowIfNull(ev);
-        return _ready.Task.IsCompletedSuccessfully
-            ? _ready.Task.Result.PublishAsync(ev, cancellation)
+        return ActivePublisherForCaller() is { } publisher
+            ? publisher.PublishAsync(ev, cancellation)
             : PublishWhenReadyAsync(ev, cancellation);
     }
 
@@ -166,13 +206,14 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
     }
 
     /// <summary>Publishes with the node's publisher and returns the consume's result, awaiting <see cref="Ready"/> first
-    /// while the node is starting.</summary>
+    /// while the node is starting. Inside an <see cref="IBTDBNodeInitializer"/>, publishes immediately without
+    /// deadlocking on <see cref="Ready"/>.</summary>
     public Task<TResult> PublishAndWaitAsync<TResult>(EventWithResult<TResult> ev,
         CancellationToken cancellation = default) where TResult : class
     {
         ArgumentNullException.ThrowIfNull(ev);
-        return _ready.Task.IsCompletedSuccessfully
-            ? _ready.Task.Result.PublishAndWaitAsync(ev, cancellation)
+        return ActivePublisherForCaller() is { } publisher
+            ? publisher.PublishAndWaitAsync(ev, cancellation)
             : PublishAndWaitWhenReadyAsync(ev, cancellation);
     }
 
@@ -186,8 +227,8 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
     /// <summary>Completes once this node's database made <paramref name="eventId"/> visible, awaiting
     /// <see cref="Ready"/> first while the node is starting.</summary>
     public Task WaitForAppliedAsync(ulong eventId, CancellationToken cancellation = default) =>
-        _ready.Task.IsCompletedSuccessfully
-            ? _ready.Task.Result.WaitForAppliedAsync(eventId, cancellation)
+        ActivePublisherForCaller() is { } publisher
+            ? publisher.WaitForAppliedAsync(eventId, cancellation)
             : WaitForAppliedWhenReadyAsync(eventId, cancellation);
 
     async Task WaitForAppliedWhenReadyAsync(ulong eventId, CancellationToken cancellation)
@@ -204,15 +245,90 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
         CancellationToken cancellation = default)
     {
         ArgumentNullException.ThrowIfNull(action);
+        if (_stopped) return;
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation, _stopping.Token);
         EventPublisher publisher;
-        try { publisher = await Ready.WaitAsync(cancellation).ConfigureAwait(false); }
-        catch (OperationCanceledException) when (!cancellation.IsCancellationRequested && _stopping.IsCancellationRequested)
+        try { publisher = await Ready.WaitAsync(linked.Token).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (!cancellation.IsCancellationRequested && _stopped)
         {
             return;
         }
         var leadership = _services.GetRequiredService<ReplicationLeadership>();
-        await leadership.RunWhileLeaderAsync(leader => action(publisher, leader), cancellation).ConfigureAwait(false);
+        try
+        {
+            await leadership.RunWhileLeaderAsync(leader => action(publisher, leader), linked.Token)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellation.IsCancellationRequested && _stopped)
+        {
+        }
     }
+
+    /// <summary>Streams event-cursor changes on this node (with optional keepalive heartbeats) for Server-Sent Events
+    /// or live caches, ending cleanly on cancellation, node shutdown, or detachment during a rolling upgrade.</summary>
+    public async IAsyncEnumerable<NodeChangeNotification> WatchChangesAsync(TimeSpan? heartbeatInterval = null,
+        [EnumeratorCancellation] CancellationToken cancellation = default)
+    {
+        if (heartbeatInterval is { } interval && interval <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(heartbeatInterval), "Heartbeat interval must be positive.");
+        if (_stopped || cancellation.IsCancellationRequested) yield break;
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation, _stopping.Token);
+        EventPublisher publisher;
+        try
+        {
+            publisher = ActivePublisherForCaller() ?? await Ready.WaitAsync(linked.Token).ConfigureAwait(false);
+        }
+        catch (Exception) when (cancellation.IsCancellationRequested || _stopped)
+        {
+            yield break;
+        }
+        var seen = publisher.LastAppliedEventId;
+        yield return new(seen, IsHeartbeat: false);
+        while (!linked.IsCancellationRequested && !publisher.Completion.IsCompleted)
+        {
+            bool changed;
+            CancellationTokenSource? ping = null;
+            ITimer? timer = null;
+            if (heartbeatInterval is { } heartbeat)
+            {
+                ping = CancellationTokenSource.CreateLinkedTokenSource(linked.Token);
+                timer = _time.CreateTimer(static state => ((CancellationTokenSource)state!).Cancel(), ping,
+                    heartbeat, Timeout.InfiniteTimeSpan);
+            }
+            using (ping)
+            using (timer)
+            {
+                try
+                {
+                    await publisher.WaitForAppliedAsync(seen + 1, ping?.Token ?? linked.Token).ConfigureAwait(false);
+                    changed = true;
+                }
+                catch (OperationCanceledException) when (ping != null && !linked.IsCancellationRequested)
+                {
+                    changed = false;
+                }
+                catch (Exception error) when (linked.IsCancellationRequested || publisher.Completion.IsCompleted ||
+                                              error.InnerException is EventConsumptionStoppedException)
+                {
+                    yield break;
+                }
+            }
+            if (changed) seen = publisher.LastAppliedEventId;
+            yield return new(seen, IsHeartbeat: !changed);
+        }
+    }
+
+    /// <summary>Reads the active backend actions coordinator's overview (workers, reservations and queue counts per
+    /// priority) from any node; throws <see cref="IOException"/> while no coordinator runs or the leader is unreachable.</summary>
+    public Task<ActionsOverview> GetActionsOverviewAsync(CancellationToken cancellation = default) =>
+        _services.GetRequiredService<NodeActionsService>().GetOverviewAsync(cancellation);
+
+    /// <summary>Records an operator decision in <c>leader.json</c> to skip a poison event. Call on the active leader;
+    /// false means the write was rejected (not the leader or a concurrent change), so retry. Restart nodes afterwards
+    /// to apply the decision.</summary>
+    public ValueTask<bool> SkipEventAsync(ulong eventId, string reason, CancellationToken cancellation = default) =>
+        EventPublisher.SkipEventAsync(_services.GetRequiredService<ReplicationApplicationData>(), eventId, reason,
+            cancellation);
 
     /// <summary>Snapshot of this node's role, readiness, applied event cursor and cluster membership. Performs no I/O
     /// and works even while the node is starting or not ready.</summary>
@@ -222,13 +338,40 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
         {
             var cluster = publisher.Cluster;
             return new(NodeId, Role.ToString(), IsReady, cluster.LeaderNodeId, [.. cluster.LiveNodeIds],
-                cluster.Settling, publisher.LastAppliedEventId);
+                cluster.Settling, publisher.LastAppliedEventId)
+            {
+                LivePeerUrls = IsCluster ? new Dictionary<string, string>(cluster.LiveNodeEndpoints, StringComparer.Ordinal) : null
+            };
         }
         return new(NodeId, Role.ToString(), IsReady, null, [], true, 0);
     }
 
+    internal string GetNotReadyReason()
+    {
+        if (_stopped) return "The node is stopping.";
+        if (_runningInitializers) return "Running startup initializers.";
+        var current = _status.Current;
+        if (current.Databases.Any(d => d.Detached))
+            return "The database detached during a rolling upgrade.";
+        if (current.Role == ReplicationNodeRole.Restoring)
+            return "Restoring the database from canonical storage.";
+        if (current.Role == ReplicationNodeRole.Activating)
+            return "Activating as the replication leader.";
+        if (current.Role is ReplicationNodeRole.RestartRequired or ReplicationNodeRole.Stopped)
+            return $"Replication stopped ({current.Role}).";
+        if (!_schemaReady)
+            return $"Waiting for schema of application generation {_settings.ApplicationGeneration}.";
+        if (Publisher is { Completion.IsCompleted: true })
+            return "The event publisher is no longer running.";
+        if (Publisher == null)
+            return "Replaying the EventLog.";
+        return $"Replication is not ready ({current.Role}).";
+    }
+
     public async ValueTask<IReadOnlyList<ActivationDatabase>> RestoreAsync(CancellationToken cancellation)
     {
+        if (_settings.EnsureStorageReadyAsync is { } ensureStorage)
+            await ensureStorage(cancellation);
         _objects?.Dispose();
         _objects = null;
         _db?.Dispose();
@@ -243,12 +386,15 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
         _db = await BTreeKeyValueDB.OpenAsync(new KeyValueDBOptions
         {
             FileCollection = _files, TransactionLogCapture = _capture, CompactorScheduler = null,
-            Compression = new NoCompressionStrategy(), RequireExplicitTransactions = true,
+            Compression = new KVDBLayer.NoCompressionStrategy(), RequireExplicitTransactions = true,
             // Named, so a later default cannot change them: every node and every build must split TRLs identically.
             TransactionLogSizeStrategy = ReplicationTransactionLogSizeStrategy.Instance
         }, cancellation);
         _objects = new ObjectDB();
-        _objects.Open(_db, false, new DBOptions().WithoutAutoRegistrationOfRelations());
+        var dbOptions = new DBOptions();
+        _settings.ConfigureObjectDB?.Invoke(dbOptions);
+        dbOptions.WithoutAutoRegistrationOfRelations();
+        _objects.Open(_db, false, dbOptions);
         Actions().RegisterTypes(_objects);
         _schemaReady = false;
         _logger.LogInformation(restored ? "Restored database {Database}" : "Starting new database {Database}", Database);
@@ -332,16 +478,18 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
         return result.ToArray();
     }
 
+    internal bool IncludeHandler(Type handlerType) =>
+        BTDBNodeHosting.MatchesHandlerFilter(handlerType, _settings.HandlerNamespaces, _settings.HandlerFilter);
+
     /// <summary>A restored node runs the application as soon as its history holds this build's schema: every node
     /// consumes the same events into its own database. Checked on every status report until then, one check at a time.</summary>
     async Task StartWithSchemaAsync()
     {
-        if (Interlocked.Exchange(ref _checking, 1) != 0) return;
         try
         {
             if (await EnsureSchemaAsync(false, _stopping.Token)) StartApplication();
         }
-        catch (OperationCanceledException) when (_stopping.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (_stopped) { }
         catch (Exception error)
         {
             _logger.LogCritical(error, "Checking the schema failed; restarting the process");
@@ -352,34 +500,53 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
 
     void StartApplication()
     {
-        if (Interlocked.Exchange(ref _started, 1) == 0) _application = RunApplicationAsync();
+        if (Interlocked.Exchange(ref _started, 1) == 0)
+            Volatile.Write(ref _application, RunApplicationAsync());
     }
 
     async Task RunApplicationAsync()
     {
+        EventPublisher? publisher = null;
         try
         {
             var actions = Actions();
             var dispatcher = _settings.Handlers != null
                 ? _settings.Handlers(_services)
-                : new EventDispatcher().RegisterGenerated(ResolveEventHandler);
+                : new EventDispatcher().RegisterGenerated(ResolveEventHandler, IncludeHandler);
             actions.RegisterEvents(dispatcher);
-            var publisher = new EventPublisher(_objects!, _services.GetRequiredService<IEventLog>().GetTopic(DataTopic),
-                _services.GetRequiredService<IVersionedBlob>(), dispatcher,
-                new()
-                {
-                    Cluster = new EventCluster(_settings.NodeId, _services.GetRequiredService<ReplicationPresence>()),
-                    // The host's clock is the events' clock, so a test can move both.
-                    TimeProvider = _time,
-                    // An older build stops consuming at the newer generation's first unreadable event, lets
-                    // running requests finish and restarts; waits for later consumes end with a timeout.
-                    Detachment = new EventDetachmentOptions(_services.GetRequiredService<ReplicationStatus>(), Database),
-                    // Logged at once: a follower's native history then diverges and replication may restart the node
-                    // before the publisher's own error surfaces.
-                    OnUnreadableEvent = (eventId, error) => _logger.LogWarning(error,
-                        "Event {EventId} cannot be read by this build; consumption stops before it: {Reason}", eventId, error.Message)
-                },
-                _capture);
+            EventPublisherOptions publisherOptions = new()
+            {
+                Cluster = new EventCluster(_settings.NodeId, _services.GetRequiredService<ReplicationPresence>()),
+                // The host's clock is the events' clock, so a test can move both.
+                TimeProvider = _time,
+                TypeNameMapper = _settings.TypeNameMapper,
+                MaximumEventSize = _settings.MaximumEventSize,
+                // An older build stops consuming at the newer generation's first unreadable event, lets
+                // running requests finish and restarts; waits for later consumes end with a timeout.
+                Detachment = new EventDetachmentOptions(_services.GetRequiredService<ReplicationStatus>(), Database),
+                Poison = _settings.EnablePoisonEventSkipping
+                    ? new EventPoisonOptions(
+                        _services.GetRequiredService<ReplicationApplicationData>(),
+                        _services.GetRequiredService<ReplicationStatus>(),
+                        Database,
+                        _services.GetRequiredService<IEventLogStorage>(),
+                        _settings.NodeId)
+                    : null,
+                OnConsumeFailed = (ev, error) => _logger.LogWarning(error,
+                    "Event {EventId} ({EventType}) consume failed deterministically and was rolled back",
+                    ev.EventId, ev.GetType().Name),
+                OnEventSkipped = (eventId, reason) => _logger.LogWarning(
+                    "Event {EventId} was skipped by leader decision: {Reason}", eventId, reason),
+                // Logged at once: a follower's native history then diverges and replication may restart the node
+                // before the publisher's own error surfaces.
+                OnUnreadableEvent = (eventId, error) => _logger.LogWarning(error,
+                    "Event {EventId} cannot be read by this build; consumption stops before it: {Reason}", eventId, error.Message)
+            };
+            if (_settings.ConfigureEventPublisher is { } configurePublisher)
+                publisherOptions = configurePublisher(publisherOptions)
+                    ?? throw new InvalidOperationException("ConfigureEventPublisher returned null.");
+            publisher = new EventPublisher(_objects!, _services.GetRequiredService<IEventLog>().GetTopic(DataTopic),
+                _services.GetRequiredService<IVersionedBlob>(), dispatcher, publisherOptions, _capture);
             await publisher.StartAsync(_stopping.Token);
             Volatile.Write(ref _publisher, publisher);
             using (var readyCts = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token))
@@ -398,15 +565,28 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
                     return;
                 }
                 try { await waitReady; }
-                catch (InvalidOperationException) when (_stopping.IsCancellationRequested ||
-                                                        _lifetime.ApplicationStopping.IsCancellationRequested)
+                catch (InvalidOperationException) when (_stopped || _lifetime.ApplicationStopping.IsCancellationRequested)
                 {
                     _ready.TrySetCanceled();
                     return;
                 }
             }
-            foreach (var initializer in _services.GetServices<IBTDBNodeInitializer>())
-                await initializer.InitializeAsync(this, publisher, _stopping.Token);
+            _runningInitializers = true;
+            _inInitializer.Value = true;
+            try
+            {
+                foreach (var initializer in _services.GetServices<IBTDBNodeInitializer>())
+                {
+                    var initName = initializer.GetType().Name;
+                    _logger.LogDebug("Running node initializer {Initializer}", initName);
+                    await initializer.InitializeAsync(this, publisher, _stopping.Token);
+                }
+            }
+            finally
+            {
+                _inInitializer.Value = false;
+                _runningInitializers = false;
+            }
             if (publisher.Completion.IsCompleted)
             {
                 await publisher.Completion;
@@ -418,7 +598,7 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
             _logger.LogInformation("Application started at event {EventId}", publisher.LastAppliedEventId);
             await publisher.Completion;
         }
-        catch (OperationCanceledException) when (_stopping.IsCancellationRequested)
+        catch (OperationCanceledException) when (_stopped)
         {
             _ready.TrySetCanceled();
         }
@@ -435,6 +615,15 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
             _ready.TrySetException(error);
             _lifetime.StopApplication();
         }
+        finally
+        {
+            if (publisher != null)
+            {
+                Volatile.Write(ref _publisher, null);
+                try { await publisher.DisposeAsync(); }
+                catch (Exception) { /* already logged above */ }
+            }
+        }
     }
 
     /// <summary>The backend actions; the node's own get every generated handler the first time, resolved from the
@@ -442,24 +631,38 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
     BackendActions.BackendActions Actions()
     {
         var actions = _services.GetRequiredService<BackendActions.BackendActions>();
-        if (_settings.RegisterGeneratedActions && Interlocked.Exchange(ref _actionsRegistered, 1) == 0)
-            actions.RegisterGenerated(ResolveActionHandler);
+        if (Interlocked.Exchange(ref _actionsRegistered, 1) == 0)
+        {
+            actions.DefaultPublisher ??= this;
+            var existingFinishedFailed = actions.OnFinishedFailed;
+            actions.OnFinishedFailed = (id, kind, error) =>
+            {
+                _logger.LogError(error, "Backend action {TenantId}/{ActionId} OnFinished ({Outcome}) threw an exception",
+                    id.TenantId, id.ActionId, kind);
+                existingFinishedFailed?.Invoke(id, kind, error);
+            };
+            var existingScheduledFailed = actions.OnScheduledStartFailed;
+            actions.OnScheduledStartFailed = (name, error) =>
+            {
+                _logger.LogError(error, "Scheduled backend action {ActionName} failed to start", name);
+                existingScheduledFailed?.Invoke(name, error);
+            };
+            if (_settings.RegisterGeneratedActions)
+                actions.RegisterGenerated(ResolveActionHandler, IncludeHandler);
+        }
         return actions;
     }
 
-    object ResolveEventHandler(Type type)
-    {
-        if (_services.GetService(type) is { } existing) return existing;
-        if (GeneratedEventHandlers.All.FirstOrDefault(h => h.HandlerType == type)?.CreateFromServices is { } factory)
-            return _lateHandlers.GetOrAdd(type, _ => factory(_services));
-        return _services.GetRequiredService(type);
-    }
+    object ResolveEventHandler(Type type) =>
+        ResolveHandler(type, GeneratedEventHandlers.All.FirstOrDefault(h => h.HandlerType == type)?.CreateFromServices);
 
-    object ResolveActionHandler(Type type)
+    object ResolveActionHandler(Type type) =>
+        ResolveHandler(type, GeneratedActions.All.FirstOrDefault(a => a.HandlerType == type)?.CreateFromServices);
+
+    object ResolveHandler(Type type, Func<IServiceProvider, object>? factory)
     {
         if (_services.GetService(type) is { } existing) return existing;
-        if (GeneratedActions.All.FirstOrDefault(a => a.HandlerType == type)?.CreateFromServices is { } factory)
-            return _lateHandlers.GetOrAdd(type, _ => factory(_services));
+        if (factory != null) return _lateHandlers.GetOrAdd(type, _ => factory(_services));
         return _services.GetRequiredService(type);
     }
 
@@ -488,9 +691,19 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
 
     public void ReportStatus(ReplicationNodeRole role)
     {
+        var previous = Interlocked.Exchange(ref _lastReportedRole, (int)role);
+        if (previous != (int)role)
+        {
+            if (previous < 0)
+                _logger.LogInformation("Node {NodeId} replication role is {Role}", _settings.NodeId, role);
+            else
+                _logger.LogInformation("Node {NodeId} replication role changed from {PreviousRole} to {Role}",
+                    _settings.NodeId, (ReplicationNodeRole)previous, role);
+        }
         if (role is ReplicationNodeRole.Follower or ReplicationNodeRole.Activating or ReplicationNodeRole.Leader &&
-            Volatile.Read(ref _started) == 0)
-            _ = StartWithSchemaAsync();
+            Volatile.Read(ref _started) == 0 && !_stopped &&
+            Interlocked.Exchange(ref _checking, 1) == 0)
+            Volatile.Write(ref _schemaCheck, StartWithSchemaAsync());
     }
 
     public void DatabaseRemoved(string database) { }
@@ -498,27 +711,45 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
     public ValueTask<ulong> CaptureInitializationCursorAsync(string database, CancellationToken cancellation) =>
         ValueTask.FromResult(0ul);
 
-    public Task StartAsync(CancellationToken cancellation)
+    public async Task StartAsync(CancellationToken cancellation)
     {
         _ = _services.GetRequiredService<NodeMetrics>(); // instantiate node metrics with the hosted service
-        return Task.CompletedTask;
+        var storage = _services.GetRequiredService<NodeStorage>();
+        var appRelations = ResolveRelations().Length - BackendActions.BackendActions.RelationTypes.Count;
+        var eventHandlers = _settings.Handlers == null
+            ? GeneratedEventHandlers.All.Count(h => IncludeHandler(h.HandlerType))
+            : -1;
+        var actionHandlers = _settings.RegisterGeneratedActions
+            ? GeneratedActions.All.Count(a => IncludeHandler(a.HandlerType))
+            : -1;
+        _logger.LogInformation(
+            "Starting BTDB node {NodeId} (cluster={ClusterId}, mode={Mode}, generation={Generation}, storage={StorageKind} at {StorageLocation}, appRelations={AppRelations}, eventHandlers={EventHandlers}, actionHandlers={ActionHandlers})",
+            _settings.NodeId, _settings.ClusterId, _settings.IsCluster ? "cluster" : "single-node",
+            _settings.ApplicationGeneration, storage.Kind, storage.Location, appRelations, eventHandlers, actionHandlers);
+        if (_settings.IsCluster && Uri.TryCreate(_settings.Endpoint, UriKind.Absolute, out var peerUri) &&
+            string.Equals(peerUri.Scheme, "http", StringComparison.OrdinalIgnoreCase) && !peerUri.IsLoopback)
+            _logger.LogWarning(
+                "Cluster PeerUrl {PeerUrl} uses plain HTTP on a non-loopback host; peer requests carry PeerKey in Authorization headers, so use HTTPS between machines.",
+                _settings.Endpoint);
+        if (appRelations == 0 && _settings.Relations == null && _settings.RelationNamespaces is not { Length: 0 })
+            _logger.LogWarning(
+                "No application relations were discovered; if relations live in another assembly, pass DomainAssemblies or verify BTDB.SourceGenerator is referenced.");
+        if (_settings.Handlers == null && eventHandlers == 0)
+            _logger.LogWarning(
+                "No generated event handlers were discovered; if handlers live in another assembly, pass DomainAssemblies or verify BTDB.SourceGenerator is referenced.");
+        if (_settings.EnsureStorageReadyAsync is { } ensureStorage)
+            await ensureStorage(cancellation);
     }
 
     /// <summary>Stops the application while the EventLog and replication still run. Registered as a hosted service
     /// after them, so it stops first: the container disposes singletons in reverse creation order, and this node is
     /// created before the EventLog it reads, so waiting for its disposal would read from disposed storage.</summary>
-    public async Task StopAsync(CancellationToken cancellation)
-    {
-        await _stopping.CancelAsync();
-        if (_publisher != null) await _publisher.DisposeAsync();
-        if (_application != null)
-            try { await _application; }
-            catch (Exception) { /* logged by the application loop */ }
-    }
+    public Task StopAsync(CancellationToken cancellation) => StopRuntimeAsync(cancelStopping: Volatile.Read(ref _disposed) == 0);
 
     public async ValueTask DisposeAsync()
     {
-        await StopAsync(CancellationToken.None);
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        await StopRuntimeAsync(cancelStopping: true);
         foreach (var handler in _lateHandlers.Values)
             if (handler is IAsyncDisposable asyncDisposable) await asyncDisposable.DisposeAsync();
             else if (handler is IDisposable disposable) disposable.Dispose();
@@ -528,16 +759,38 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
         if (_files != null) await _files.DisposeAsync();
         _cache.Dispose();
         if (Canonical is IDisposable canonical) canonical.Dispose();
+        _schema.Dispose();
+        _stopping.Dispose();
+    }
+
+    async Task StopRuntimeAsync(bool cancelStopping)
+    {
+        _stopped = true;
+        if (cancelStopping)
+            await _stopping.CancelAsync();
+        if (Volatile.Read(ref _publisher) is { } publisher)
+            await publisher.DisposeAsync();
+        if (Volatile.Read(ref _schemaCheck) is { } check)
+            try { await check; }
+            catch (Exception) { /* logged by StartWithSchemaAsync */ }
+        if (Volatile.Read(ref _application) is { } application)
+            try { await application; }
+            catch (Exception) { /* logged by the application loop */ }
     }
 }
+
+/// <summary>Item yielded by <see cref="BTDBNode.WatchChangesAsync"/>.</summary>
+public readonly record struct NodeChangeNotification(ulong EventId, bool IsHeartbeat);
 
 /// <summary>
 /// Runs once on node startup after the event publisher has replayed history and replication is ready, before
 /// <see cref="BTDBNode.IsReady"/> becomes true and <see cref="BTDBNode.Ready"/> completes. Use this for startup
 /// bootstrap or cleanup events (for example seeding initial records or expiring stale connections of this node) that
-/// must finish before HTTP requests or background services use the node. Use the supplied <c>publisher</c> directly
-/// (do not await <see cref="BTDBNode.Ready"/> or <see cref="BTDBNode.WaitUntilReadyAsync"/> inside an initializer,
-/// which would deadlock).
+/// must finish before HTTP requests or background services use the node. Note that every node in a cluster runs
+/// initializers on startup, so published seed events should be idempotent. <see cref="BTDBNode.StartQueryAsync"/> and
+/// <see cref="IEventPublisher"/> methods dispatch directly to the running publisher while an initializer executes
+/// (avoiding deadlocks on <see cref="BTDBNode.Ready"/>); do not await <see cref="BTDBNode.Ready"/> or
+/// <see cref="BTDBNode.WaitUntilReadyAsync"/> directly inside an initializer.
 /// </summary>
 public interface IBTDBNodeInitializer
 {
@@ -546,10 +799,13 @@ public interface IBTDBNodeInitializer
 
 /// <summary>What <see cref="BTDBNodeHosting.AddBTDBNode"/> resolved from <see cref="BTDBNodeOptions"/>.</summary>
 sealed record NodeSettings(string ClusterId, string NodeId, string Endpoint, bool IsCluster, ulong ApplicationGeneration,
-    Type[]? Relations, string[]? RelationNamespaces, Action<IObjectDBTransaction, ulong> Upgrade,
-    Func<IServiceProvider, EventDispatcher>? Handlers, string CacheDirectory, IBindableReplicationStorage Canonical,
-    bool FlushToDisk, CheckpointPolicy Checkpoints, TimeSpan DeletionDelay, int? ActionWorkerCpu,
-    Action<BackendActions.BackendActionsOptions>? ConfigureActions, bool RegisterGeneratedActions);
+    Type[]? Relations, string[]? RelationNamespaces, string[]? HandlerNamespaces, Func<Type, bool>? HandlerFilter,
+    Action<IObjectDBTransaction, ulong> Upgrade, Action<DBOptions>? ConfigureObjectDB, ITypeNameMapper? TypeNameMapper,
+    bool EnablePoisonEventSkipping, Func<EventPublisherOptions, EventPublisherOptions>? ConfigureEventPublisher,
+    int MaximumEventSize, Func<IServiceProvider, EventDispatcher>? Handlers, string CacheDirectory, IBindableReplicationStorage Canonical,
+    Func<CancellationToken, Task>? EnsureStorageReadyAsync, bool FlushToDisk, CheckpointPolicy Checkpoints,
+    TimeSpan DeletionDelay, int? ActionWorkerCpu, bool? ActionRunWorker,
+    Action<BackendActions.BackendActionsOptions>? ConfigureActions, bool RegisterGeneratedActions, int? PeerPort);
 
 /// <summary>
 /// Awaitable returned by <see cref="BTDBNode.StartQueryAsync"/>. Opens the <see cref="Ambient.Scope"/> inside the
@@ -603,8 +859,17 @@ public readonly struct QueryScopeAwaitable
 /// application could not yet serve.</summary>
 sealed class BTDBNodeHealthCheck(BTDBNode node) : IHealthCheck
 {
-    public Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default) =>
-        Task.FromResult(node.IsReady
-            ? HealthCheckResult.Healthy()
-            : HealthCheckResult.Unhealthy("The application is not ready."));
+    public Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)
+    {
+        IReadOnlyDictionary<string, object> data = new Dictionary<string, object>
+        {
+            ["nodeId"] = node.NodeId,
+            ["role"] = node.Role.ToString(),
+            ["isCluster"] = node.IsCluster,
+            ["lastAppliedEventId"] = node.LastAppliedEventId
+        };
+        return Task.FromResult(node.IsReady
+            ? HealthCheckResult.Healthy($"Role={node.Role}", data)
+            : HealthCheckResult.Unhealthy(node.GetNotReadyReason(), data: data));
+    }
 }

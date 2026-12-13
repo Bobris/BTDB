@@ -1,3 +1,4 @@
+using System.Diagnostics.Metrics;
 using System.Text.Json;
 using BTDB.ODBLayer;
 using BTDB.Replication.EventSourcing;
@@ -32,6 +33,11 @@ public sealed class BackendActionsOptions
     public TimeSpan PlanInterval { get; set; } = TimeSpan.FromSeconds(1);
     /// <summary>Wall clock for due delayed actions, the same as the publisher's, and monotonic time for leases.</summary>
     public TimeProvider TimeProvider { get; set; } = TimeProvider.System;
+    /// <summary>Factory creating the host's <see cref="Meter"/> (for example <c>IMeterFactory.Create</c>); null uses
+    /// <c>new Meter(options)</c>.</summary>
+    public Func<MeterOptions, Meter>? CreateMeter { get; set; }
+    /// <summary>Tag value for <c>btdb.node.instance</c> on the host's meter; null generates a new GUID.</summary>
+    public string? MeterInstanceId { get; set; }
 }
 
 /// <summary>

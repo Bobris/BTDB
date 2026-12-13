@@ -11,10 +11,11 @@ builder.AddBTDBNode(new BTDBNodeOptions
     ApplicationGeneration = 1
 }, builder.Configuration.GetSection("Todo"));
 var app = builder.Build();
-app.UseBTDBNode(); // peer routes in a cluster and 503 while not ready
+app.UseBTDBNode(); // peer routes in a cluster, 503 while not ready and [BTDBQuery] scopes
 app.MapBTDBHealthChecks();
 ```
 
+Enable `<AllowUnsafeBlocks>true</AllowUnsafeBlocks>` in the application project when referencing `BTDB.SourceGenerator`.
 Usage: [Doc/ReplicationNode.md](https://github.com/Bobris/BTDB/blob/master/Doc/ReplicationNode.md). A complete
 application with a Solid frontend: [TodoDemo](https://github.com/Bobris/BTDB/tree/master/TodoDemo). Preview: tested
 in process and with separate node processes over Azurite, not yet on live Azure.

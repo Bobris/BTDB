@@ -11,6 +11,9 @@ public class StorageReportTest
         using var root = new TempDirectory();
         await using var node = await TestNode.StartAsync(root.Path, TestDomain.Options());
         await node.AddNoteAsync("stored");
+        var blobs = node.Services.GetRequiredService<INodeBlobStore>();
+        var blobPayload = "stored blob bytes"u8.ToArray();
+        await blobs.PutAsync(blobPayload);
         var reports = node.Services.GetRequiredService<NodeStorageReport>();
 
         var report = await TestNode.EventuallyAsync(async () =>
@@ -35,6 +38,16 @@ public class StorageReportTest
         Assert.Equal(0, split.Level);
         Assert.Equal($"data/{split.Number:D20}.elog", split.Key);
         Assert.True(split.Length > 0);
+        Assert.NotNull(report.Blobs);
+        Assert.Null(report.Blobs.Error);
+        Assert.Equal(NodeStorage.BlobsPrefix, report.Blobs.Prefix);
+        Assert.Equal(1, report.Blobs.Count);
+        Assert.Equal(blobPayload.Length, report.Blobs.TotalLength);
+        Assert.NotNull(report.Leader);
+        Assert.Null(report.Leader.Error);
+        Assert.True(report.Leader.Term >= 1);
+        Assert.Equal(TestDomain.Generation, report.Leader.ApplicationGeneration);
+        Assert.Equal(BTDBNodeHosting.SingleNode, report.Leader.NodeId);
         Assert.False((await reports.ReadVersionsAsync(CancellationToken.None)).Supported);
     }
 

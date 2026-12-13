@@ -50,6 +50,14 @@ internal static class EventLogWire
         }
 
         public byte[] ToArray() => _buffer.AsSpan(0, _length).ToArray();
+
+        public byte[] ToFramedArray()
+        {
+            var framed = new byte[_length + 4];
+            BinaryPrimitives.WriteUInt32LittleEndian(framed, (uint)_length);
+            _buffer.AsSpan(0, _length).CopyTo(framed.AsSpan(4));
+            return framed;
+        }
     }
 
     ref struct Reader(ReadOnlySpan<byte> bytes)
@@ -177,15 +185,9 @@ internal static class EventLogWire
     }
 
     /// <summary>One length-prefixed live message; the prefix counts the bytes after it.</summary>
-    public static byte[] Encode(EventLogLiveMessage message)
-    {
-        var body = new Writer().U8(Version).U8((byte)message.Kind).U64(message.Offset).Text(message.TailVersion)
-            .Text(message.OwnerEndpoint).Records(message.Records).ToArray();
-        var framed = new byte[body.Length + 4];
-        BinaryPrimitives.WriteUInt32LittleEndian(framed, (uint)body.Length);
-        body.CopyTo(framed, 4);
-        return framed;
-    }
+    public static byte[] Encode(EventLogLiveMessage message) =>
+        new Writer().U8(Version).U8((byte)message.Kind).U64(message.Offset).Text(message.TailVersion)
+            .Text(message.OwnerEndpoint).Records(message.Records).ToFramedArray();
 
     public static EventLogLiveMessage DecodeLive(ReadOnlySpan<byte> body)
     {

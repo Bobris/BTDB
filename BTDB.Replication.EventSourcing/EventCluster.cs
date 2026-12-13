@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace BTDB.Replication.EventSourcing;
 
@@ -13,7 +14,14 @@ public sealed record EventClusterOptions
 /// <summary>Sampled membership of consumers that finished startup replay. Not a leadership or fencing grant. Settling
 /// means the view may be incomplete: the replication leader changed recently, or this node has not reached it.</summary>
 public sealed record EventClusterSnapshot(string SelfNodeId, string? LeaderNodeId,
-    IReadOnlyList<string> LiveNodeIds, bool Settling);
+    IReadOnlyList<string> LiveNodeIds, bool Settling)
+{
+    static readonly IReadOnlyDictionary<string, string> EmptyEndpoints =
+        new Dictionary<string, string>(StringComparer.Ordinal).AsReadOnly();
+
+    /// <summary>Live node IDs mapped to their replication peer endpoint (URL in a cluster).</summary>
+    public IReadOnlyDictionary<string, string> LiveNodeEndpoints { get; init; } = EmptyEndpoints;
+}
 
 /// <summary>Consumer membership through <see cref="ReplicationPresence"/>: every node announces itself to the selected
 /// replication leader, which aggregates the view in memory. Nothing is written to shared storage, and node clocks need
@@ -21,7 +29,7 @@ public sealed record EventClusterSnapshot(string SelfNodeId, string? LeaderNodeI
 /// <c>LeaderCandidate.NodeId</c>.</summary>
 public sealed class EventCluster
 {
-    sealed record Member(string NodeId, Guid SessionId);
+    internal sealed record Member(string NodeId, Guid SessionId);
 
     readonly ReplicationPresence _presence;
     readonly EventClusterOptions _options;
@@ -53,10 +61,13 @@ public sealed class EventCluster
 
     EventClusterSnapshot Snapshot(ReplicationPresenceSnapshot presence)
     {
-        var live = new SortedSet<string>(StringComparer.Ordinal);
-        foreach (var value in presence.Members.Values)
-            if (Decode(value) is { } member) live.Add(member.NodeId);
-        return new(SelfNodeId, presence.LeaderNodeId, Array.AsReadOnly(live.ToArray()), presence.Settling);
+        var live = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        foreach (var (endpoint, value) in presence.Members)
+            if (Decode(value) is { } member) live[member.NodeId] = endpoint;
+        return new(SelfNodeId, presence.LeaderNodeId, Array.AsReadOnly(live.Keys.ToArray()), presence.Settling)
+        {
+            LiveNodeEndpoints = live.AsReadOnly()
+        };
     }
 
     internal void Attach()
@@ -69,7 +80,7 @@ public sealed class EventCluster
     /// another node fails startup; a settling view may not show it yet.</summary>
     internal async Task RegisterAsync(CancellationToken cancellation)
     {
-        var value = JsonSerializer.Serialize(new Member(SelfNodeId, _session));
+        var value = JsonSerializer.Serialize(new Member(SelfNodeId, _session), EventClusterJson.Default.Member);
         if (!_presence.TryClaim(value))
             throw new InvalidOperationException("This node's presence is already announced by another consumer.");
         _announced = value;
@@ -104,9 +115,13 @@ public sealed class EventCluster
     {
         try
         {
-            return JsonSerializer.Deserialize<Member>(value) is { NodeId: { Length: > 0 }, SessionId: var session } member &&
+            return JsonSerializer.Deserialize(value, EventClusterJson.Default.Member) is { NodeId: { Length: > 0 }, SessionId: var session } member &&
                    session != Guid.Empty ? member : null;
         }
         catch (JsonException) { return null; }
     }
 }
+
+/// <summary>Source-generated JSON metadata so presence announcements work under NativeAOT.</summary>
+[JsonSerializable(typeof(EventCluster.Member))]
+internal sealed partial class EventClusterJson : JsonSerializerContext;

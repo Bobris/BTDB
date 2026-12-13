@@ -16,7 +16,7 @@ interface IComponentCursor
 }
 
 /// Component cursor that repositions by seeking; used where seeks are as cheap as steps (the memtable).
-sealed class SeekingComponentCursor(ILsmComponent component) : IComponentCursor
+sealed class SeekingComponentCursor(IMemtable component) : IComponentCursor
 {
     LsmEntry _current;
 

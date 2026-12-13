@@ -23,16 +23,6 @@ class ChunkStorageInKV : IChunkStorage
             set { ContentLengthCompressedIsLeaf = (ContentLengthCompressedIsLeaf & 3) + value * 4; }
         }
 
-        internal bool Compressed
-        {
-            get { return (ContentLengthCompressedIsLeaf & 2) != 0; }
-            set
-            {
-                if (value) ContentLengthCompressedIsLeaf |= 2u;
-                else ContentLengthCompressedIsLeaf &= ~2u;
-            }
-        }
-
         internal bool Leaf
         {
             get { return (ContentLengthCompressedIsLeaf & 1) != 0; }
@@ -183,22 +173,16 @@ class ChunkStorageInKV : IChunkStorage
         public Task<ByteBuffer> Get(ByteBuffer key)
         {
             _chunkStorageInKV.CheckOrInitKeyLen(key.Length);
-            var tcs = new TaskCompletionSource<ByteBuffer>();
             var key20 = new ByteStructs.Key20(key);
             var d = _chunkStorageInKV._dict20;
-            StorageValue val;
-            if (d.TryGetValue(key20, out val))
+            if (d.TryGetValue(key20, out var val))
             {
                 var buf = new byte[val.ContentLength];
                 _chunkStorageInKV._fileCollection.GetFile(val.FileId).RandomRead(buf, val.FileOfs, false);
-                tcs.SetResult(ByteBuffer.NewAsync(buf));
-            }
-            else
-            {
-                tcs.SetResult(ByteBuffer.NewEmpty());
+                return Task.FromResult(ByteBuffer.NewAsync(buf));
             }
 
-            return tcs.Task;
+            return Task.FromResult(ByteBuffer.NewEmpty());
         }
     }
 
@@ -220,7 +204,6 @@ class ChunkStorageInKV : IChunkStorage
     StorageValue StoreContent(ByteBuffer content)
     {
         var result = new StorageValue();
-        result.Compressed = false;
         result.ContentLength = (uint)content.Length;
         if (_pureValueFile == null)
             StartNewPureValueFile();

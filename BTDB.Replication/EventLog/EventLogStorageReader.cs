@@ -13,7 +13,7 @@ internal sealed record EventLogTail(ulong SplitId, string Version, byte[] Conten
     public ulong NextOffset => Object.NextOffset;
 }
 
-internal sealed record EventLogLocated(string Key, string Version, ReadOnlyMemory<byte> Content, EventLogObject Object);
+internal sealed record EventLogLocated(ReadOnlyMemory<byte> Content, EventLogObject Object);
 
 /// <summary>Reads committed history from storage: tail discovery and frames from an offset. Sealed and merged objects
 /// are immutable, so a located object is cached by key and version.</summary>
@@ -35,8 +35,6 @@ internal sealed class EventLogStorageReader(IEventLogStorage storage, string top
     readonly Dictionary<(string Key, string Version), EventLogLocated> _cache = new();
     readonly Queue<(string, string)> _cacheOrder = new();
     const int CacheEntries = 64;
-
-    public string Topic => topic;
 
     /// <summary>The cached listing, or a new one; Fresh says it was taken now.</summary>
     async ValueTask<(Listing Listing, bool Fresh)> ListAsync(bool refresh, CancellationToken cancellation)
@@ -94,7 +92,7 @@ internal sealed class EventLogStorageReader(IEventLogStorage storage, string top
                 if (_cache.TryGetValue((key, info.Version), out var cached)) return cached;
         var blob = await storage.ReadAsync(key, cancellation).ConfigureAwait(false);
         if (blob == null) return null;
-        var located = new EventLogLocated(key, blob.Version, blob.Content, EventLogFormat.Parse(blob.Content.Span, topic));
+        var located = new EventLogLocated(blob.Content, EventLogFormat.Parse(blob.Content.Span, topic));
         if (located.Object.IsSealed)
             lock (_lock)
                 if (_cache.TryAdd((key, blob.Version), located))
@@ -131,7 +129,7 @@ internal sealed class EventLogStorageReader(IEventLogStorage storage, string top
         await storage.ReadRangeAsync(info.Key, info.Version, frameStart, range, cancellation).ConfigureAwait(false);
         var firstFrameOffset = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(range.AsSpan(5));
         var parsed = EventLogFormat.ParseMergedRange(range, merged, firstFrameOffset);
-        return (new(info.Key, info.Version, range, parsed), merged.LastSplitId);
+        return (new(range, parsed), merged.LastSplitId);
     }
 
     static int GreatestAtMost(IList<ulong> keys, ulong value)

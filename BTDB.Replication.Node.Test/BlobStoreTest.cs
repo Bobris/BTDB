@@ -81,5 +81,45 @@ public class BlobStoreTest
         // Enforcing maxBytes in PutAsync leaves no blob behind.
         var big = new byte[32];
         await Assert.ThrowsAsync<InvalidDataException>(() => blobs.PutAsync(new MemoryStream(big), 16));
+
+        // GetLengthAsync, PutAsync(ReadOnlyMemory<byte>), and DeleteAsync work end-to-end.
+        Assert.Equal(payload.Length, await blobs.GetLengthAsync(sha256));
+        Assert.Null(await blobs.GetLengthAsync("../escape"));
+        Assert.Null(await blobs.GetLengthAsync(new string('0', 64)));
+
+        var memPayload = Encoding.UTF8.GetBytes("in-memory blob payload");
+        var (memHash, memSize) = await blobs.PutAsync(memPayload);
+        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(memPayload)), memHash);
+        Assert.Equal(memPayload.Length, memSize);
+        Assert.Equal(memPayload.Length, await blobs.GetLengthAsync(memHash));
+        // Deduplicated re-put returns the same hash and size.
+        Assert.Equal((memHash, memPayload.Length), await blobs.PutAsync(memPayload));
+
+        Assert.True(await blobs.DeleteAsync(memHash));
+        Assert.False(await blobs.DeleteAsync(memHash));
+        Assert.False(await blobs.DeleteAsync("../escape"));
+        Assert.False(await blobs.ExistsAsync(memHash));
+        Assert.Null(await blobs.GetLengthAsync(memHash));
+    }
+
+    [Fact]
+    public async Task CustomSpoolDirectoryAndFlushToDiskWorkForLocalBlobs()
+    {
+        using var root = new TempDirectory();
+        var spoolDir = Path.Combine(root.Path, "custom-spool");
+        var options = TestDomain.Options() with { FlushToDisk = true, BlobSpoolDirectory = "custom-spool" };
+        await using var node = await TestNode.StartAsync(root.Path, options);
+        var blobs = node.Services.GetRequiredService<INodeBlobStore>();
+
+        var payload = Encoding.UTF8.GetBytes("flushed blob content");
+        var (sha256, size) = await blobs.PutAsync(new MemoryStream(payload), 1024);
+        Assert.Equal(payload.Length, size);
+        Assert.True(Directory.Exists(spoolDir));
+        Assert.Empty(Directory.GetFiles(spoolDir));
+        Assert.Equal(payload.Length, await blobs.GetLengthAsync(sha256));
+
+        var memPayload = Encoding.UTF8.GetBytes("flushed memory blob");
+        var (memSha, _) = await blobs.PutAsync(memPayload);
+        Assert.Equal(memPayload.Length, await blobs.GetLengthAsync(memSha));
     }
 }

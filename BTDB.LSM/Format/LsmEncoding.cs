@@ -144,7 +144,9 @@ ref struct LsmDecoder
         return result;
     }
 
-    public byte[] ReadByteArray() => Take(ReadVUInt32()).ToArray();
+    public ReadOnlySpan<byte> ReadBytes() => Take(ReadVUInt32());
+
+    public byte[] ReadByteArray() => ReadBytes().ToArray();
 
     public static BTDBException Corrupted() => new("BTDB.LSM object is corrupted or truncated.");
 }

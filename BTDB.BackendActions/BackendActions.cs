@@ -58,26 +58,31 @@ public sealed partial class BackendActions
     /// skipped and the next one starts as usual. Like any consume it runs on every replica.</summary>
     public Action<string, Exception>? OnScheduledStartFailed { get; set; }
 
+    /// <summary>Fallback publisher used by <see cref="EnqueueAsync"/>, <see cref="CancelAsync"/>,
+    /// <see cref="SuspendAsync"/>, <see cref="SuspendTenantsAsync"/> and <see cref="ImportAsync"/> when called outside
+    /// an active <see cref="Ambient"/> scope. Inside a query or consume scope, <see cref="Ambient"/> always wins.</summary>
+    public IEventPublisher? DefaultPublisher { get; set; }
+
     /// <summary>Registers an action type and its handler. The type's metadata comes from the source generator when
     /// it generated the handler's input, otherwise from the input's attributes through reflection, which trimming
     /// supports: the annotation keeps the input's parameterless constructor for scheduled starts.</summary>
     public BackendActions Register<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicParameterlessConstructor)]
         TInput, TResult>(IActionHandler<TInput, TResult> handler)
         where TInput : ActionInput<TResult> where TResult : class =>
-        Register(handler, GeneratedActions.Metadata<TInput, TResult>() ?? ActionMetadata.Reflect<TInput>());
+        Register(handler, GeneratedActions.Metadata<TInput>() ?? ActionMetadata.Reflect<TInput>());
 
     /// <summary>Registers a worker action type that returns no result and its handler.</summary>
     public BackendActions Register<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicParameterlessConstructor)]
         TInput>(IActionHandler<TInput> handler)
         where TInput : ActionInput =>
-        Register(handler, GeneratedActions.Metadata<TInput, EmptyActionResult>() ?? ActionMetadata.Reflect<TInput>());
+        Register(handler, GeneratedActions.Metadata<TInput>() ?? ActionMetadata.Reflect<TInput>());
 
     /// <summary>Registers a consume-only action type and its handler; its <see cref="IConsumeActionHandler{TInput}.Consume"/>
     /// runs directly inside the consume when due or enqueued, without a worker round-trip.</summary>
     public BackendActions Register<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicParameterlessConstructor)]
         TInput>(IConsumeActionHandler<TInput> handler)
         where TInput : ActionInput =>
-        Register(handler, GeneratedActions.Metadata<TInput, EmptyActionResult>() ?? ActionMetadata.Reflect<TInput>());
+        Register(handler, GeneratedActions.Metadata<TInput>() ?? ActionMetadata.Reflect<TInput>());
 
     /// <summary>Registers every handler the source generator found in the loaded assemblies, or those whose type
     /// <paramref name="include"/> accepts. Handlers come from <paramref name="handlers"/>, for example an IOC container's
@@ -91,81 +96,46 @@ public sealed partial class BackendActions
     }
 
     internal BackendActions Register<TInput>(IConsumeActionHandler<TInput> handler, ActionMetadata metadata)
-        where TInput : ActionInput
-    {
-        ArgumentNullException.ThrowIfNull(handler);
-        if (_frozen) throw new InvalidOperationException("Register action types before registering events.");
-        if (metadata.Cpu < 0 || metadata.MaxConcurrent < 0 || !Enum.IsDefined(metadata.Priority))
-            throw new ArgumentException($"Invalid limits of action {typeof(TInput).FullName}.");
-        if (metadata.Schedule != null && metadata.Create == null)
-            throw new ArgumentException($"Scheduled action {typeof(TInput).FullName} needs a parameterless constructor.");
-        var type = new ActionType
-        {
-            Name = metadata.Name ?? typeof(TInput).FullName!,
-            InputType = typeof(TInput),
-            Cpu = metadata.Cpu,
-            MaxConcurrent = metadata.MaxConcurrent,
-            ConcurrencyGroup = metadata.ConcurrencyGroup,
-            SingleRunningPerTenant = metadata.SingleRunningPerTenant,
-            Priority = metadata.Priority,
-            Execute = static (_, _) => Task.FromResult((ActionResultKind.Completed, (object?)null)),
-            Finished = (input, kind, _, _, _) =>
+        where TInput : ActionInput =>
+        RegisterCore<TInput>(handler, metadata,
+            static (_, _) => Task.FromResult((ActionResultKind.Completed, (object?)null)),
+            (input, kind, _, _, _) =>
             {
                 if (kind == ActionOutcomeKind.Completed) handler.Consume((TInput)input);
             },
-            BeforeStart = null,
-            ConsumeOnly = true,
-            NoResult = true,
-            Schedule = metadata.Schedule,
-            Create = metadata.Schedule == null ? null : metadata.Create,
-            Gate = handler as IScheduledActionGate
-        };
-        if (_byName.ContainsKey(type.Name)) throw new ArgumentException($"Action name {type.Name} is already registered.");
-        _byInput.Add(typeof(TInput), type);
-        _byName.Add(type.Name, type);
-        return this;
-    }
+            beforeStart: null, consumeOnly: true, noResult: true);
 
     internal BackendActions Register<TInput, TResult>(IActionHandler<TInput, TResult> handler, ActionMetadata metadata)
-        where TInput : ActionInput<TResult> where TResult : class
-    {
-        ArgumentNullException.ThrowIfNull(handler);
-        if (_frozen) throw new InvalidOperationException("Register action types before registering events.");
-        if (metadata.Cpu < 0 || metadata.MaxConcurrent < 0 || !Enum.IsDefined(metadata.Priority))
-            throw new ArgumentException($"Invalid limits of action {typeof(TInput).FullName}.");
-        if (metadata.Schedule != null && metadata.Create == null)
-            throw new ArgumentException($"Scheduled action {typeof(TInput).FullName} needs a parameterless constructor.");
-        var before = handler as IActionWithBeforeStart<TInput>;
-        var type = new ActionType
-        {
-            Name = metadata.Name ?? typeof(TInput).FullName!,
-            InputType = typeof(TInput),
-            Cpu = metadata.Cpu,
-            MaxConcurrent = metadata.MaxConcurrent,
-            ConcurrencyGroup = metadata.ConcurrencyGroup,
-            SingleRunningPerTenant = metadata.SingleRunningPerTenant,
-            Priority = metadata.Priority,
-            Execute = async (input, context) =>
+        where TInput : ActionInput<TResult> where TResult : class =>
+        RegisterCore<TInput>(handler, metadata,
+            async (input, context) =>
             {
                 var result = await handler.ExecuteAsync((TInput)input, context).ConfigureAwait(false);
                 return (result.Kind, result.Result);
             },
-            Finished = (input, kind, attempt, result, error) =>
+            (input, kind, attempt, result, error) =>
                 handler.OnFinished((TInput)input, new(kind, attempt, (TResult?)result, error)),
-            BeforeStart = before == null ? null : input => before.OnBeforeStart((TInput)input),
-            NoResult = typeof(TResult) == typeof(EmptyActionResult),
-            Schedule = metadata.Schedule,
-            Create = metadata.Schedule == null ? null : metadata.Create,
-            Gate = handler as IScheduledActionGate
-        };
-        if (_byName.ContainsKey(type.Name)) throw new ArgumentException($"Action name {type.Name} is already registered.");
-        _byInput.Add(typeof(TInput), type);
-        _byName.Add(type.Name, type);
-        return this;
-    }
+            handler is IActionWithBeforeStart<TInput> before ? input => before.OnBeforeStart((TInput)input) : null,
+            consumeOnly: false, noResult: typeof(TResult) == typeof(EmptyActionResult));
 
     internal BackendActions Register<TInput>(IActionHandler<TInput> handler, ActionMetadata metadata)
-        where TInput : ActionInput
+        where TInput : ActionInput =>
+        RegisterCore<TInput>(handler, metadata,
+            async (input, context) =>
+            {
+                await handler.ExecuteAsync((TInput)input, context).ConfigureAwait(false);
+                return (ActionResultKind.Completed, null);
+            },
+            (input, kind, attempt, _, error) =>
+                handler.OnFinished((TInput)input, new(kind, attempt, null, error)),
+            handler is IActionWithBeforeStart<TInput> before ? input => before.OnBeforeStart((TInput)input) : null,
+            consumeOnly: false, noResult: true);
+
+    BackendActions RegisterCore<TInput>(object handler, ActionMetadata metadata,
+        Func<IActionInput, IActionContext, Task<(ActionResultKind Kind, object? Result)>> execute,
+        Action<IActionInput, ActionOutcomeKind, ulong, object?, ActionError?> finished,
+        Action<IActionInput>? beforeStart, bool consumeOnly, bool noResult)
+        where TInput : IActionInput
     {
         ArgumentNullException.ThrowIfNull(handler);
         if (_frozen) throw new InvalidOperationException("Register action types before registering events.");
@@ -173,7 +143,6 @@ public sealed partial class BackendActions
             throw new ArgumentException($"Invalid limits of action {typeof(TInput).FullName}.");
         if (metadata.Schedule != null && metadata.Create == null)
             throw new ArgumentException($"Scheduled action {typeof(TInput).FullName} needs a parameterless constructor.");
-        var before = handler as IActionWithBeforeStart<TInput>;
         var type = new ActionType
         {
             Name = metadata.Name ?? typeof(TInput).FullName!,
@@ -183,15 +152,11 @@ public sealed partial class BackendActions
             ConcurrencyGroup = metadata.ConcurrencyGroup,
             SingleRunningPerTenant = metadata.SingleRunningPerTenant,
             Priority = metadata.Priority,
-            Execute = async (input, context) =>
-            {
-                await handler.ExecuteAsync((TInput)input, context).ConfigureAwait(false);
-                return (ActionResultKind.Completed, null);
-            },
-            Finished = (input, kind, attempt, _, error) =>
-                handler.OnFinished((TInput)input, new(kind, attempt, null, error)),
-            BeforeStart = before == null ? null : input => before.OnBeforeStart((TInput)input),
-            NoResult = true,
+            Execute = execute,
+            Finished = finished,
+            BeforeStart = beforeStart,
+            ConsumeOnly = consumeOnly,
+            NoResult = noResult,
             Schedule = metadata.Schedule,
             Create = metadata.Schedule == null ? null : metadata.Create,
             Gate = handler as IScheduledActionGate
@@ -236,14 +201,16 @@ public sealed partial class BackendActions
 
     /// <summary>Enqueues as <see cref="Enqueue"/> does and returns the action it queued into. Inside a query scope it
     /// publishes <see cref="ActionEnqueued"/> with the scope's publisher and waits for its consume; inside a consume it
-    /// queues in the consume's transaction.</summary>
+    /// queues in the consume's transaction; outside an ambient scope it publishes with <see cref="DefaultPublisher"/>
+    /// when configured.</summary>
     public async Task<QualifiedActionId> EnqueueAsync(IActionInput input, ActionPriority? priority = null,
         DateTime? startAt = null, CancellationToken cancellation = default)
     {
         ArgumentNullException.ThrowIfNull(input);
-        if (!Ambient.IsQuery) return Enqueue(input, priority, startAt);
+        if (Ambient.IsActive && !Ambient.IsQuery) return Enqueue(input, priority, startAt);
+        EnsureCanPublishExternal();
         // The event carries the resolved priority, so every replica queues with the same one.
-        var result = await Ambient.PublishAndWaitEventAsync(new ActionEnqueued
+        var result = await PublishAndWaitExternalAsync(new ActionEnqueued
         {
             Input = input, Priority = priority ?? TypeOf(input).Priority, StartAt = startAt
         }, cancellation).ConfigureAwait(false);
@@ -251,12 +218,13 @@ public sealed partial class BackendActions
     }
 
     /// <summary>Cancels as <see cref="Cancel"/> does: inside a query scope by publishing
-    /// <see cref="ActionCancelRequested"/> with the scope's publisher, inside a consume in its transaction. False when
-    /// no queued or delayed action has the ID.</summary>
+    /// <see cref="ActionCancelRequested"/> with the scope's publisher, inside a consume in its transaction, or outside
+    /// an ambient scope with <see cref="DefaultPublisher"/> when configured. False when no queued or delayed action has
+    /// the ID.</summary>
     public async Task<bool> CancelAsync(QualifiedActionId id, CancellationToken cancellation = default)
     {
-        if (!Ambient.IsQuery) return Cancel(id);
-        return (await Ambient.PublishAndWaitEventAsync(new ActionCancelRequested
+        if (Ambient.IsActive && !Ambient.IsQuery) return Cancel(id);
+        return (await PublishAndWaitExternalAsync(new ActionCancelRequested
         {
             TenantId = id.TenantId, ActionId = id.ActionId
         }, cancellation).ConfigureAwait(false)).Found;
@@ -329,16 +297,39 @@ public sealed partial class BackendActions
 
     async Task SuspendAsync(List<string> names, List<ulong> tenantIds, bool suspended, CancellationToken cancellation)
     {
-        if (!Ambient.IsQuery)
+        if (Ambient.IsActive && !Ambient.IsQuery)
         {
             CurrentConsume();
             Suspend(names, tenantIds, suspended);
             return;
         }
-        await Ambient.PublishEventAsync(new ActionsSuspended
+        await PublishExternalAsync(new ActionsSuspended
         {
             Names = names, TenantIds = tenantIds, Suspended = suspended
         }, cancellation).ConfigureAwait(false);
+    }
+
+    void EnsureCanPublishExternal()
+    {
+        if (!Ambient.IsActive && DefaultPublisher is null)
+            _ = Ambient.IsQuery; // throw standard "Ambient context is not active."
+    }
+
+    ValueTask PublishExternalAsync(PureEvent ev, CancellationToken cancellation)
+    {
+        if (Ambient.IsActive) return Ambient.PublishEventAsync(ev, cancellation);
+        if (DefaultPublisher is { } publisher) return publisher.PublishAsync(ev, cancellation);
+        _ = Ambient.IsQuery;
+        return ValueTask.CompletedTask;
+    }
+
+    Task<TResult> PublishAndWaitExternalAsync<TResult>(EventWithResult<TResult> ev, CancellationToken cancellation)
+        where TResult : class
+    {
+        if (Ambient.IsActive) return Ambient.PublishAndWaitEventAsync(ev, cancellation);
+        if (DefaultPublisher is { } publisher) return publisher.PublishAndWaitAsync(ev, cancellation);
+        _ = Ambient.IsQuery;
+        return null!;
     }
 
     /// <summary>Suspends or resumes action types in the current consume: suspended types start no new attempts,

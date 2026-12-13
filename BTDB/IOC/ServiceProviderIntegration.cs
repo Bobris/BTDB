@@ -40,9 +40,6 @@ sealed class ServiceProviderIntegration
         }
     }
 
-    ContainerImpl RootContainer =>
-        _rootContainer ?? throw new InvalidOperationException("BTDB container is not initialized.");
-
     public void Initialize(ContainerImpl rootContainer, IServiceProvider rootServiceProvider)
     {
         _rootContainer = rootContainer;
@@ -53,16 +50,13 @@ sealed class ServiceProviderIntegration
             : new Func<IContainer, IResolvingCtx?, object?>?[exports.Count];
     }
 
-    public void RegisterServices(ServiceCollection serviceCollection, IReadOnlyList<ServiceCollectionExport> exports)
-    {
-        RegisterCommonServices(serviceCollection, exports,
-            sp => sp.GetRequiredService<ServiceProviderIntegration>().RootContainer);
-    }
-
     public void RegisterExternalServices(IServiceCollection services, IReadOnlyList<ServiceCollectionExport> exports,
         Func<IServiceProvider, ServiceProviderIntegration, ContainerImpl> rootContainerFactory)
     {
-        RegisterCommonServices(services, exports, sp =>
+        _exports = exports;
+        services.AddSingleton(this);
+        services.AddSingleton<RootScopeIdentity>(static sp => new(sp));
+        services.AddSingleton(sp =>
         {
             var integration = sp.GetRequiredService<ServiceProviderIntegration>();
             var rootServiceProvider = sp.GetRequiredService<RootScopeIdentity>().ServiceProvider;
@@ -70,15 +64,6 @@ sealed class ServiceProviderIntegration
             integration.Initialize(rootContainer, rootServiceProvider);
             return rootContainer;
         });
-    }
-
-    void RegisterCommonServices(IServiceCollection services, IReadOnlyList<ServiceCollectionExport> exports,
-        Func<IServiceProvider, ContainerImpl> rootContainerFactory)
-    {
-        _exports = exports;
-        services.AddSingleton(this);
-        services.AddSingleton<RootScopeIdentity>(static sp => new(sp));
-        services.AddSingleton(rootContainerFactory);
         services.AddSingleton<IRootContainer>(static sp => sp.GetRequiredService<ContainerImpl>());
         services.AddScoped<ContainerScope>(static sp =>
             new(sp, sp.GetRequiredService<RootScopeIdentity>(), sp.GetRequiredService<ContainerImpl>()));

@@ -7,7 +7,6 @@ using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Azure;
@@ -32,8 +31,8 @@ public sealed class AzureReplicationStorage : IBindableReplicationStorage
     readonly TimeProvider timeProvider;
     // Newer versions of listed PVL/KVI objects verified to hold the same content (see ReadAsync).
     readonly ConcurrentDictionary<(uint, KVFileType), ETag> followed = new();
-    const string DeleteAfterKey = "btdb_delete_after";
-    const string Sha256Key = "btdb_sha256";
+    internal const string DeleteAfterKey = "btdb_delete_after";
+    internal const string Sha256Key = "btdb_sha256";
 
     public AzureReplicationStorage(BlobContainerClient container, string prefix, TimeProvider? timeProvider = null)
     {
@@ -220,18 +219,6 @@ public sealed class AzureReplicationStorage : IBindableReplicationStorage
         finally { ArrayPool<byte>.Shared.Return(staged.Buffer); }
     }
 
-    // Native files use a nonzero decimal ID and .trl, .pvl or .kvi.
-    static bool TryParseFileName(string name, out uint id, out KVFileType type)
-    {
-        var dot = name.LastIndexOf('.');
-        type = dot <= 0 ? KVFileType.Unknown : name[dot..] switch
-        {
-            ".pvl" => KVFileType.PureValues, ".kvi" => KVFileType.KeyIndex, ".trl" => KVFileType.TransactionLog, _ => KVFileType.Unknown
-        };
-        id = 0;
-        return type != KVFileType.Unknown &&
-               uint.TryParse(name.AsSpan(0, dot), NumberStyles.None, CultureInfo.InvariantCulture, out id) && id != 0;
-    }
     BlockBlobClient Blob(uint id, string extension) => container.GetBlockBlobClient(root + id.ToString(CultureInfo.InvariantCulture) + extension);
 
     public async IAsyncEnumerable<RemoteFile> EnumerateAsync([EnumeratorCancellation] CancellationToken cancellation)
@@ -239,7 +226,7 @@ public sealed class AzureReplicationStorage : IBindableReplicationStorage
         await foreach (var file in Inventory.EnumerateAsync(cancellation).ConfigureAwait(false)) yield return file;
         await foreach (var blob in ListAsync(root, cancellation).ConfigureAwait(false))
         {
-            if (!TryParseFileName(blob.Name[root.Length..], out var id, out var type) || type == KVFileType.TransactionLog) continue;
+            if (!TrlFileName.TryParseNativeFileName(blob.Name[root.Length..], out var id, out var type) || type == KVFileType.TransactionLog) continue;
             yield return new(id, type, checked((ulong)blob.Properties.ContentLength!.Value),
                 blob.Properties.ETag!.Value.ToString(), true, blob.Metadata.TryGetValue(Sha256Key, out var sha) ? sha : null);
         }
@@ -276,11 +263,11 @@ public sealed class AzureReplicationStorage : IBindableReplicationStorage
     RemoteMaintenanceFile? MaintenanceFile(BlobItem blob)
     {
         var key = blob.Name[root.Length..];
-        return TryParseFileName(key, out var id, out var type)
+        return TrlFileName.TryParseNativeFileName(key, out var id, out var type)
             ? new(key, id, type, blob.Properties.ETag!.Value.ToString(), false, DeletionTime(blob.Metadata)) : null;
     }
 
-    static DateTimeOffset? DeletionTime(IDictionary<string, string> metadata)
+    internal static DateTimeOffset? DeletionTime(IDictionary<string, string> metadata)
     {
         if (!metadata.TryGetValue(DeleteAfterKey, out var value)) return null;
         if (!DateTimeOffset.TryParseExact(value, "O", CultureInfo.InvariantCulture, DateTimeStyles.None, out var time))
@@ -356,7 +343,7 @@ public sealed class AzureReplicationStorage : IBindableReplicationStorage
         await foreach (var blob in ListAsync(root, cancellation).ConfigureAwait(false))
         {
             var key = blob.Name[root.Length..];
-            if (!TryParseFileName(blob.Name[root.Length..], out var id, out var type) || type != KVFileType.TransactionLog) continue;
+            if (!TrlFileName.TryParseNativeFileName(key, out var id, out var type) || type != KVFileType.TransactionLog) continue;
             if (TrlFileName.FileIdFromKey(key) != id) throw new InvalidDataException("Invalid TRL object name.");
             yield return new(id, key, new(blob.Properties.ETag!.Value.ToString(), checked((uint)blob.Properties.ContentLength!.Value),
                 blob.Metadata.TryGetValue(Sha256Key, out var sha) ? sha : null));
@@ -365,17 +352,17 @@ public sealed class AzureReplicationStorage : IBindableReplicationStorage
 
     public async ValueTask<TrlSuccessor> ResolveRecoveryRootAsync(TrlSuccessor genesis, CancellationToken cancellation)
     {
-        TrlHead? first = null;
+        uint firstId = 0;
         var hasCheckpoint = false;
         await foreach (var blob in ListAsync(root, cancellation).ConfigureAwait(false))
         {
-            if (!TryParseFileName(blob.Name[root.Length..], out var id, out var type)) continue;
+            if (!TrlFileName.TryParseNativeFileName(blob.Name[root.Length..], out var id, out var type)) continue;
             hasCheckpoint |= type == KVFileType.KeyIndex;
-            if (type == KVFileType.TransactionLog && (first == null || id < first.FileId))
-                first = new(id, TrlFileName.Key(id), new(blob.Properties.ETag!.Value.ToString(), checked((uint)blob.Properties.ContentLength!.Value)));
+            if (type == KVFileType.TransactionLog && (firstId == 0 || id < firstId))
+                firstId = id;
         }
-        if (first == null && hasCheckpoint) throw new IOException("A published checkpoint has no retained TRL history.");
-        return first == null ? genesis : new(first.Key, first.FileId);
+        if (firstId == 0 && hasCheckpoint) throw new IOException("A published checkpoint has no retained TRL history.");
+        return firstId == 0 ? genesis : new(TrlFileName.Key(firstId), firstId);
     }
 
     public async ValueTask<bool> ProtectPureValuesAsync(uint id, KeyIndexFileSource source, CancellationToken cancellation)
@@ -471,19 +458,7 @@ public sealed class AzureReplicationStorage : IBindableReplicationStorage
     public async ValueTask PublishKeyIndexAsync(uint id, KeyIndexSnapshot snapshot, IReadOnlyDictionary<uint, uint> map,
         CancellationToken cancellation)
     {
-        var first = snapshot.Sources.Where(s => s.FileType == KVFileType.TransactionLog).Select(s => s.FileId)
-            .Append(snapshot.TransactionLogFileId).Min();
-        // Native KVI references define its closure. Protect retained TRLs from old deletion marks before publication.
-        var required = snapshot.Sources.Where(s => s.FileType == KVFileType.TransactionLog).Select(s => s.FileId)
-            .Append(snapshot.TransactionLogFileId).ToHashSet();
-        await foreach (var file in EnumerateMaintenanceAsync(cancellation).ConfigureAwait(false))
-        {
-            if (file.FileType != KVFileType.TransactionLog) continue;
-            required.Remove(file.FileId);
-            if (file.FileId >= first && file.DeleteAfter != null)
-                await CancelDeletionAsync(file, cancellation).ConfigureAwait(false);
-        }
-        if (required.Count != 0) throw new FileNotFoundException("A required checkpoint TRL is missing.");
+        await TrlFileName.ProtectKeyIndexTrlsAsync(this, snapshot, cancellation).ConfigureAwait(false);
         using var upload = new Upload(Blob(id, ".kvi"), authority, cancellation);
         // Native serialization is synchronous. Its bounded stream stages blocks on this publication lane,
         // without a local staging file, a second serializer or an application-commit dependency.
@@ -493,9 +468,6 @@ public sealed class AzureReplicationStorage : IBindableReplicationStorage
 
     sealed class Upload(BlockBlobClient blob, LeaseAuthority? authority, CancellationToken cancellation) : IPositionLessStream
     {
-        const int BlockSize = 4 * 1024 * 1024;
-        // Blocks staged concurrently; each staged block keeps its own pooled buffer until its request completes.
-        const int ParallelStages = 4;
         byte[] _buffer = ArrayPool<byte>.Shared.Rent(BlockSize);
         readonly List<string> _blocks = new();
         readonly Queue<(Task Stage, byte[] Buffer)> _staging = new();
@@ -530,7 +502,7 @@ public sealed class AzureReplicationStorage : IBindableReplicationStorage
         {
             if (_filled == 0) return;
             RequireAuthority();
-            if (_staging.Count == ParallelStages) Complete(_staging.Dequeue()).GetAwaiter().GetResult();
+            if (_staging.Count == ParallelStages) CompleteStage(_staging.Dequeue()).GetAwaiter().GetResult();
             var id = Convert.ToBase64String(Guid.NewGuid().ToByteArray());
             _staging.Enqueue((StageAsync(id, _buffer, _filled), _buffer));
             _blocks.Add(id);
@@ -546,16 +518,10 @@ public sealed class AzureReplicationStorage : IBindableReplicationStorage
             { throw new IOException("Azure immutable file staging failed.", error); }
         }
 
-        static async Task Complete((Task Stage, byte[] Buffer) staged)
-        {
-            try { await staged.Stage.ConfigureAwait(false); }
-            finally { ArrayPool<byte>.Shared.Return(staged.Buffer); }
-        }
-
         public async ValueTask CommitAsync()
         {
             Flush();
-            while (_staging.TryDequeue(out var staged)) await Complete(staged).ConfigureAwait(false);
+            while (_staging.TryDequeue(out var staged)) await CompleteStage(staged).ConfigureAwait(false);
             RequireAuthority();
             var sha = Convert.ToHexString(_hash.GetHashAndReset());
             try
@@ -593,7 +559,7 @@ public sealed class AzureReplicationStorage : IBindableReplicationStorage
             // A failed upload still drains its outstanding requests before their buffers return to the pool.
             while (_staging.TryDequeue(out var staged))
             {
-                ((Task)staged.Stage).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult();
+                staged.Stage.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult();
                 ArrayPool<byte>.Shared.Return(staged.Buffer);
             }
             _hash.Dispose();

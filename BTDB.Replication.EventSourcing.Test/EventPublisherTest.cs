@@ -277,6 +277,8 @@ public class EventPublisherTest
             Assert.Empty(Ambient.Relation<IEntries>());
             await Ambient.PublishEventAsync(new AddPure { Amount = 1 });
             Assert.Single(Ambient.Relation<IEntries>());
+            await publisher.PublishAsync(new AddPure { Amount = 2 });
+            Assert.Equal(2, Ambient.Relation<IEntries>().Count);
         }
     }
 

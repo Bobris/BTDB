@@ -1,15 +1,30 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using BTDB.BackendActions;
 
 namespace BTDB.Replication.Node;
 
 /// <summary>
-/// What the replicated state holds in its storage, as one node read it, for admins: the database's canonical files and
-/// the EventLog's objects. <c>Kind</c> is "Azure Blob Storage" or "Local directory"; <c>Location</c> is the container's
-/// address (without any credential) or the shared directory, under which the prefixes of both parts lie.
+/// What the replicated state holds in its storage, as one node read it, for admins: the database's canonical files,
+/// the EventLog's objects, content-addressed blob totals and the non-credential leader document summary.
+/// <c>Kind</c> is "Azure Blob Storage" or "Local directory"; <c>Location</c> is the container's address (without any
+/// credential) or the shared directory, under which the prefixes of all parts lie.
 /// </summary>
 public sealed record StorageReportDto(string Kind, string Location, string Node, DateTime ReadAt, StorageDatabaseDto Database,
-    StorageEventLogDto EventLog);
+    StorageEventLogDto EventLog)
+{
+    /// <summary>Summary of content-addressed binary blobs under <c>blobs/</c>.</summary>
+    public StorageBlobsDto? Blobs { get; init; }
+
+    /// <summary>Non-credential summary of the cluster leader document (term, revision, generation and leader node ID).</summary>
+    public StorageLeaderDto? Leader { get; init; }
+}
+
+/// <summary>Summary of content-addressed binary blobs stored through <see cref="INodeBlobStore"/>.</summary>
+public sealed record StorageBlobsDto(string Prefix, long Count, long TotalLength, string? Error);
+
+/// <summary>Non-credential fields of the cluster's leader document.</summary>
+public sealed record StorageLeaderDto(ulong Term, ulong Revision, ulong ApplicationGeneration, string? NodeId, string? Error);
 
 /// <summary>
 /// The canonical files of one database under <c>Prefix</c>: TRLs (transaction logs; all but the newest are sealed),
@@ -50,12 +65,19 @@ public sealed record StorageVersionGroupDto(string Prefix, long Current, long Cu
 /// <summary>Snapshot of this node's replication role, readiness, applied event cursor and cluster membership, safe to
 /// read even while the node is not ready (no storage or peer I/O).</summary>
 public sealed record NodeClusterStatusDto(string NodeId, string Role, bool Ready, string? LeaderNodeId,
-    string[] LiveNodeIds, bool Settling, ulong LastAppliedEventId);
+    string[] LiveNodeIds, bool Settling, ulong LastAppliedEventId)
+{
+    /// <summary>Live cluster nodes mapped from <c>NodeId</c> to their peer URL (null in single-node mode or before startup).</summary>
+    public Dictionary<string, string>? LivePeerUrls { get; init; }
+}
 
-/// <summary>Source-generated JSON metadata for the node's storage report and cluster status DTOs, registered
-/// automatically by <see cref="BTDBNodeHosting.AddBTDBNode"/>.</summary>
+/// <summary>Source-generated JSON metadata for the node's storage report, cluster status and backend actions overview
+/// DTOs, registered automatically by <see cref="BTDBNodeHosting.AddBTDBNode"/>.</summary>
 [JsonSourceGenerationOptions(JsonSerializerDefaults.Web)]
 [JsonSerializable(typeof(StorageReportDto))]
+[JsonSerializable(typeof(StorageBlobsDto))]
+[JsonSerializable(typeof(StorageLeaderDto))]
 [JsonSerializable(typeof(StorageVersionsDto))]
 [JsonSerializable(typeof(NodeClusterStatusDto))]
+[JsonSerializable(typeof(ActionsOverview))]
 public sealed partial class BTDBNodeJsonContext : JsonSerializerContext;

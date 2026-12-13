@@ -2,7 +2,7 @@ using System;
 
 namespace BTDB.IOC;
 
-class SingleFactoryRegistration : RegistrationBaseImpl<IAsLiveScopeTrait>, ILiveScopeTrait, ILiveScopeTraitImpl,
+class SingleFactoryRegistration : RegistrationBaseImpl<IAsLiveScopeTrait>, ILiveScopeTrait,
     IContanerRegistration
 {
     readonly Type _implementationType;
@@ -19,8 +19,6 @@ class SingleFactoryRegistration : RegistrationBaseImpl<IAsLiveScopeTrait>, ILive
     {
         _lifetime = Lifetime.Scoped;
     }
-
-    public Lifetime Lifetime => _lifetime;
 
     public SingleFactoryRegistration(
         Func<IContainer, ICreateFactoryCtx, Func<IContainer, IResolvingCtx?, object>> factory, Type type)

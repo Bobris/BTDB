@@ -118,12 +118,13 @@ sealed class LsmKeyValueDBCursor : IKeyValueDBCursorInternal
     /// Makes the cursor point to a live key, refreshing state invalidated by modifications.
     void EnsureCurrent()
     {
-        var transaction = Tr;
+        _ = Tr;
         if (_key == null) throw new InvalidOperationException("Current key is not valid");
         if (!IsRemovedNow()) return;
-        if (transaction.View.SeekGE(_key, _before, out var next, out var value))
+        var iterator = FreshIterator();
+        if (iterator.SeekGE(_key, _before))
         {
-            Set(next, value, -1);
+            Set(iterator.Key, iterator.Value, -1);
             return;
         }
 
@@ -402,15 +403,17 @@ sealed class LsmKeyValueDBCursor : IKeyValueDBCursorInternal
 
     public UpdateKeySuffixResult UpdateKeySuffix(in ReadOnlySpan<byte> key, uint prefixLen)
     {
-        var view = Tr.View;
+        var iterator = FreshIterator();
         var prefix = key[..(int)prefixLen];
-        if (!view.SeekGE(prefix, true, out var existing, out var value) || !existing.AsSpan().StartsWith(prefix))
+        if (!iterator.SeekGE(prefix, true) || !iterator.Key.AsSpan().StartsWith(prefix))
         {
             Fail();
             return UpdateKeySuffixResult.NotFound;
         }
 
-        if (view.SeekGE(existing, false, out var second, out _) && second.AsSpan().StartsWith(prefix))
+        var existing = iterator.Key;
+        var value = iterator.Value;
+        if (iterator.Next() && iterator.Key.AsSpan().StartsWith(prefix))
         {
             Fail();
             return UpdateKeySuffixResult.NotUniquePrefix;
@@ -441,13 +444,14 @@ sealed class LsmKeyValueDBCursor : IKeyValueDBCursorInternal
             // A fuzzy cursor continues from the next key; past the last one there is nothing to iterate.
             if (IsRemovedNow())
             {
-                if (!Tr.View.SeekGE(_key!, _before, out var next, out var value))
+                var iterator = FreshIterator();
+                if (!iterator.SeekGE(_key!, _before))
                 {
                     Fail();
                     return;
                 }
 
-                Set(next, value, -1);
+                Set(iterator.Key, iterator.Value, -1);
             }
 
             var index = GetKeyIndex();

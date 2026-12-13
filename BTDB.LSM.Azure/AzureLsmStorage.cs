@@ -51,21 +51,6 @@ public sealed class AzureLsmStorage(BlobContainerClient container, AzureLsmStora
         }
     }
 
-    T ReadWithRetry<T>(Func<T> read)
-    {
-        for (var attempt = 1;; attempt++)
-        {
-            try
-            {
-                return read();
-            }
-            catch (Exception error) when (attempt < _options.ReadAttempts && IsTransient(error, default))
-            {
-                Thread.Sleep(_options.ReadRetryDelay * attempt);
-            }
-        }
-    }
-
     public async ValueTask<LsmWriteOutcome> CreateAsync(string key, ReadOnlyMemory<byte> content,
         CancellationToken cancellation)
     {
@@ -158,25 +143,23 @@ public sealed class AzureLsmStorage(BlobContainerClient container, AzureLsmStora
     public void ReadRange(string key, long offset, Span<byte> destination)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(offset);
-        var length = destination.Length;
-        var buffer = ReadWithRetry(() =>
+        for (var attempt = 1;; attempt++)
         {
             try
             {
-                if (length == 0)
+                if (destination.Length == 0)
                 {
                     var properties = container.GetBlobClient(key).GetProperties();
                     if (offset > properties.Value.ContentLength)
                         throw new EndOfStreamException($"Range beyond the end of {key}");
-                    return [];
+                    return;
                 }
 
                 var response = container.GetBlobClient(key).DownloadStreaming(
-                    new BlobDownloadOptions { Range = new HttpRange(offset, length) });
+                    new BlobDownloadOptions { Range = new HttpRange(offset, destination.Length) });
                 using var stream = response.Value.Content;
-                var data = new byte[length];
-                stream.ReadExactly(data);
-                return data;
+                stream.ReadExactly(destination);
+                return;
             }
             catch (RequestFailedException error) when (error.Status == 404)
             {
@@ -186,8 +169,11 @@ public sealed class AzureLsmStorage(BlobContainerClient container, AzureLsmStora
             {
                 throw new EndOfStreamException($"Range beyond the end of {key}", error);
             }
-        });
-        buffer.CopyTo(destination);
+            catch (Exception error) when (attempt < _options.ReadAttempts && IsTransient(error, default))
+            {
+                Thread.Sleep(_options.ReadRetryDelay * attempt);
+            }
+        }
     }
 
     public async IAsyncEnumerable<LsmObjectInfo> ListAsync(string prefix,

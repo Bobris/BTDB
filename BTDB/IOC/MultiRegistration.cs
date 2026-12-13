@@ -4,20 +4,20 @@ using BTDB.Collections;
 
 namespace BTDB.IOC;
 
-class MultiRegistration : RegistrationBaseImpl<IAsLiveScopeScanTrait>, ILiveScopeTrait, ILiveScopeTraitImpl, IScanTrait,
-    IScanTraitImpl, IContanerRegistration
+class MultiRegistration : RegistrationBaseImpl<IAsLiveScopeScanTrait>, ILiveScopeTrait, IScanTrait,
+    IContanerRegistration
 {
     public void SingleInstance()
     {
-        Lifetime = Lifetime.Singleton;
+        _lifetime = Lifetime.Singleton;
     }
 
     public void Scoped()
     {
-        Lifetime = Lifetime.Scoped;
+        _lifetime = Lifetime.Scoped;
     }
 
-    public Lifetime Lifetime { get; private set; } = Lifetime.AlwaysNew;
+    Lifetime _lifetime = Lifetime.AlwaysNew;
 
     StructList<Predicate<Type>> _filters = new();
 
@@ -64,7 +64,7 @@ class MultiRegistration : RegistrationBaseImpl<IAsLiveScopeScanTrait>, ILiveScop
         _filters.Add(filter);
     }
 
-    public bool MatchFilter(Type type)
+    bool MatchFilter(Type type)
     {
         foreach (var predicate in _filters)
         {
@@ -79,7 +79,7 @@ class MultiRegistration : RegistrationBaseImpl<IAsLiveScopeScanTrait>, ILiveScop
         void RegisterType(Type type)
         {
             if (!type.IsClass || type.IsAbstract || !MatchFilter(type)) return;
-            ((IContanerRegistration)new SingleRegistration(type, this, Lifetime)).Register(context);
+            ((IContanerRegistration)new SingleRegistration(type, this, _lifetime)).Register(context);
         }
 
         if (_fromAssemblies == null && _fromAssembly == null)
@@ -115,7 +115,7 @@ class MultiRegistration : RegistrationBaseImpl<IAsLiveScopeScanTrait>, ILiveScop
         void RegisterType(Type type)
         {
             if (!type.IsClass || type.IsAbstract || !MatchFilter(type)) return;
-            ((IContanerRegistration)new SingleRegistration(type, this, Lifetime)).RegisterForServiceCollection(context);
+            ((IContanerRegistration)new SingleRegistration(type, this, _lifetime)).RegisterForServiceCollection(context);
         }
 
         if (_fromAssemblies == null && _fromAssembly == null)

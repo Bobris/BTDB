@@ -216,10 +216,10 @@ public class LocalDiskNodeTest : IDisposable
         Assert.Equal(events, read.GetCommitUlong());
         using var cursor = read.CreateCursor();
         Assert.Equal((long)events, cursor.GetKeyValueCount([]));
+        Span<byte> buffer = stackalloc byte[8];
         for (ulong offset = 0; offset < events; offset++)
         {
             Assert.True(cursor.FindExactKey(BitConverter.GetBytes(offset)));
-            Span<byte> buffer = stackalloc byte[8];
             Assert.Equal(BitConverter.GetBytes(offset * 7), cursor.GetValueSpan(ref buffer).ToArray());
         }
     }

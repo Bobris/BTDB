@@ -29,8 +29,6 @@ public sealed class AzureEventLogStorage : IEventLogStorage
     readonly long _singleUploadLimit;
     const string OwnerKey = "btdb_elog_owner";
     const string EndpointKey = "btdb_elog_endpoint";
-    const string Sha256Key = "btdb_sha256";
-    const string DeleteAfterKey = "btdb_delete_after";
 
     public AzureEventLogStorage(BlobContainerClient container, string prefix, TimeProvider? timeProvider = null)
         : this(container, prefix, timeProvider, 64 * 1024 * 1024)
@@ -69,16 +67,8 @@ public sealed class AzureEventLogStorage : IEventLogStorage
             metadata[OwnerKey] = owner.Session;
             metadata[EndpointKey] = Uri.EscapeDataString(owner.Endpoint);
         }
-        if (sha256 != null) metadata[Sha256Key] = sha256;
+        if (sha256 != null) metadata[AzureReplicationStorage.Sha256Key] = sha256;
         return metadata;
-    }
-
-    static DateTimeOffset? DeletionTime(IDictionary<string, string> metadata)
-    {
-        if (!metadata.TryGetValue(DeleteAfterKey, out var value)) return null;
-        if (!DateTimeOffset.TryParseExact(value, "O", CultureInfo.InvariantCulture, DateTimeStyles.None, out var time))
-            throw new InvalidDataException("Invalid deletion deadline metadata.");
-        return time;
     }
 
     public async ValueTask<EventLogBlob?> ReadAsync(string key, CancellationToken cancellation)
@@ -177,7 +167,8 @@ public sealed class AzureEventLogStorage : IEventLogStorage
             if (!next) yield break;
             var blob = blobs.Current;
             yield return new(blob.Name[_root.Length..], Version(blob.Properties.ETag!.Value),
-                blob.Properties.ContentLength ?? 0, DeletionTime(blob.Metadata), blob.Properties.LastModified);
+                blob.Properties.ContentLength ?? 0, AzureReplicationStorage.DeletionTime(blob.Metadata),
+                blob.Properties.LastModified);
         }
     }
 
@@ -190,10 +181,10 @@ public sealed class AzureEventLogStorage : IEventLogStorage
         {
             var properties = (await blob.GetPropertiesAsync(cancellationToken: cancellation).ConfigureAwait(false)).Value;
             if (Version(properties.ETag) != version.Trim('"')) return null;
-            if (DeletionTime(properties.Metadata) != null) return version;
+            if (AzureReplicationStorage.DeletionTime(properties.Metadata) != null) return version;
             var metadata = new Dictionary<string, string>(properties.Metadata)
             {
-                [DeleteAfterKey] = (_time.GetUtcNow() + delay).ToString("O", CultureInfo.InvariantCulture)
+                [AzureReplicationStorage.DeleteAfterKey] = (_time.GetUtcNow() + delay).ToString("O", CultureInfo.InvariantCulture)
             };
             var result = await blob.SetMetadataAsync(metadata, new BlobRequestConditions { IfMatch = properties.ETag },
                 cancellation).ConfigureAwait(false);
@@ -210,7 +201,8 @@ public sealed class AzureEventLogStorage : IEventLogStorage
         try
         {
             var properties = (await blob.GetPropertiesAsync(cancellationToken: cancellation).ConfigureAwait(false)).Value;
-            if (Version(properties.ETag) != version.Trim('"') || DeletionTime(properties.Metadata) is not { } deadline ||
+            if (Version(properties.ETag) != version.Trim('"') ||
+                AzureReplicationStorage.DeletionTime(properties.Metadata) is not { } deadline ||
                 _time.GetUtcNow() < deadline) return false;
             var result = await blob.DeleteIfExistsAsync(DeleteSnapshotsOption.IncludeSnapshots,
                 new BlobRequestConditions { IfMatch = properties.ETag }, cancellation).ConfigureAwait(false);

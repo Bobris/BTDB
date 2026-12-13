@@ -21,18 +21,17 @@ static class CSharpSyntaxUtilities
     public static string UnescapeNamespace(string name) => name.Replace("@", "");
 
     // Format a literal in C# format -- works around https://github.com/dotnet/roslyn/issues/58705
-    public static string FormatLiteral(object? value, TypeRef type)
+    public static string FormatLiteral(object? value, string fullyQualifiedTypeName)
     {
         if (value == null)
         {
-            return $"default({type.FullyQualifiedName})";
+            return $"default({fullyQualifiedTypeName})";
         }
 
         switch (value)
         {
             case string @string:
                 return SymbolDisplay.FormatLiteral(@string, quote: true);
-                ;
             case char @char:
                 return SymbolDisplay.FormatLiteral(@char, quote: true);
             case double.NegativeInfinity:
@@ -62,6 +61,6 @@ static class CSharpSyntaxUtilities
         }
 
         string FormatNumber() =>
-            $"({type.FullyQualifiedName})({Convert.ToString(value, CultureInfo.InvariantCulture)})";
+            $"({fullyQualifiedTypeName})({Convert.ToString(value, CultureInfo.InvariantCulture)})";
     }
 }

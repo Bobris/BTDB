@@ -49,7 +49,7 @@ public class RelationQueryEngineBenchmark
             ? p => p.Age == QueryBenchData.SelectiveAge && p.City == QueryBenchData.SelectedCity
             : p => p.Age == QueryBenchData.SelectiveAge && p.Active == true;
         var expression = table.Query<QueryBenchRow>().Where(predicate).Expression;
-        var ast = RelationQueryAstBuilder.Build(expression, new(relationInfo.Id, typeof(QueryBenchRow)));
+        var ast = RelationQueryAstBuilder.Build(expression, new(typeof(QueryBenchRow)));
         _plan = new RelationQueryCompiler(relationInfo, typeof(QueryBenchRow)).Compile(
             (IInternalObjectDBTransaction)tr, ast);
         if (_plan.KeyProgram != null || _plan.ValuePrograms == null)

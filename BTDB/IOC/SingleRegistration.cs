@@ -8,8 +8,7 @@ using BTDB.KVDBLayer;
 
 namespace BTDB.IOC;
 
-class SingleRegistration : RegistrationBaseImpl<IAsLiveScopeTrait>, IContanerRegistration, ILiveScopeTrait,
-    ILiveScopeTraitImpl
+class SingleRegistration : RegistrationBaseImpl<IAsLiveScopeTrait>, IContanerRegistration, ILiveScopeTrait
 {
     readonly Type _implementationType;
 
@@ -25,8 +24,6 @@ class SingleRegistration : RegistrationBaseImpl<IAsLiveScopeTrait>, IContanerReg
     {
         _lifetime = Lifetime.Scoped;
     }
-
-    public Lifetime Lifetime => _lifetime;
 
     public SingleRegistration(Type implementationType, bool withFallback = false)
     {
@@ -79,8 +76,8 @@ class SingleRegistration : RegistrationBaseImpl<IAsLiveScopeTrait>, IContanerReg
         context.AddCReg(GetAsTypesFor(_implementationType), PreserveExistingDefaults, UniqueRegistration,
             new()
             {
-                Factory = factory, Lifetime = Lifetime,
-                ScopedId = Lifetime == Lifetime.Scoped ? uint.MaxValue : 0
+                Factory = factory, Lifetime = _lifetime,
+                ScopedId = _lifetime == Lifetime.Scoped ? uint.MaxValue : 0
             });
     }
 

@@ -216,7 +216,7 @@ sealed class LsmManifest
         var valueFiles = new (ulong, long)[decoder.ReadVUInt32()];
         for (var i = 0; i < valueFiles.Length; i++) valueFiles[i] = (decoder.ReadVUInt64(), (long)decoder.ReadVUInt64());
         var runLengths = new int[decoder.ReadVUInt32()];
-        for (var i = 0; i < runLengths.Length; i++) runLengths[i] = (int)decoder.ReadVUInt32();
+        for (var i = 0; i < runLengths.Length; i++) runLengths[i] = decoder.ReadVUInt32();
         var pending = new List<LsmPendingDeletion>();
         var ticks = 0L;
         for (var groups = decoder.ReadVUInt64(); groups > 0; groups--)

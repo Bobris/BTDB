@@ -49,7 +49,10 @@ public class HttpReadinessTest
         try
         {
             using var client = new HttpClient { BaseAddress = new(peerUrl) };
-            Assert.Equal(HttpStatusCode.ServiceUnavailable, (await client.GetAsync("/api/ping")).StatusCode);
+            var ping503 = await client.GetAsync("/api/ping");
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, ping503.StatusCode);
+            Assert.Equal("no-store", ping503.Headers.CacheControl?.ToString());
+            Assert.Equal("1", ping503.Headers.RetryAfter?.ToString());
             Assert.Equal(HttpStatusCode.ServiceUnavailable, (await client.GetAsync("/api/notes")).StatusCode);
             Assert.Equal(HttpStatusCode.ServiceUnavailable, (await client.GetAsync("/api/query-allowed")).StatusCode);
 
@@ -108,6 +111,11 @@ public class HttpReadinessTest
             {
                 proxiedPeer.Headers.Add("X-Forwarded-For", "203.0.113.9");
                 Assert.Equal(HttpStatusCode.NotFound, (await peerHttp.Client.SendAsync(proxiedPeer)).StatusCode);
+            }
+            using (var forwardedPeer = new HttpRequestMessage(HttpMethod.Get, BTDBPeerHttp.BuildUri(peerUrl, "/internal/ping")))
+            {
+                forwardedPeer.Headers.Add("Forwarded", "for=203.0.113.9");
+                Assert.Equal(HttpStatusCode.NotFound, (await peerHttp.Client.SendAsync(forwardedPeer)).StatusCode);
             }
         }
         finally
@@ -216,6 +224,147 @@ public class HttpReadinessTest
             var notes = await client.GetFromJsonAsync<string[]>("/api/notes");
             Assert.NotNull(notes);
             Assert.Equal(["initialized"], notes);
+        }
+        finally
+        {
+            await app.StopAsync();
+            await app.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task AttributeQueryMiddlewareEndpointsAndExceptionMappingWork()
+    {
+        using var root = new TempDirectory();
+        var url = TestNode.FreeLoopbackUrl();
+        var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { ContentRootPath = root.Path });
+        builder.Logging.ClearProviders();
+        builder.WebHost.UseUrls(url);
+        builder.AddBTDBNode(TestDomain.Options());
+        var app = builder.Build();
+        app.UseBTDBNode();
+        app.MapBTDBHealthChecks();
+        app.MapBTDBClusterStatusEndpoint("/api/cluster");
+        app.MapBTDBActionsOverviewEndpoint("/api/actions/overview");
+        // Uses [BTDBQuery] metadata directly (same mechanism MVC controllers / SignalR / gRPC use) without .WithBTDBQuery().
+        app.MapGet("/api/attr-notes", [BTDBQuery] () => Ambient.Relation<INoteTable>().Count);
+        app.MapPost("/api/notes", async (string text, CancellationToken cancellation) =>
+            (await Ambient.PublishAndWaitEventAsync(new NoteAdded { Text = text }, cancellation)).Id)
+            .WithBTDBQuery()
+            .WithBTDBExceptionMapping();
+
+        await app.StartAsync();
+        try
+        {
+            await app.Services.GetRequiredService<BTDBNode>().WaitUntilReadyAsync().WaitAsync(TestNode.Timeout);
+            using var client = new HttpClient { BaseAddress = new(url) };
+
+            Assert.Equal("0", await client.GetStringAsync("/api/attr-notes"));
+            // Empty text fails Validate with ArgumentException -> mapped to 400 Bad Request by WithBTDBExceptionMapping.
+            Assert.Equal(HttpStatusCode.BadRequest, (await client.PostAsync("/api/notes?text=", null)).StatusCode);
+            Assert.Equal(HttpStatusCode.OK, (await client.PostAsync("/api/notes?text=ok", null)).StatusCode);
+            Assert.Equal("1", await client.GetStringAsync("/api/attr-notes"));
+
+            var cluster = await client.GetFromJsonAsync("/api/cluster", BTDBNodeJsonContext.Default.NodeClusterStatusDto);
+            Assert.NotNull(cluster);
+            Assert.True(cluster.Ready);
+
+            var overview = await client.GetFromJsonAsync("/api/actions/overview", BTDBNodeJsonContext.Default.ActionsOverview);
+            Assert.NotNull(overview);
+            Assert.NotEqual(Guid.Empty, overview.CoordinatorSession);
+        }
+        finally
+        {
+            await app.StopAsync();
+            await app.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task PeerPortRestrictsPeerRoutesAndMissingUseBTDBNodeFailsClusterStartup()
+    {
+        using var root = new TempDirectory();
+        var peerUrl = TestNode.FreeLoopbackUrl();
+        var peerPort = new Uri(peerUrl).Port;
+        var wrongPort = peerPort == 65535 ? peerPort - 1 : peerPort + 1;
+        var nodeRoot = Path.Combine(root.Path, "node-1");
+        Directory.CreateDirectory(nodeRoot);
+
+        // Missing UseBTDBNode() in a clustered WebApplication fails with a clear message.
+        var missingBuilder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { ContentRootPath = nodeRoot });
+        missingBuilder.Logging.ClearProviders();
+        missingBuilder.WebHost.UseUrls(peerUrl);
+        missingBuilder.AddBTDBNode(TestDomain.Options(cluster: new()
+        {
+            NodeId = "node-1", PeerUrl = peerUrl, PeerKey = "k", SharedDirectory = Path.Combine(root.Path, "shared-missing")
+        }));
+        await using (var missingApp = missingBuilder.Build())
+        {
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() => missingApp.StartAsync());
+            Assert.Contains("UseBTDBNode", error.Message);
+        }
+
+        // PeerPort rejecting requests arriving on another port.
+        var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { ContentRootPath = nodeRoot });
+        builder.Logging.ClearProviders();
+        builder.WebHost.UseUrls(peerUrl);
+        builder.AddBTDBNode(TestDomain.Options(cluster: new()
+        {
+            NodeId = "node-1", PeerUrl = peerUrl, PeerKey = "test-peer-key", SharedDirectory = Path.Combine(root.Path, "shared-port")
+        }) with { PeerPort = wrongPort });
+        var app = builder.Build();
+        app.UseBTDBNode("/internal");
+        app.MapGet("/internal/ping", () => "peer-pong");
+        await app.StartAsync();
+        try
+        {
+            var peerHttp = app.Services.GetRequiredService<BTDBPeerHttp>();
+            Assert.Equal(HttpStatusCode.NotFound,
+                (await peerHttp.Client.GetAsync(BTDBPeerHttp.BuildUri(peerUrl, "/internal/ping"))).StatusCode);
+        }
+        finally
+        {
+            await app.StopAsync();
+            await app.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task ExplicitUseRoutingAfterUseBTDBNodeKeepsMappedHealthAndStorageReachableAndUseBTDBQueryWorks()
+    {
+        using var root = new TempDirectory();
+        var shared = Path.Combine(root.Path, "shared");
+        using var holder = new FileSystemLeaderStorage(Path.Combine(shared, "leader"), TimeSpan.FromMinutes(1),
+            NodeStorage.InitialLeaderJson("test"), flushToDisk: false);
+        Assert.NotNull(await holder.AcquireAsync(CancellationToken.None));
+
+        var peerUrl = TestNode.FreeLoopbackUrl();
+        var nodeRoot = Path.Combine(root.Path, "node-1");
+        Directory.CreateDirectory(nodeRoot);
+        var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { ContentRootPath = nodeRoot });
+        builder.Logging.ClearProviders();
+        builder.WebHost.UseUrls(peerUrl);
+        builder.AddBTDBNode(TestDomain.Options(cluster: new()
+        {
+            NodeId = "node-1", PeerUrl = peerUrl, PeerKey = "k", SharedDirectory = shared
+        }));
+        var app = builder.Build();
+        app.UseBTDBNode();
+        app.UseRouting();
+        app.UseBTDBQuery();
+        app.MapBTDBHealthChecks();
+        app.MapBTDBStorageEndpoints("/api/storage");
+        app.MapBTDBClusterStatusEndpoint("/api/cluster");
+        app.MapGet("/api/notes", [BTDBQuery] () => Ambient.Relation<INoteTable>().Count);
+
+        await app.StartAsync();
+        try
+        {
+            using var client = new HttpClient { BaseAddress = new(peerUrl) };
+            Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health/live")).StatusCode);
+            Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/storage")).StatusCode);
+            Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/cluster")).StatusCode);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, (await client.GetAsync("/api/notes")).StatusCode);
         }
         finally
         {

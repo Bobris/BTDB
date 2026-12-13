@@ -9,7 +9,7 @@ namespace BTDB.BackendActions;
 /// </summary>
 internal sealed class BackendActionsMetrics : IDisposable
 {
-    internal string InstanceId { get; } = Guid.NewGuid().ToString("N");
+    internal string InstanceId { get; }
     internal Meter Meter { get; }
     readonly Counter<long> _started;
     readonly Counter<long> _finished;
@@ -18,16 +18,19 @@ internal sealed class BackendActionsMetrics : IDisposable
     readonly Counter<long> _exchangeFailures;
     readonly Counter<long> _coordinatorRejections;
 
-    internal BackendActionsMetrics(string nodeId, Func<ActionsOverview?> overview)
+    internal BackendActionsMetrics(string nodeId, Func<ActionsOverview?> overview,
+        Func<MeterOptions, Meter>? createMeter = null, string? instanceId = null)
     {
-        Meter = new(new MeterOptions(BackendActionsHost.MeterName)
+        InstanceId = string.IsNullOrWhiteSpace(instanceId) ? Guid.NewGuid().ToString("N") : instanceId;
+        var meterOptions = new MeterOptions(BackendActionsHost.MeterName)
         {
             Tags =
             [
                 new("btdb.node.instance", InstanceId),
                 new("btdb.node.id", nodeId)
             ]
-        });
+        };
+        Meter = createMeter != null ? createMeter(meterOptions) : new(meterOptions);
         _started = Meter.CreateCounter<long>("btdb.backend_actions.attempts.started", description:
             "Attempts this node's worker started.");
         _finished = Meter.CreateCounter<long>("btdb.backend_actions.attempts.finished", description:

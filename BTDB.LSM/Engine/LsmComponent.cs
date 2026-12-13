@@ -95,14 +95,6 @@ interface ILsmComponent
 
     bool TryGet(ReadOnlySpan<byte> key, out LsmEntry entry);
 
-    /// First entry with key greater than (or equal to, when inclusive) key.
-    bool SeekGE(ReadOnlySpan<byte> key, bool inclusive, out LsmEntry entry);
-
-    /// Last entry with key lower than (or equal to, when inclusive) key.
-    bool SeekLE(ReadOnlySpan<byte> key, bool inclusive, out LsmEntry entry);
-
-    bool SeekLast(out LsmEntry entry);
-
     /// Block structure used as select pivots.
     int BlockCount { get; }
 

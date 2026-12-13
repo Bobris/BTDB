@@ -30,7 +30,6 @@ public class NativePublicationTest
         using var source = new InMemoryReplicationFileStorage();
         NodeFixture.SeedNativeHeader(source, new Guid("b0e93627-7632-4dd9-914c-a79e112e8656"));
         byte[] initial;
-        uint firstId;
         using (var db = Open(source))
         {
             using (var transaction = await db.StartWritingTransaction(1ul))
@@ -40,7 +39,6 @@ public class NativePublicationTest
                 transaction.Commit();
             }
             var first = Assert.Single(source.Enumerate());
-            firstId = first.Index;
             initial = new byte[checked((int)first.GetSize())];
             first.RandomRead(initial, 0, true);
             using (var transaction = await db.StartWritingTransaction(2ul))
@@ -62,7 +60,7 @@ public class NativePublicationTest
         for (var i = 0; i < native.Length; i++)
         {
             remote.Add($"{native[i].Index}.trl", new(native[i].Bytes));
-            VerifyRestore(remote, firstId, i == native.Length - 1 && !rollback ? 2ul : 1ul,
+            VerifyRestore(remote, i == native.Length - 1 && !rollback ? 2ul : 1ul,
                 i == native.Length - 1 && !rollback ? 9 : 1);
         }
     }
@@ -122,7 +120,7 @@ public class NativePublicationTest
 
     sealed record Blob(byte[] Content);
 
-    static void VerifyRestore(Dictionary<string, Blob> remote, uint firstId, ulong eventId, int count)
+    static void VerifyRestore(Dictionary<string, Blob> remote, ulong eventId, int count)
     {
         using var files = new InMemoryReplicationFileStorage();
         foreach (var (key, blob) in remote.OrderBy(p => TrlFileName.FileIdFromKey(p.Key)))

@@ -727,7 +727,7 @@ public class ObjectDbRelationQueryDifferentialTest : ObjectDbTestBase
         {
             var relationInfo = ((IRelationDbManipulator)table).RelationInfo;
             var ast = RelationQueryAstBuilder.Build(table.Query<DiffRow>().Where(predicate).Expression,
-                new(relationInfo.Id, typeof(DiffRow)));
+                new(typeof(DiffRow)));
             return new RelationQueryCompiler(relationInfo, typeof(DiffRow))
                 .Compile((IInternalObjectDBTransaction)tr, ast, null, orderSensitive);
         }

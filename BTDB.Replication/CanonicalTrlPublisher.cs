@@ -309,8 +309,6 @@ public sealed class CanonicalTrlPublisher : IDisposable
             parts.RemoveAt(0);
             continuesTail = false;
         }
-        var sealedTailSha = continuesTail && parts.Count > 1
-            ? FileChecksum.Compute(Source(parts[0].Id), parts[0].End, 1024 * 1024, cancellation) : null;
         var writes = new TrlWrite[parts.Count];
         var keys = parts.Select(f => keyForFile(f.Id)).ToArray();
         if (continuesTail) keys[0] = _tail!.Key;
@@ -322,8 +320,7 @@ public sealed class CanonicalTrlPublisher : IDisposable
                 throw new InvalidDataException("TRL object name does not match the native file ID.");
             var expected = i == 0 && continuesTail ? _tail!.State : null;
             var source = Source(partId);
-            var sha = i + 1 == writes.Length ? null
-                : i == 0 && continuesTail ? sealedTailSha : FileChecksum.Compute(source, partEnd, 1024 * 1024, cancellation);
+            var sha = i + 1 == writes.Length ? null : FileChecksum.Compute(source, partEnd, 1024 * 1024, cancellation);
             writes[i] = new(partId, keys[i], expected?.Token, expected?.Length ?? 0, partEnd, source, sha);
         }
         return new(end, writes);

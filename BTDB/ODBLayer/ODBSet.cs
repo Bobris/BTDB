@@ -56,11 +56,6 @@ public class ODBSet<TKey> : IOrderedSet<TKey>, IQuerySizeDictionary<TKey>, IInte
     {
     }
 
-    static void ThrowModifiedDuringEnum()
-    {
-        throw new InvalidOperationException("DB modified during iteration");
-    }
-
     public static void DoSave(ref MemWriter writer, IWriterCtx ctx, IOrderedSet<TKey>? dictionary, int cfgId)
     {
         var writerCtx = (IDBWriterCtx)ctx;

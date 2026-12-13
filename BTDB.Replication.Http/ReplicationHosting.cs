@@ -16,6 +16,9 @@ namespace BTDB.Replication.Http;
 /// <see cref="SystemReplicationScheduler"/> unless the application registers another qualified one.</summary>
 public static class ReplicationHosting
 {
+    /// <summary>The <see cref="System.Diagnostics.Metrics.Meter"/> name for replication metrics.</summary>
+    public const string MeterName = "BTDB.Replication";
+
     public static IServiceCollection AddBTDBReplication(this IServiceCollection services, ReplicationNodeOptions options,
         int maximumClockDriftPpm, TimeSpan safetyMargin, int maximumConcurrentPeerRequests = 32)
     {

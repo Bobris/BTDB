@@ -1,5 +1,4 @@
 using System;
-using System.Diagnostics;
 using BTDB.Collections;
 
 namespace BTDB.KVDBLayer.BTreeMem;
@@ -14,17 +13,6 @@ class BTreeLeaf : IBTreeLeafNode, IBTreeNode
     {
         TransactionId = transactionId;
         _keyValues = new BTreeLeafMember[length];
-    }
-
-    internal BTreeLeaf(long transactionId, int length, Func<BTreeLeafMember> memberGenerator)
-    {
-        Debug.Assert(length is > 0 and <= MaxMembers);
-        TransactionId = transactionId;
-        _keyValues = new BTreeLeafMember[length];
-        for (var i = 0; i < _keyValues.Length; i++)
-        {
-            _keyValues[i] = memberGenerator();
-        }
     }
 
     internal BTreeLeaf(long transactionId, BTreeLeafMember[] newKeyValues)
@@ -319,18 +307,5 @@ class BTreeLeaf : IBTreeLeafNode, IBTreeNode
     public ReadOnlyMemory<byte> GetMemberValue(int idx)
     {
         return _keyValues[idx].Value;
-    }
-
-    public void SetMemberValue(int idx, in ReadOnlySpan<byte> value)
-    {
-        if (value.Length == 0)
-        {
-            _keyValues[idx].Value = Array.Empty<byte>();
-            return;
-        }
-
-        var valueAsArray = GC.AllocateUninitializedArray<byte>(value.Length);
-        value.CopyTo(valueAsArray);
-        _keyValues[idx].Value = valueAsArray;
     }
 }

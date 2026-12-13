@@ -2,6 +2,35 @@
 
 ## [unreleased]
 
+### Added
+
+- `BTDB.Replication.Node`:
+  - Peer discovery for `BTDBPeerHttp`: `BTDBNode.GetLivePeers()`, `BTDBNode.TryGetPeerUrl(nodeId, out peerUrl)`, `BTDBNode.LeaderPeerUrl`, `NodeClusterStatusDto.LivePeerUrls`, `BTDBPeerHttp.TryBuildPeerUri(nodeId, pathAndQuery, out uri)`, `BTDBPeerHttp.BuildPeerUri(nodeId, pathAndQuery)`, HTTP/2 preference and `BTDBNodeOptions.ConfigurePeerHttpHandler`.
+  - Operational accessors & endpoints: `BTDBNode.LastAppliedEventId`, `BTDBNode.GetActionsOverviewAsync()`, `BTDBNode.SkipEventAsync(eventId, reason)`, `BTDBNode.WatchChangesAsync(heartbeatInterval, cancellation)` (`NodeChangeNotification`), `MapBTDBClusterStatusEndpoint()`, `MapBTDBActionsOverviewEndpoint()`, `WithBTDBExceptionMapping()`, `[BTDBQuery]` attribute & `UseBTDBQuery()` middleware (supporting MVC Controllers, Razor Pages, SignalR and gRPC alongside Minimal APIs), and `BTDBNodeHosting.MeterNames`.
+  - Options & resilience knobs: `BTDBNodeOptions` is now a `record` with `HandlerNamespaces`, `HandlerFilter`, `TypeNameMapper`, `ConfigureObjectDB`, `EnablePoisonEventSkipping`, `ConfigureEventPublisher`, `ActionRunWorker`, `ProgressTimeouts`, `LeaseDuration`, `PeerPort`, `BlobSpoolDirectory` and `NodeAzureOptions.CreateContainerIfNotExists`.
+  - `INodeBlobStore`: added `PutAsync(ReadOnlyMemory<byte>)`, `GetLengthAsync(sha256)`, `DeleteAsync(sha256)`, configurable `BlobHash.SpoolAsync(..., spoolDirectory)` (defaulting to `<DataDirectory>/tmp`), and fsync before atomic rename on local storage when `FlushToDisk` is true.
+  - `NodeStorageReport`: added `StorageBlobsDto` (`Blobs`) and non-credential `StorageLeaderDto` (`Leader`) to `StorageReportDto`, plus `ActionsOverview` in `BTDBNodeJsonContext`.
+  - Operational diagnostics: startup summary & discovery warnings, role transition logs, default logging for `EventPublisherOptions.OnConsumeFailed`, `OnEventSkipped`, `BackendActions.OnFinishedFailed` and `OnScheduledStartFailed`, detailed `BTDBNodeHealthCheck` phase reasons/data, additional node metrics (`btdb.node.role`, `btdb.node.live_peers`, `btdb.node.restore.duration`) and shared `IMeterFactory` / `btdb.node.instance` tag with `BackendActionsHost`.
+- `BTDB.Replication.EventSourcing`: `EventClusterSnapshot.LiveNodeEndpoints` (with AOT-safe source-generated presence JSON) and `Ambient.IsActive`.
+- `BTDB.BackendActions` and `BTDB.SourceGenerator`: `[ManualActionHandler]` attribute, `[ActivatorUtilitiesConstructor]` selection for generated DI factories, `BackendActions.DefaultPublisher` fallback outside ambient scopes, and `BackendActionsOptions.CreateMeter` / `MeterInstanceId`.
+- `BTDB.Replication.Http`: public `ReplicationHosting.MeterName` constant.
+
+### Fixed
+
+- `BTDB.Replication.Node`:
+  - Fixed a deadlock when code called from an `IBTDBNodeInitializer` used DI-injected `IEventPublisher` or `BTDBNode.StartQueryAsync()`.
+  - Fixed an `EventPublisher` leak on shutdown during `StartAsync` replay, linked `RunWhileLeaderAsync` to node shutdown, and awaited in-flight schema checks during `StopAsync`/`DisposeAsync`.
+  - Moved Azure container creation out of synchronous `AddBTDBNode` into async startup (`NodeStorage.EnsureReadyAsync`) using the retry-enabled client and tolerating 403 under container-scoped RBAC; defaulted `AzureCredential` to `DefaultAzureCredential` when not running with AKS workload identity.
+  - Changed `btdb.node.events.applied` from `ObservableCounter` to `ObservableGauge` (emitting only once the publisher started) to avoid giant counter spikes after restarts.
+  - Validated `ApplicationGeneration > 0`, `DeletionDelay > 0`, `LeaseDuration`, `PeerPort` and `Cluster:PeerUrl` (normalizing trailing slashes) before opening storage; made configuration binding reflection-free, merged `Cluster` overrides cleanly, ignored blank `Cluster` sections, and shared DI `TimeProvider` instances with `EventLogOptions`.
+  - Added `Cache-Control: no-store` and `Retry-After: 1` on `503` readiness responses, checked RFC 7239 `Forwarded` header and optional `PeerPort` on peer routes, handled explicit `UseRouting()` after `UseBTDBNode()` safely for mapped health/storage/cluster routes, and failed fast when `UseBTDBNode()` is forgotten in a clustered web app.
+- `BTDB.Replication.EventSourcing`: `EventPublisher.PublishAsync` and `PublishAndWaitAsync` now refresh an active ambient query scope's read snapshot for that publisher, matching `Ambient.PublishEventAsync` / `PublishAndWaitEventAsync`.
+- `BTDB`: Fixed `Cursor12.SetNewRoot` checking `newRoot.Impl != _rootNode.Impl` after `_rootNode` was already overwritten, which skipped cross-database root validation.
+
+### Changed
+
+- Removed dead internal code and simplified hot paths across `BTDB`, `BTDB.SourceGenerator`, `BTDB.LSM`, `BTDB.LSM.Azure`, `BTDB.Replication*`, `BTDB.AzureStorage`, `BTDB.BackendActions`, and `ODbDump` (avoiding double block pinning and redundant iterator allocations in `BTDB.LSM`, direct span reads in `AzureLsmStorage.ReadRange`, pooled bounded reads and single-buffer framing in `BTDB.Replication.Http`, redundant `leader.json` reads on skip updates in `BTDB.Replication.EventSourcing`, and avoiding unnecessary reservation list copies in `ActionPlanner`).
+
 ## 36.14.0
 
 ### Added

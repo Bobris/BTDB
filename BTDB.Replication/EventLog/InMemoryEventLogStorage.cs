@@ -11,7 +11,7 @@ namespace BTDB.Replication.EventLog;
 /// delete. All operations complete synchronously.</summary>
 internal sealed class InMemoryEventLogStorage(TimeProvider? timeProvider = null) : IEventLogStorage
 {
-    sealed record Entry(string Version, byte[] Content, EventLogOwner? Owner, string? Sha256, DateTimeOffset? DeleteAfter,
+    sealed record Entry(string Version, byte[] Content, EventLogOwner? Owner, DateTimeOffset? DeleteAfter,
         DateTimeOffset Modified);
 
     readonly object _lock = new();
@@ -19,7 +19,6 @@ internal sealed class InMemoryEventLogStorage(TimeProvider? timeProvider = null)
     readonly TimeProvider _time = timeProvider ?? TimeProvider.System;
     long _version;
 
-    public int Writes { get; private set; }
     public int Reads { get; private set; }
 
     string NextVersion() => (++_version).ToString("x", System.Globalization.CultureInfo.InvariantCulture);
@@ -27,11 +26,6 @@ internal sealed class InMemoryEventLogStorage(TimeProvider? timeProvider = null)
     public IReadOnlyCollection<string> Keys
     {
         get { lock (_lock) return _objects.Keys.ToArray(); }
-    }
-
-    public string? Sha256Of(string key)
-    {
-        lock (_lock) return _objects.GetValueOrDefault(key)?.Sha256;
     }
 
     public ValueTask<EventLogBlob?> ReadAsync(string key, CancellationToken cancellation)
@@ -78,12 +72,11 @@ internal sealed class InMemoryEventLogStorage(TimeProvider? timeProvider = null)
         cancellation.ThrowIfCancellationRequested();
         lock (_lock)
         {
-            Writes++;
             var exists = _objects.TryGetValue(key, out var entry);
             if (expectedVersion == null ? exists : !exists || entry!.Version != expectedVersion)
                 return ValueTask.FromResult(EventLogWriteResult.Rejected);
             var version = NextVersion();
-            _objects[key] = new(version, content.ToArray(), owner, sha256, null, _time.GetUtcNow());
+            _objects[key] = new(version, content.ToArray(), owner, null, _time.GetUtcNow());
             return ValueTask.FromResult(new EventLogWriteResult(EventLogWriteOutcome.Applied, version));
         }
     }
@@ -94,7 +87,6 @@ internal sealed class InMemoryEventLogStorage(TimeProvider? timeProvider = null)
         cancellation.ThrowIfCancellationRequested();
         lock (_lock)
         {
-            Writes++;
             if (!_objects.TryGetValue(key, out var entry) || entry.Version != expectedVersion)
                 return ValueTask.FromResult(EventLogWriteResult.Rejected);
             var version = NextVersion();
@@ -129,7 +121,6 @@ internal sealed class InMemoryEventLogStorage(TimeProvider? timeProvider = null)
         cancellation.ThrowIfCancellationRequested();
         lock (_lock)
         {
-            Writes++;
             if (!_objects.TryGetValue(key, out var entry) || entry.Version != version)
                 return ValueTask.FromResult<string?>(null);
             if (entry.DeleteAfter != null) return ValueTask.FromResult<string?>(entry.Version);
@@ -144,7 +135,6 @@ internal sealed class InMemoryEventLogStorage(TimeProvider? timeProvider = null)
         cancellation.ThrowIfCancellationRequested();
         lock (_lock)
         {
-            Writes++;
             if (!_objects.TryGetValue(key, out var entry) || entry.Version != version ||
                 entry.DeleteAfter is not { } due || _time.GetUtcNow() < due) return ValueTask.FromResult(false);
             _objects.Remove(key);

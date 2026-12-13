@@ -70,8 +70,7 @@ internal sealed class EventLogOwnerLane
     readonly object _lock = new();
     readonly Queue<Pending> _queue = new();
     readonly Dictionary<ulong, SessionState> _sessions = new();
-    readonly TaskCompletionSource _stoppedCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    readonly List<TaskCompletionSource<bool>> _commitWaiters = [];
+    readonly List<TaskCompletionSource> _commitWaiters = [];
     readonly CommitLingerEstimator? _lingerEstimator;
     long _queuedCost;
     TaskCompletionSource? _batchFull;
@@ -118,8 +117,6 @@ internal sealed class EventLogOwnerLane
     public event Action<EventLogCommittedBatch>? Committed;
 
     public event Action<Exception>? Stopped;
-
-    public Task Completion => _stoppedCompletion.Task;
 
     public bool IsStopped
     {
@@ -203,7 +200,7 @@ internal sealed class EventLogOwnerLane
     /// <summary>Take over now with a content-preserving owner change unless a commit already installed this lane.</summary>
     public Task InstallAsync()
     {
-        var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_lock)
         {
             if (_stopReason != null) return Task.FromException(new EventLogOwnerLostException(_stopReason.Message));
@@ -368,7 +365,7 @@ internal sealed class EventLogOwnerLane
                 if (batch == null && !install)
                 {
                     _installRequested = false;
-                    CompleteWaitersLocked(true);
+                    CompleteWaitersLocked();
                     _running = false;
                     return;
                 }
@@ -481,9 +478,16 @@ internal sealed class EventLogOwnerLane
 
     async Task CommitAsync(List<Pending> batch, bool fillsTail)
     {
-        var records = batch.Select(p => p.Record).ToArray();
+        var records = new ReadOnlyMemory<byte>[batch.Count];
+        long payloadBytes = 0;
+        for (var i = 0; i < batch.Count; i++)
+        {
+            var record = batch[i].Record;
+            records[i] = record;
+            payloadBytes += record.Length;
+        }
         var runs = Runs(batch);
-        var frameLength = EventLogFormat.FrameLength(runs.Count, records.Length, records.Sum(r => (long)r.Length));
+        var frameLength = EventLogFormat.FrameLength(runs.Count, records.Length, payloadBytes);
         var large = _headerLength + frameLength + EventLogFormat.SealLength > _options.SplitCap;
         ulong first;
         lock (_lock) first = _next;
@@ -495,13 +499,13 @@ internal sealed class EventLogOwnerLane
             if (!large && _content.Length + frameLength + EventLogFormat.SealLength <= _options.SplitCap)
             {
                 await AppendAsync(frame, count, fillsTail || ShouldSeal(_content.Length + frameLength)).ConfigureAwait(false);
-                Complete(batch, first);
+                Complete(batch, records, first);
                 return;
             }
             if (_frames == 0)
             {
                 await AppendAsync(frame, count, true).ConfigureAwait(false);
-                Complete(batch, first);
+                Complete(batch, records, first);
                 return;
             }
             try
@@ -514,7 +518,7 @@ internal sealed class EventLogOwnerLane
             }
         }
         await CreateSuccessorAsync(frame, count, large || ShouldSeal(_headerLength + frameLength)).ConfigureAwait(false);
-        Complete(batch, first);
+        Complete(batch, records, first);
     }
 
     bool ShouldSeal(int length) => _options.SplitCap - length - EventLogFormat.SealLength < _options.SealFreeSpace;
@@ -682,30 +686,28 @@ internal sealed class EventLogOwnerLane
         }
     }
 
-    void Complete(List<Pending> batch, ulong first)
+    void Complete(List<Pending> batch, ReadOnlyMemory<byte>[] records, ulong first)
     {
-        var records = new ReadOnlyMemory<byte>[batch.Count];
         string version;
         lock (_lock)
         {
             for (var i = 0; i < batch.Count; i++)
             {
                 var pending = batch[i];
-                records[i] = pending.Record;
                 var state = _sessions[pending.Session];
                 state.Pending.Remove(pending.Sequence);
                 state.Commit(pending.Sequence, first + (ulong)i);
             }
             version = _version;
-            CompleteWaitersLocked(true);
+            CompleteWaitersLocked();
         }
         for (var i = 0; i < batch.Count; i++) batch[i].Completion.TrySetResult(first + (ulong)i);
         Committed?.Invoke(new(first, records, version));
     }
 
-    void CompleteWaitersLocked(bool result)
+    void CompleteWaitersLocked()
     {
-        foreach (var waiter in _commitWaiters) waiter.TrySetResult(result);
+        foreach (var waiter in _commitWaiters) waiter.TrySetResult();
         _commitWaiters.Clear();
     }
 
@@ -726,7 +728,7 @@ internal sealed class EventLogOwnerLane
         }
         while (true)
         {
-            TaskCompletionSource<bool>? waiter = null;
+            TaskCompletionSource? waiter = null;
             string version;
             ulong splitId;
             bool sealedTail;
@@ -814,7 +816,7 @@ internal sealed class EventLogOwnerLane
                     state.Pending.Clear();
                 }
                 if (failedBatch != null) failed.AddRange(failedBatch);
-                CompleteWaitersLocked(false);
+                CompleteWaitersLocked();
                 _running = false;
             }
         }
@@ -828,7 +830,6 @@ internal sealed class EventLogOwnerLane
         }
         foreach (var pending in failed) pending.Completion.TrySetException(lost);
         if (alreadyStopped) return;
-        _stoppedCompletion.TrySetResult();
         Stopped?.Invoke(reason);
     }
 }

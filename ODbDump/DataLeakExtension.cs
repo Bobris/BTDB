@@ -5,7 +5,6 @@ using System.Linq;
 using System.Text;
 using BTDB.Buffer;
 using BTDB.ODBLayer;
-using BTDB.StreamLayer;
 using ODbDump.Visitor;
 using BTDB.KVDBLayer;
 
@@ -63,8 +62,8 @@ namespace ODbDump
         {
             CheckDirectoryEmpty(onDiskFileCollectionDirectory);
 
-            var leakedObjects = new Dictionary<ulong, bool>();
-            var leakedDictionaries = new Dictionary<ulong, bool>();
+            var leakedObjects = new HashSet<ulong>();
+            var leakedDictionaries = new HashSet<ulong>();
 
             using var tr = db.StartReadOnlyTransaction();
             using (var visitor = new FindUnusedKeysVisitor(onDiskFileCollectionDirectory))
@@ -85,20 +84,20 @@ namespace ODbDump
 
                     if (isDict)
                     {
-                        leakedDictionaries.TryAdd(oid, false);
+                        leakedDictionaries.Add(oid);
                         lastUnseenKeysD[indexD++ % 10] = unseenKey.Key;
                     }
                     else if (isObject)
                     {
-                        leakedObjects.TryAdd(oid, false);
+                        leakedObjects.Add(oid);
                         lastUnseenKeysO[indexO++ % 10] = unseenKey.Key;
                     }
                 }
 
                 WriteValidatingSamples("testDicts", lastUnseenKeysO, tr);
                 WriteValidatingSamples("testObjs", lastUnseenKeysD, tr);
-                WriteSplitIdList(leakedDictionaries.Keys, "dicts", 1000);
-                WriteSplitIdList(leakedObjects.Keys, "objs", 1000);
+                WriteSplitIdList(leakedDictionaries, "dicts", 1000);
+                WriteSplitIdList(leakedObjects, "objs", 1000);
             }
 
             CleanDirectoryWhenUsed(onDiskFileCollectionDirectory);
@@ -153,7 +152,8 @@ namespace ODbDump
 
         public static void ApplyLeaksCode(this IObjectDB db, string leaksFilePath)
         {
-            var tr = db.StartTransaction();
+            using var tr = db.StartTransaction();
+            using var cursor = tr.KeyValueDBTransaction.CreateCursor();
 
             using var reader = File.OpenText(leaksFilePath);
             string? line;
@@ -180,7 +180,6 @@ namespace ODbDump
                     prefix[0] = firstKeyByte;
                     var pos = 1;
                     PackUnpack.PackVUInt(prefix, ref pos, id);
-                    using var cursor = tr.KeyValueDBTransaction.CreateCursor();
                     cursor.EraseAll(prefix.AsSpan());
                 }
             }

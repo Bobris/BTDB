@@ -28,20 +28,13 @@ class Cursor12 : ICursor
     public void SetNewRoot(IRootNode artRoot)
     {
         var newRoot = (RootNode12)artRoot;
-        _rootNode = (RootNode12)artRoot;
         if (_stack.Count > 0)
         {
             if (newRoot.Impl != _rootNode.Impl)
                 throw new ArgumentException("SetNewRoot allows only same db instance");
-            _stack[0]._node = _rootNode.Root;
+            _stack[0]._node = newRoot.Root;
         }
-    }
-
-    public long CalcDistance(ICursor to)
-    {
-        if (_rootNode != ((Cursor12)to)._rootNode)
-            throw new ArgumentException("Cursor must be from same transaction", nameof(to));
-        return to.CalcIndex() - CalcIndex();
+        _rootNode = newRoot;
     }
 
     public long CalcIndex()
