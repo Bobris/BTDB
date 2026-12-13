@@ -2,6 +2,8 @@
 
 ## [unreleased]
 
+## 36.15.0
+
 ### Added
 
 - `BTDB.Replication.Node`:
