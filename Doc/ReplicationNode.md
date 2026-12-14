@@ -112,7 +112,9 @@ For background services or manual control:
 - `RunWhileLeaderAsync` waits for readiness and runs a leader callback once per leader session, stopping cleanly on
   node shutdown as well as caller cancellation.
 - `WatchChangesAsync(heartbeatInterval, cancellation)` yields `NodeChangeNotification(EventId, IsHeartbeat)` items for
-  Server-Sent Events or live cache invalidation, ending cleanly on cancellation, shutdown or detachment.
+  Server-Sent Events or live cache invalidation, ending cleanly on cancellation, detachment or as soon as the host
+  begins to stop, so a response that streams it does not hold the host for its shutdown timeout. End other long-lived
+  responses on `IHostApplicationLifetime.ApplicationStopping` yourself.
 - `GetClusterStatus()` returns a `NodeClusterStatusDto` snapshot (including `LivePeerUrls` in cluster mode) safely even
   before readiness (`MapBTDBClusterStatusEndpoint()` exposes it), `GetActionsOverviewAsync()` queries the active backend
   actions coordinator's overview (`MapBTDBActionsOverviewEndpoint()` exposes it), and `SkipEventAsync(eventId, reason)`
@@ -229,7 +231,8 @@ Raise `ApplicationGeneration` with every change to persisted relations. Only a l
 `InitializeRelations` with `Relations`, the generation and `Upgrade`, which moves data from an older generation when
 adding relations, fields and indexes is not enough. Any other node starts the application once its restored history
 holds the schema. A node of a newer generation therefore waits, not ready, takes over from the older leader by itself
-and publishes the schema; its followers then restart to restore it. Older builds stop consuming at the first event
+and publishes the schema. Other nodes of that generation that restored before the schema was published restart once to
+restore it, so any number of nodes may be replaced at the same time. Older builds stop consuming at the first event
 they cannot read, let running requests finish and restart, and can never lead again.
 
 For long-lived production clusters:

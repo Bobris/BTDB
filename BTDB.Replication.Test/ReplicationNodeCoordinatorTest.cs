@@ -23,6 +23,8 @@ public partial class ReplicationNodeCoordinatorTest
         public readonly TrlStorage Trls = new();
         public readonly InProcessReplicationPeerTransport Transport = new();
         public readonly HashSet<string> Isolated = new(StringComparer.Ordinal);
+        // Leaders answer as if they restored a checkpoint later than their schema commit, which they never replayed.
+        public bool LeadersForgotSchema;
         public readonly List<Host> Nodes = new();
         public LeaderRecord Record = new("1", """
             {"format":1,"clusterId":"cluster","term":1,"revision":1,"applicationGeneration":1,
@@ -45,10 +47,11 @@ public partial class ReplicationNodeCoordinatorTest
             return cluster;
         }
 
-        public Host Start(string name, bool unavailable = false, ulong generation = 1, bool coordinatesMain = true, ulong inputEnd = 42, long? compactionTicks = null, long? progressTimeoutTicks = null, bool blockActivation = false, long restartDelayTicks = 1, bool failCheckpoint = false, bool maintain = false, long checkpointDelayTicks = 0, bool smallLogs = false, bool leaderChannel = false, bool schemaAfterRestore = false)
+        public Host Start(string name, bool unavailable = false, ulong generation = 1, bool coordinatesMain = true, ulong inputEnd = 42, long? compactionTicks = null, long? progressTimeoutTicks = null, bool blockActivation = false, long restartDelayTicks = 1, bool failCheckpoint = false, bool maintain = false, long checkpointDelayTicks = 0, bool smallLogs = false, bool leaderChannel = false, bool schemaAfterRestore = false, ulong? awaitingSchemaFrom = null)
         {
             var host = new Host(this, name);
             host.SchemaAfterRestore = schemaAfterRestore;
+            host.AwaitedFrom = awaitingSchemaFrom;
             host.ServesLeaderChannel = leaderChannel;
             host.Generation = generation;
             host.InputEnd = inputEnd;
@@ -259,6 +262,8 @@ public partial class ReplicationNodeCoordinatorTest
         public ulong Generation = 1;
         public bool CoordinatesMain = true;
         public bool SchemaAfterRestore;
+        public ulong? AwaitedFrom;
+        public ulong? AwaitingSchemaFrom(string database) => AwaitedFrom;
         public readonly List<string> Removed = new();
 
         public Host(Cluster cluster, string name)
@@ -350,6 +355,7 @@ public partial class ReplicationNodeCoordinatorTest
         { Initializations++; return ValueTask.FromResult(InputEnd); }
         public async ValueTask PrepareSchemaAsync(ActivationDatabase database, LeaseAuthority authority, CancellationToken cancellation)
         {
+            AwaitedFrom = null;
             if (SchemaOnActivation)
             {
                 SchemaOnActivation = false;
@@ -398,6 +404,7 @@ public partial class ReplicationNodeCoordinatorTest
         public int Reads, Polls;
         public long InlineBytes;
         public TaskCompletionSource? HoldReplies;
+        bool LeadersForgotSchema => cluster.LeadersForgotSchema;
         public IDisposable Listen(string endpoint, Func<string, bool> authenticate,
             Func<ReplicationPeerIdentity, IReplicationPeerSession> accept) => cluster.Transport.Listen(endpoint, authenticate, accept);
         void Check(string endpoint, CancellationToken cancellation)
@@ -422,6 +429,8 @@ public partial class ReplicationNodeCoordinatorTest
                 owner.InlineBytes += result.Databases.Sum(d => d.Chunks?.Sum(c => (long)c.Bytes.Length) ?? 0);
                 if (owner.HoldReplies != null) await owner.HoldReplies.Task.WaitAsync(cancellation).ConfigureAwait(false);
                 owner.Check(endpoint, cancellation);
+                if (owner.LeadersForgotSchema)
+                    result = result with { Databases = [.. result.Databases.Select(d => d with { Schema = null })] };
                 return result;
             }
             public ValueTask OfferHandoffAsync(PreparedHandoff offer, CancellationToken cancellation)
@@ -784,6 +793,127 @@ public partial class ReplicationNodeCoordinatorTest
     }
 
     [Fact]
+    public async Task NodesOfANewGenerationRestoredBeforeItsSchemaRestartOnceTheLeaderPublishedIt()
+    {
+        await using var cluster = await Cluster.Create();
+        var old = cluster.Start("old");
+        cluster.Advance(20);
+        cluster.Isolated.Add("next");
+        var next = cluster.Start("next", generation: 2);
+        await old.Write(2, 2);
+        cluster.Advance(20);
+        cluster.Isolated.Clear();
+        cluster.Advance(60);
+        Assert.Equal(1, next.Restarts); // it selected generation 2 and restarts to restore event 2
+        Assert.Equal(2ul, JsonNode.Parse(cluster.Record.Json)!["applicationGeneration"]!.GetValue<ulong>());
+
+        // Before it is back, the other nodes are replaced too and restore a history without the new schema.
+        cluster.WithoutContext(old.Cancellation.Cancel);
+        var first = cluster.Start("first", generation: 2);
+        var second = cluster.Start("second", generation: 2);
+        first.SchemaOnActivation = second.SchemaOnActivation = true;
+        for (var i = 0; i < 40 && cluster.Nodes.All(n => n.Coordinator.Role != ReplicationNodeRole.Leader); i++) cluster.Advance(5);
+        var leader = Assert.Single(cluster.Nodes, n => n.Coordinator.Role == ReplicationNodeRole.Leader);
+        var waiting = leader == first ? second : first;
+        cluster.Advance(60);
+        Assert.Equal(0, leader.Restarts);
+        Assert.Equal(1, waiting.Restarts);
+        Assert.Equal(0, waiting.Applied);
+
+        var restarted = cluster.Start("restarted", generation: 2);
+        cluster.Advance(40);
+        Assert.Empty(restarted.Detached); // it restored the schema
+        Assert.True(restarted.Status.Current.Ready);
+        await leader.Write(3, 3);
+        await restarted.Write(3, 3);
+        cluster.Advance(40);
+        Assert.Equal(3ul, Assert.Single(restarted.Status.Current.Databases).Compared?.EventId);
+        Assert.Equal(0, restarted.Restarts);
+    }
+
+    [Fact]
+    public async Task LeaseWinnerWaitingForTheSchemaOfItsGenerationRestoresThePublishedHistoryItLags()
+    {
+        await using var cluster = await Cluster.Create();
+        var old = cluster.Start("old");
+        cluster.Advance(20);
+        cluster.Isolated.UnionWith(["first", "second"]);
+        var first = cluster.Start("first", generation: 2, awaitingSchemaFrom: 1);
+        var second = cluster.Start("second", generation: 2, awaitingSchemaFrom: 1);
+        cluster.Advance(20);
+        await old.Write(2, 2);
+        cluster.Advance(20);
+        Assert.Equal(2ul, await cluster.RestoreEvent());
+        cluster.Isolated.Clear();
+        // One of them takes over from the older generation and restarts. The other then wins the lease from a leader
+        // of its own generation, which published no schema, so it cannot execute event 2 either.
+        cluster.Advance(300);
+        Assert.Equal(1, first.Restarts);
+        Assert.Equal(1, second.Restarts);
+        Assert.Single(first.RestartReasons.Concat(second.RestartReasons), r => r.Contains("took over from an older generation"));
+        Assert.Single(first.RestartReasons.Concat(second.RestartReasons), r => r.Contains("waits for its schema"));
+
+        var restarted = cluster.Start("restarted", generation: 2, awaitingSchemaFrom: 1);
+        restarted.SchemaOnActivation = true;
+        for (var i = 0; i < 40 && restarted.Coordinator.Role != ReplicationNodeRole.Leader; i++) cluster.Advance(5);
+        Assert.Equal(ReplicationNodeRole.Leader, restarted.Coordinator.Role);
+        Assert.Equal(0, restarted.Restarts);
+        Assert.Equal(2ul, await cluster.RestoreEvent());
+    }
+
+    [Fact]
+    public async Task NodeWaitingForTheSchemaRestoresItFromALeaderThatCannotAnnounceIt()
+    {
+        await using var cluster = await Cluster.Create();
+        var old = cluster.Start("old");
+        cluster.Advance(20);
+        cluster.Isolated.UnionWith(["waiting", "differs"]);
+        var waiting = cluster.Start("waiting", generation: 2, awaitingSchemaFrom: 1);
+        // Its history holds its own generation, but not its relations: another restore would not bring them.
+        var differs = cluster.Start("differs", generation: 2, awaitingSchemaFrom: 2);
+        var leader = cluster.Start("leader", generation: 2, awaitingSchemaFrom: 1);
+        leader.SchemaOnActivation = true;
+        cluster.Advance(60);
+        Assert.Equal(ReplicationNodeRole.Leader, leader.Coordinator.Role);
+        Assert.Equal(new[] { "main" }, old.Detached);
+        cluster.LeadersForgotSchema = true;
+        cluster.Isolated.Clear();
+        cluster.Advance(60);
+        Assert.Equal(1, waiting.Restarts);
+        Assert.Contains("already published the schema", Assert.Single(waiting.RestartReasons));
+        Assert.Equal(0, differs.Restarts);
+
+        var restarted = cluster.Start("restarted", generation: 2);
+        cluster.Advance(40);
+        Assert.Equal(0, restarted.Restarts);
+        Assert.True(restarted.Status.Current.Ready);
+    }
+
+    [Fact]
+    public async Task HigherGenerationRestoresASchemaItsOlderLeaderPublishedAndThenTakesOver()
+    {
+        await using var cluster = await Cluster.Create();
+        var current = cluster.Start("current", generation: 2);
+        cluster.Advance(20);
+        cluster.Isolated.Add("newest");
+        var newest = cluster.Start("newest", generation: 3, awaitingSchemaFrom: 1);
+        cluster.Advance(20);
+        await current.Schema();
+        cluster.Advance(20);
+        cluster.Isolated.Clear();
+        cluster.Advance(40);
+        Assert.Equal(1, newest.Restarts);
+        Assert.Equal(0, current.Storage.Transfers);
+
+        var restarted = cluster.Start("restarted", generation: 3, awaitingSchemaFrom: 2);
+        restarted.SchemaOnActivation = true;
+        cluster.Advance(60);
+        Assert.Equal(1, current.Storage.Transfers);
+        Assert.Equal(ReplicationNodeRole.Leader, restarted.Coordinator.Role);
+        Assert.Equal(0, restarted.Restarts);
+    }
+
+    [Fact]
     public async Task OlderGenerationNeverAsksForTheLeaseOfANewerLeader()
     {
         await using var cluster = await Cluster.Create();
@@ -1030,8 +1160,8 @@ public partial class ReplicationNodeCoordinatorTest
     public async Task CoalescedSchemaDetachesLaggingFollowerAndNeverPromotesItsLocalWork()
     {
         await using var cluster = await Cluster.Create();
-        var leader = cluster.Start("leader");
-        var follower = cluster.Start("follower");
+        var leader = cluster.Start("leader", generation: 2);
+        var follower = cluster.Start("follower"); // an older build: it keeps its own structure
         await leader.Write(2, 2);
         await leader.Schema();
         await leader.Write(3, 3);

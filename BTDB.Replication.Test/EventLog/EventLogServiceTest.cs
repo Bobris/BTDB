@@ -318,6 +318,160 @@ public class EventLogServiceTest
         Assert.Equal(Enumerable.Range(0, 11).Select(i => Bytes(i)), records.Select(r => r.Payload.ToArray()));
     }
 
+    // Far above what the tests of a leaving owner allow, so no takeover in them comes from the timeout.
+    static EventLogOptions LeavingOptions => EventLogCluster.FastOptions with { OwnerTimeout = TimeSpan.FromSeconds(15) };
+    static readonly TimeSpan AtOnce = TimeSpan.FromSeconds(5);
+
+    static Task Follow(EventLogService node, ulong from, ConcurrentQueue<int> received, CancellationToken cancellation) =>
+        Task.Run(async () =>
+        {
+            await foreach (var record in node.GetTopic(Topic).ReadAsync(from, null, cancellation))
+                received.Enqueue(BitConverter.ToInt32(record.Payload.Span));
+        });
+
+    static async Task Until(Func<bool> condition, TimeSpan within, string what)
+    {
+        var deadline = DateTime.UtcNow + within;
+        while (!condition())
+        {
+            Assert.True(DateTime.UtcNow < deadline, $"Not in time: {what}.");
+            await Task.Delay(5);
+        }
+    }
+
+    [Fact]
+    public async Task LeavingOwnerIsTakenOverAtOnceAndWhatItAcceptedCommitsOnce()
+    {
+        var storage = new FaultyEventLogStorage();
+        var transport = new InProcessEventLogTransport();
+        var scheduler = new SystemReplicationScheduler();
+        await using var a = new EventLogService(storage, transport.From("a"), "a", scheduler, LeavingOptions);
+        await using var b = new EventLogService(storage, transport.From("b"), "b", scheduler, LeavingOptions);
+        var submits = new SubmitInterceptor(a);
+        transport.Register("a", submits);
+        transport.Register("b", b);
+        await Publish(a, 0);
+        using var cancel = new CancellationTokenSource();
+        var onA = new ConcurrentQueue<int>();
+        var onB = new ConcurrentQueue<int>();
+        var following = new[] { Follow(a, 0, onA, cancel.Token), Follow(b, 0, onB, cancel.Token) };
+        await Until(() => onA.Count == 1 && onB.Count == 1, Timeout, "both nodes follow");
+
+        // The owner accepted a record of its own and one of its peer, and its write is in flight when it begins to stop.
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        storage.BeforeMutation = operation => operation.Kind == "write" ? new(gate.Task) : default;
+        var accepted = new[] { Publish(a, 1), Publish(b, 2) };
+        await Until(() => submits.Submits == 1, Timeout, "the peer's submission");
+        a.BeginLeaving();
+        transport.Unregister("a");
+        await Until(() => b.IsOwner(Topic), AtOnce, "the takeover");
+        storage.BeforeMutation = null;
+        gate.SetResult();
+        await Task.WhenAll(accepted).WaitAsync(AtOnce);
+
+        // The leaving node still publishes and follows, now through its successor.
+        await Publish(a, 3).WaitAsync(AtOnce);
+        await Publish(b, 4).WaitAsync(AtOnce);
+        await Until(() => onA.Count == 5 && onB.Count == 5, AtOnce, "every record on both nodes");
+        Assert.Equal(Enumerable.Range(0, 5), onA.Order());
+        Assert.Equal(onA, onB);
+        var records = await new EventLogStorageReader(storage, Topic).ReadAllAsync();
+        Assert.Equal(onA, records.Select(r => BitConverter.ToInt32(r.Payload.Span)));
+        cancel.Cancel();
+        foreach (var task in following) await Assert.ThrowsAnyAsync<OperationCanceledException>(() => task);
+    }
+
+    /// <summary>The leaving owner goes on committing what it accepted, so the first takeover can lose. The peer must not
+    /// then follow that owner again: it accepts no connection, which takes the whole owner timeout to find out.</summary>
+    [Fact]
+    public async Task TakeoverThatLosesToTheLeavingOwnersLastWriteIsRepeatedAtOnce()
+    {
+        var storage = new FaultyEventLogStorage();
+        var transport = new InProcessEventLogTransport();
+        var scheduler = new SystemReplicationScheduler();
+        await using var a = new EventLogService(storage, transport.From("a"), "a", scheduler, LeavingOptions);
+        await using var b = new EventLogService(storage, transport.From("b"), "b", scheduler, LeavingOptions);
+        transport.Register("a", a);
+        transport.Register("b", b);
+        await Publish(a, 0);
+        using var cancel = new CancellationTokenSource();
+        var onB = new ConcurrentQueue<int>();
+        var following = Follow(b, 0, onB, cancel.Token);
+        await Until(() => onB.Count == 1, Timeout, "the peer follows");
+
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var takingOver = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        storage.BeforeMutation = operation =>
+        {
+            if (operation.Kind == "write") return default;
+            takingOver.TrySetResult();
+            return new(gate.Task);
+        };
+        a.BeginLeaving();
+        transport.Unregister("a");
+        await takingOver.Task.WaitAsync(AtOnce);
+        Assert.Equal(1ul, await Publish(a, 1));
+        gate.SetResult();
+        await Until(() => b.IsOwner(Topic), AtOnce, "the repeated takeover");
+        Assert.Equal(2ul, await Publish(b, 2).WaitAsync(AtOnce));
+        await Until(() => onB.Count == 3, AtOnce, "every record on the peer");
+        Assert.Equal([0, 1, 2], onB);
+        cancel.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => following);
+    }
+
+    /// <summary>A record published after the takeover reaches the new owner before the retry of one that the old owner
+    /// did not commit. The new owner holds it for that predecessor, so the retry must not wait for it in turn.</summary>
+    [Fact]
+    public async Task RetryAfterATakeoverDoesNotWaitForTheRecordsHeldForIt()
+    {
+        var storage = new FaultyEventLogStorage();
+        var (a, b, interceptor) = StartPair(storage, LeavingOptions);
+        await using var _ = a;
+        await using var __ = b;
+        await Publish(a, 0);
+        using var cancel = new CancellationTokenSource();
+        var onB = new ConcurrentQueue<int>();
+        var following = Follow(b, 0, onB, cancel.Token);
+        await Until(() => onB.Count == 1, Timeout, "the peer follows");
+
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        storage.BeforeMutation = operation => operation.Kind == "write" ? new(gate.Task) : default;
+        var first = Publish(b, 1);
+        await Until(() => interceptor.Submits == 1, Timeout, "the submission to the old owner");
+        a.BeginLeaving();
+        await Until(() => b.IsOwner(Topic), AtOnce, "the takeover");
+        var second = Publish(b, 2);
+        await Task.Delay(100); // it reaches the new owner, which waits for the first one
+        Assert.False(second.IsCompleted);
+        gate.SetResult(); // the old owner's write is rejected now
+        var offsets = await Task.WhenAll(first, second).WaitAsync(AtOnce);
+        Assert.Equal([1ul, 2ul], offsets);
+        await Until(() => onB.Count == 3, AtOnce, "every record on the peer");
+        Assert.Equal([0, 1, 2], onB);
+        cancel.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => following);
+    }
+
+    [Fact]
+    public async Task LeavingNodeServesNoNewSubscriptionAndTakesNothingOverForAPeer()
+    {
+        await using var cluster = new EventLogCluster();
+        var a = cluster.Start("a");
+        await Publish(a, 0);
+        a.BeginLeaving();
+        foreach (var topic in new[] { Topic, "without-owner" })
+        {
+            var messages = new List<EventLogLiveMessage>();
+            await foreach (var message in ((IEventLogPeerHandler)a).SubscribeAsync(topic, 0, CancellationToken.None))
+                messages.Add(message);
+            var only = Assert.Single(messages);
+            Assert.Equal((EventLogLiveKind.NotOwner, "a"), (only.Kind, only.OwnerEndpoint));
+        }
+        Assert.False(a.IsOwner("without-owner"));
+        Assert.Single(await Collect(a.GetTopic(Topic), 0, 1)); // its own readers go on
+    }
+
     [Fact]
     public async Task IdleDeposedOwnerAndItsSubscribersDiscoverTheTakeover()
     {

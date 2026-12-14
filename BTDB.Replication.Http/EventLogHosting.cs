@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
 
 namespace BTDB.Replication.Http;
 
@@ -50,9 +51,16 @@ public static class EventLogHosting
         return services;
     }
 
-    public static IEndpointConventionBuilder MapBTDBEventLog(this IEndpointRouteBuilder endpoints) =>
-        endpoints.ServiceProvider.GetService<IEventLogPeerTransport>() is HttpEventLogPeerTransport transport
-            ? transport.Map(endpoints, endpoints.ServiceProvider.GetRequiredService<EventLogService>())
-            : throw new InvalidOperationException(
+    public static IEndpointConventionBuilder MapBTDBEventLog(this IEndpointRouteBuilder endpoints)
+    {
+        if (endpoints.ServiceProvider.GetService<IEventLogPeerTransport>() is not HttpEventLogPeerTransport transport)
+            throw new InvalidOperationException(
                 "MapBTDBEventLog needs AddBTDBEventLog; a single-node registration has no peer endpoint.");
+        var log = endpoints.ServiceProvider.GetRequiredService<EventLogService>();
+        var mapping = transport.Map(endpoints, log);
+        // Before the server stops: it waits for open requests, and peers keep their subscriptions open.
+        endpoints.ServiceProvider.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping
+            .Register(log.BeginLeaving);
+        return mapping;
+    }
 }

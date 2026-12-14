@@ -35,7 +35,8 @@ public enum EventLogLiveKind
     /// <summary>The requested offset is not in the owner's cache: read storage up to <see cref="EventLogLiveMessage.Offset"/>
     /// and subscribe again.</summary>
     CatchUp,
-    /// <summary>The sender does not own the topic (any more); <see cref="EventLogLiveMessage.OwnerEndpoint"/> may name the owner.</summary>
+    /// <summary>The sender does not own the topic (any more); <see cref="EventLogLiveMessage.OwnerEndpoint"/> may name the owner.
+    /// A sender that names itself is stopping: the receiver may take the topic over at once.</summary>
     NotOwner,
 }
 

@@ -295,11 +295,14 @@ loopback; see [BTDB.Replication.Http](../BTDB.Replication.Http/README.md).
 - **Canonical base.** Bytes compared up to `min(compared, published)` are canonical. The base advances capture
   acknowledgement (releasing local TRL retention), seeds the next leader's activation validation and survives
   reconnects. Comparison progress with one leader session survives reconnects; a new leader rechecks from the base.
-- **Schema detachment.** If `Schema` lies beyond the canonical base, the follower detaches that database before
-  comparing: it stops following it, keeps executing locally (`SchemaDetached`, status not ready) with its whole
+- **Schema detachment.** If `Schema` lies beyond the canonical base, the follower never compares past it. A node that is
+  not older than its leader requests a restart once the leader stored the commit, and restores it. An older node
+  detaches that database: it stops following it, keeps executing locally (`SchemaDetached`, status not ready) with its whole
   local TRL acknowledged for compaction, is permanently disqualified from leadership for this session, and requests a graceful restart after 15 minutes
   (`DetachedLeaderTimeout`) without valid leader evidence. A position covered by the base, including genesis, is a
   duplicate. An older schema commit the leader did not replay surfaces as ordinary divergence and restarts the follower.
+  A follower that executes nothing until it has that schema never diverges; its host reports `AwaitingSchemaFrom`, and the
+  coordinator restarts it once a leader of its generation published more than it restored.
 - **New databases.** A database the leader selected but this node has not restored is polled for progress only; once
   the leader reports progress for it (after genesis) the follower restarts to restore it.
 

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
@@ -5,6 +6,7 @@ using BTDB.Replication.EventSourcing;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
@@ -224,6 +226,51 @@ public class HttpReadinessTest
             var notes = await client.GetFromJsonAsync<string[]>("/api/notes");
             Assert.NotNull(notes);
             Assert.Equal(["initialized"], notes);
+        }
+        finally
+        {
+            await app.StopAsync();
+            await app.DisposeAsync();
+        }
+    }
+
+    /// <summary>The server waits for open responses before the node itself stops, up to the host's shutdown timeout.</summary>
+    [Theory]
+    [InlineData(null)]
+    [InlineData(20)]
+    public async Task StoppingHostDoesNotWaitForAnOpenStreamOfChanges(int? heartbeatSeconds)
+    {
+        using var root = new TempDirectory();
+        var url = TestNode.FreeLoopbackUrl();
+        var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { ContentRootPath = root.Path });
+        builder.Logging.ClearProviders();
+        builder.WebHost.UseUrls(url);
+        builder.AddBTDBNode(TestDomain.Options());
+        var app = builder.Build();
+        app.UseBTDBNode();
+        app.MapGet("/api/changes", async (BTDBNode node, HttpResponse response, CancellationToken cancellation) =>
+        {
+            TimeSpan? heartbeat = heartbeatSeconds is { } seconds ? TimeSpan.FromSeconds(seconds) : null;
+            await foreach (var change in node.WatchChangesAsync(heartbeat, cancellation))
+            {
+                await response.WriteAsync($"{change.EventId}\n", cancellation);
+                await response.Body.FlushAsync(cancellation);
+            }
+        });
+
+        await app.StartAsync();
+        try
+        {
+            await app.Services.GetRequiredService<BTDBNode>().WaitUntilReadyAsync().WaitAsync(TestNode.Timeout);
+            using var client = new HttpClient { BaseAddress = new(url) };
+            using var changes = new StreamReader(await client.GetStreamAsync("/api/changes"));
+            Assert.NotNull(await changes.ReadLineAsync().WaitAsync(TestNode.Timeout));
+
+            var started = Stopwatch.GetTimestamp();
+            await app.StopAsync();
+            var stopped = Stopwatch.GetElapsedTime(started);
+            Assert.True(stopped < TimeSpan.FromSeconds(5), $"The stop took {stopped}.");
+            await changes.ReadToEndAsync().WaitAsync(TestNode.Timeout); // the response ended, it was not aborted
         }
         finally
         {

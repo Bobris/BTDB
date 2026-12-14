@@ -333,6 +333,9 @@ has its own suites under `EventLog/` in `BTDB.Replication.Test`, plus Azure and 
   - live following without storage requests;
   - takeover of an unreachable owner with exactly-once commits, and the deposed owner forwarding afterwards;
   - an idle deposed owner and its subscribers noticing the takeover through heartbeat validation;
+  - a leaving owner taken over at once, with what it accepted committed once and its own readers going on, also when the
+    first takeover loses to its last write, and no new subscription or takeover for a peer there;
+  - the retry of a record that the old owner did not commit, while the new owner holds later ones for it;
   - fresh bounds from a follower, with a storage fallback;
   - takeover of a restarted node's own session;
   - an out-of-range read failing;
@@ -357,6 +360,7 @@ has its own suites under `EventLog/` in `BTDB.Replication.Test`, plus Azure and 
   - wire round trips and rejection of malformed input;
   - three nodes publishing and following over HTTP;
   - rejection of unauthenticated requests;
+  - a stopping host that ends subscriptions and answers the submission it accepted;
   - takeover after the owner process stops.
 - Lean proofs in [Proofs/](Proofs/README.md) (`lake build`), over every interleaving of abstract models:
   - the split chain never forks, committed history only grows, sealed splits never change, and a successful write

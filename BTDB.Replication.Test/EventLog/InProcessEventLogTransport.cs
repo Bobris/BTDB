@@ -18,6 +18,8 @@ internal sealed class InProcessEventLogTransport
     readonly ConcurrentDictionary<string, bool> _partitioned = new();
 
     public void Register(string endpoint, IEventLogPeerHandler handler) => _handlers[endpoint] = handler;
+    /// <summary>The endpoint accepts no new call, as a server that stops; its open ones and its own calls go on.</summary>
+    public void Unregister(string endpoint) => _handlers.TryRemove(endpoint, out _);
     public void Partition(string endpoint) => _partitioned[endpoint] = true;
     public void Heal(string endpoint) => _partitioned.TryRemove(endpoint, out _);
 

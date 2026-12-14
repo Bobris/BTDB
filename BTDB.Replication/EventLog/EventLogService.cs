@@ -11,7 +11,8 @@ namespace BTDB.Replication.EventLog;
 /// One node's event log: every topic publishes through its current owner, reached in process or through
 /// <see cref="IEventLogPeerTransport"/>, and this node serves the topics it owns to its peers. A node publishing,
 /// following live records or serving a peer takes over a topic when the topic has no owner, when the recorded owner is
-/// this endpoint's previous session, or when the owner stayed unreachable for <see cref="EventLogOptions.OwnerTimeout"/>.
+/// this endpoint's previous session, when the owner said that it stops, or when the owner stayed unreachable for
+/// <see cref="EventLogOptions.OwnerTimeout"/>.
 /// Followers read storage only to catch up and while the owner is unreachable; live records and heartbeats come from
 /// the owner, so an idle topic costs only the owner's heartbeat validation.
 /// </summary>
@@ -19,6 +20,7 @@ public sealed class EventLogService : IEventLog, IEventLogPeerHandler, IAsyncDis
 {
     readonly ConcurrentDictionary<string, EventLogTopic> _topics = new(StringComparer.Ordinal);
     readonly CancellationTokenSource _disposal = new();
+    volatile bool _leaving;
 
     public EventLogService(IEventLogStorage storage, IEventLogPeerTransport transport, string endpoint,
         IReplicationScheduler scheduler, EventLogOptions? options = null)
@@ -36,6 +38,7 @@ public sealed class EventLogService : IEventLog, IEventLogPeerHandler, IAsyncDis
     internal IReplicationScheduler Scheduler { get; }
     internal EventLogOptions Options { get; }
     internal CancellationToken Disposal => _disposal.Token;
+    internal bool IsLeaving => _leaving;
 
     public IEventTopic GetTopic(string name) => Topic(name);
 
@@ -55,7 +58,17 @@ public sealed class EventLogService : IEventLog, IEventLogPeerHandler, IAsyncDis
         Topic(topic).ServeBoundsAsync(cancellation);
 
     IAsyncEnumerable<EventLogLiveMessage> IEventLogPeerHandler.SubscribeAsync(string topic, ulong from,
-        CancellationToken cancellation) => Topic(topic).ServeSubscribeAsync(from, cancellation);
+        CancellationToken cancellation) => Topic(topic).ServeSubscribeAsync(from, true, cancellation);
+
+    /// <summary>The host begins to stop. Subscriptions of peers last as long as this node owns their topic, and a server
+    /// that drains its requests would wait for them, so they end now and new ones are refused, with a message that lets
+    /// the peers take over at once. Everything else goes on until disposal: submissions, local publishers and local
+    /// readers, so what this node accepted is written and acknowledged, by its successor if that already took over.</summary>
+    internal void BeginLeaving()
+    {
+        _leaving = true; // before the topics' locks: a subscription not ended here sees it
+        foreach (var topic in _topics.Values) topic.EndPeerSubscriptions();
+    }
 
     /// <summary>The owner session this node currently holds for a topic, if any; for diagnostics and tests.</summary>
     public bool IsOwner(string topic) => _topics.TryGetValue(topic, out var t) && t.IsOwner;
@@ -86,8 +99,10 @@ internal sealed class EventLogTopic : IEventTopic, IAsyncDisposable
         public ulong ResumeFrom;
     }
 
-    sealed class Subscriber(long maximumBytes)
+    sealed class Subscriber(long maximumBytes, bool isPeer)
     {
+        public bool IsPeer => isPeer;
+
         public readonly System.Threading.Channels.Channel<EventLogLiveMessage> Channel =
             System.Threading.Channels.Channel.CreateBounded<EventLogLiveMessage>(
                 new System.Threading.Channels.BoundedChannelOptions(1024) { SingleReader = true });
@@ -110,6 +125,12 @@ internal sealed class EventLogTopic : IEventTopic, IAsyncDisposable
                 Channel.Writer.TryComplete();
         }
 
+        public void End(EventLogLiveMessage last)
+        {
+            Offer(last);
+            Channel.Writer.TryComplete();
+        }
+
         public void Taken(EventLogLiveMessage message) => Interlocked.Add(ref _bytes, -Bytes(message));
     }
 
@@ -129,6 +150,9 @@ internal sealed class EventLogTopic : IEventTopic, IAsyncDisposable
     EventLogOwnerLane? _lane;
     string? _ownerEndpoint;
     string? _suspectEndpoint;
+    // The owner that said it stops. Unlike a suspect it stays one after a failed takeover, which loses only to what the
+    // owner still commits, until the topic had another owner.
+    string? _leavingEndpoint;
     TimeSpan? _unreachableSince;
     long _cacheBytes;
     ulong _cacheStart;
@@ -195,8 +219,8 @@ internal sealed class EventLogTopic : IEventTopic, IAsyncDisposable
     /// Dispatches rounds of consecutive outstanding records without waiting for earlier rounds, up to
     /// <see cref="EventLogOptions.MaxPublishRoundsInFlight"/>, so records arriving during a storage write join the next
     /// one. The owner holds a session's later sequences until their predecessors arrive, keeping call order. After a
-    /// failed round no new round starts until every round in flight finished; the retry then begins at the oldest
-    /// unresolved record.
+    /// failed round only the retry of the oldest unresolved record starts until every round in flight finished: they may
+    /// be held for that record, and would otherwise end only by the owner's gap timeout.
     /// </summary>
     async Task PublishLoopAsync()
     {
@@ -215,7 +239,7 @@ internal sealed class EventLogTopic : IEventTopic, IAsyncDisposable
                     _publishWake = null;
                     break;
                 }
-                var mayDispatch = healthy && !disposal.IsCancellationRequested &&
+                var mayDispatch = (healthy || OldestIsIdleLocked()) && !disposal.IsCancellationRequested &&
                                   rounds.Count < _options.MaxPublishRoundsInFlight;
                 if (mayDispatch) round = TakeRoundLocked();
                 if (round == null && mayDispatch)
@@ -245,6 +269,14 @@ internal sealed class EventLogTopic : IEventTopic, IAsyncDisposable
             if (rounds.Count == 0) healthy = true;
         }
         if (disposal.IsCancellationRequested) FailOutstanding(new ObjectDisposedException(nameof(EventLogService)));
+    }
+
+    /// <summary>The oldest unresolved record is not in flight, so the next round starts with it.</summary>
+    bool OldestIsIdleLocked()
+    {
+        foreach (var item in _outstanding)
+            if (!item.Completion.Task.IsCompleted) return !item.InFlight;
+        return false;
     }
 
     /// <summary>The oldest consecutive outstanding records that are neither resolved nor in flight. A round holds at
@@ -470,9 +502,11 @@ internal sealed class EventLogTopic : IEventTopic, IAsyncDisposable
             {
                 _knownNext = Math.Max(_knownNext, tail?.NextOffset ?? 0);
                 suspect = _suspectEndpoint;
-                if (tail?.Owner is { } owner && owner.Endpoint != _service.Endpoint && owner.Endpoint != suspect)
+                if (tail?.Owner is { } owner && owner.Endpoint != _service.Endpoint && owner.Endpoint != suspect &&
+                    owner.Endpoint != _leavingEndpoint)
                 {
                     _ownerEndpoint = owner.Endpoint;
+                    _leavingEndpoint = null;
                     return (null, owner.Endpoint);
                 }
             }
@@ -591,6 +625,7 @@ internal sealed class EventLogTopic : IEventTopic, IAsyncDisposable
         {
             if (_lane != lane) return;
             _lane = null;
+            if (lane.IsInstalled) _leavingEndpoint = null;
             _heartbeat?.Dispose();
             _heartbeat = null;
             _mergeTimer?.Dispose();
@@ -601,11 +636,18 @@ internal sealed class EventLogTopic : IEventTopic, IAsyncDisposable
             _cacheBytes = 0;
         }
         lane.Stop();
-        foreach (var subscriber in subscribers)
+        foreach (var subscriber in subscribers) subscriber.End(EventLogLiveMessage.NotOwner(null));
+    }
+
+    internal void EndPeerSubscriptions()
+    {
+        List<Subscriber> peers;
+        lock (_lock)
         {
-            subscriber.Offer(EventLogLiveMessage.NotOwner(null));
-            subscriber.Channel.Writer.TryComplete();
+            peers = _subscribers.FindAll(subscriber => subscriber.IsPeer);
+            _subscribers.RemoveAll(subscriber => subscriber.IsPeer);
         }
+        foreach (var peer in peers) peer.End(EventLogLiveMessage.NotOwner(_service.Endpoint));
     }
 
     void OnCommitted(EventLogOwnerLane lane, EventLogCommittedBatch batch)
@@ -768,7 +810,7 @@ internal sealed class EventLogTopic : IEventTopic, IAsyncDisposable
         return first;
     }
 
-    internal async IAsyncEnumerable<EventLogLiveMessage> ServeSubscribeAsync(ulong from,
+    internal async IAsyncEnumerable<EventLogLiveMessage> ServeSubscribeAsync(ulong from, bool isPeer,
         [EnumeratorCancellation] CancellationToken cancellation)
     {
         Subscriber? subscriber = null;
@@ -776,18 +818,21 @@ internal sealed class EventLogTopic : IEventTopic, IAsyncDisposable
         string? hint = null;
         try
         {
-            (_, hint) = await ServingLaneAsync(true, cancellation).ConfigureAwait(false);
+            // A leaving node takes nothing over for a peer.
+            if (!isPeer || !_service.IsLeaving)
+                (_, hint) = await ServingLaneAsync(true, cancellation).ConfigureAwait(false);
         }
         catch (EventLogOwnerLostException) { }
         lock (_lock)
         {
-            if (_lane is not { IsStopped: false, IsInstalled: true } lane) refusal = EventLogLiveMessage.NotOwner(hint);
+            if (isPeer && _service.IsLeaving) refusal = EventLogLiveMessage.NotOwner(_service.Endpoint);
+            else if (_lane is not { IsStopped: false, IsInstalled: true } lane) refusal = EventLogLiveMessage.NotOwner(hint);
             else if (from > lane.NextOffset) refusal = EventLogLiveMessage.NotOwner(null);
             else if (from < _cacheStart && from < lane.NextOffset)
                 refusal = new(EventLogLiveKind.CatchUp, lane.NextOffset, [], lane.TailVersion, null);
             else
             {
-                subscriber = new(_options.SubscriberBufferBytes);
+                subscriber = new(_options.SubscriberBufferBytes, isPeer);
                 foreach (var batch in _cache)
                     if (batch.FirstOffset + (ulong)batch.Records.Count > from)
                         subscriber.Offer(new(EventLogLiveKind.Batch, batch.FirstOffset, batch.Records, batch.TailVersion,
@@ -834,7 +879,8 @@ internal sealed class EventLogTopic : IEventTopic, IAsyncDisposable
                 PeerAnswered(endpoint, response.Bounds.Next);
                 if (response.IsOwner) return response.Bounds;
                 lock (_lock)
-                    if (_ownerEndpoint == endpoint) _ownerEndpoint = response.OwnerEndpoint;
+                    if (_ownerEndpoint == endpoint)
+                        _ownerEndpoint = response.OwnerEndpoint == _service.Endpoint ? null : response.OwnerEndpoint;
             }
             catch (Exception) when (!cancellation.IsCancellationRequested)
             {
@@ -941,7 +987,7 @@ internal sealed class EventLogTopic : IEventTopic, IAsyncDisposable
                     var (lane, endpoint) = await _topic.ResolveOwnerAsync(_takeOver, _outer).ConfigureAwait(false);
                     _cts = CancellationTokenSource.CreateLinkedTokenSource(_outer);
                     if (lane != null)
-                        _enumerator = _topic.ServeSubscribeAsync(_from, _cts.Token).GetAsyncEnumerator(_cts.Token);
+                        _enumerator = _topic.ServeSubscribeAsync(_from, false, _cts.Token).GetAsyncEnumerator(_cts.Token);
                     else if (endpoint != null)
                     {
                         _endpoint = endpoint;
@@ -969,8 +1015,12 @@ internal sealed class EventLogTopic : IEventTopic, IAsyncDisposable
                     case EventLogLiveKind.NotOwner:
                         lock (_topic._lock)
                             if (_endpoint != null && _topic._ownerEndpoint == _endpoint)
-                                _topic._ownerEndpoint = message.OwnerEndpoint == _topic._service.Endpoint
+                            {
+                                var leaving = message.OwnerEndpoint == _endpoint;
+                                if (leaving) _topic._leavingEndpoint = _endpoint;
+                                _topic._ownerEndpoint = leaving || message.OwnerEndpoint == _topic._service.Endpoint
                                     ? null : message.OwnerEndpoint;
+                            }
                         End = LiveEnd.NotOwner;
                         _done = true;
                         return null;

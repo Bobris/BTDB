@@ -27,6 +27,9 @@ sealed class TestNode : IAsyncDisposable
     public BTDBNode Node => Services.GetRequiredService<BTDBNode>();
     public ShoutHandler Shouts => Services.GetRequiredService<ShoutHandler>();
 
+    /// <summary>The node asked its process to stop, so that its orchestrator starts it anew.</summary>
+    public bool RestartRequested => Services.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping.IsCancellationRequested;
+
     public Task<EventPublisher> ReadyAsync() => Node.Ready.WaitAsync(Timeout);
 
     public static async Task<TestNode> StartAsync(string contentRoot, BTDBNodeOptions options)

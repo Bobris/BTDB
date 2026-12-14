@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net.Http;
 using System.Net.Http.Json;
 using System.Text;
@@ -505,6 +506,59 @@ public class ProcessFailoverTest(BlobStorageFixture fixture) : IClassFixture<Blo
         finally
         {
             await DeleteDirectory(directory);
+        }
+    }
+
+    [Fact]
+    public async Task UpgradedNodesThatRestoredBeforeTheSchemaWasPublishedRestartToRestoreIt()
+    {
+        var container = await fixture.ContainerAsync();
+        await using var leader = await Node.Start(container, objects: true);
+        await leader.Wait(s => s.Role == "Leader", "initial leader");
+        await leader.Orders(1, 10);
+        await WaitPublished(container, 10);
+        await leader.Partition("peers", true);
+        await using (var upgraded = await Node.Start(container, generation: 2, objects: true))
+        {
+            await upgraded.Wait(s => s.Role == "Follower" && s.EventId == 10, "restored upgraded node");
+            await leader.Orders(11, 10);
+            await WaitPublished(container, 20);
+            await leader.Partition("peers", false);
+            await upgraded.ExpectRestartExit("This node took over from an older generation");
+        }
+        // Before any node published the new schema, every old node is replaced too. All restore the old structure.
+        await leader.Kill();
+        var nodes = new Node[3];
+        try
+        {
+            for (var i = 0; i < nodes.Length; i++)
+            {
+                nodes[i] = await Node.Start(container, generation: 2, objects: true);
+                await nodes[i].Wait(s => s.Role == "Follower" && s.EventId == 20, "upgraded node restored before the schema");
+            }
+            // The lease expires, one of them leads and publishes the schema, and the others restart to restore it.
+            var elections = nodes.Select(async node =>
+            {
+                try { await node.Wait(s => s.Role == "Leader", "upgraded leader", 40); return true; }
+                catch (IOException) { return false; } // its process ended
+            }).ToArray();
+            var elected = await Task.WhenAll(elections);
+            var selected = Assert.Single(nodes.Where((_, i) => elected[i]));
+            foreach (var node in nodes)
+                if (node != selected) await node.ExpectRestartExit("The leader published a schema newer than the history this node restored");
+            await selected.Orders(21, 10);
+            await WaitPublished(container, 30);
+            await using var restarted = await Node.Start(container, generation: 2, objects: true);
+            await restarted.Wait(s => s is { Role: "Follower", EventId: 30, Detached: false }, "restarted node with the schema");
+            await selected.Orders(31, 10);
+            await restarted.Orders(31, 10);
+            await restarted.Wait(s => Compared(s, 40), "comparison with the upgraded schema");
+            Assert.Equal(await selected.OrderSummary(), await restarted.OrderSummary());
+        }
+        finally
+        {
+            foreach (var node in nodes)
+                if (node != null) await node.DisposeAsync();
         }
     }
 

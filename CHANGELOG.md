@@ -2,6 +2,22 @@
 
 ## [unreleased]
 
+### Added
+
+- `BTDB.Replication`: `IReplicationNodeHost.AwaitingSchemaFrom(string database)`, by default null: the application generation of the restored history while the application executes nothing because that history lacks its schema. `BTDBNode` implements it and logs once what it waits for.
+
+### Fixed
+
+- `BTDB.Replication`, `BTDB.Replication.Node`: nodes of a new application generation no longer wait forever for its schema when they restored before it was published, for example when several nodes are replaced at once during an upgrade.
+  - A follower that learns of a schema commit newer than its restored history now restarts to restore it, once the leader stored it, unless the leader is of a newer generation. Previously it detached, as an older build does, and stayed not ready until it was restarted by hand.
+  - A node that waits for its schema, wins the lease from a leader of its own generation that never published it and lags the published history now restarts to restore that history. Previously it kept the lease in role `Activating` without ever leading, so no other node could lead either.
+  - A node that waits for its schema now also restarts when its leader restored a checkpoint later than the schema commit and cannot announce it.
+- `BTDB.Replication`, `BTDB.Replication.Http`: stopping a cluster node that owns the event log no longer takes the host's whole shutdown timeout (30 s by default) while another node runs, and no longer blocks that node's publications meanwhile.
+  - A node whose host begins to stop now ends its peers' event log subscriptions at once; previously Kestrel waited for them. Events it already accepted are still written and acknowledged.
+  - Its peers then take the event log over at once instead of after `EventLogOptions.OwnerTimeout`. Previously they could not take over while the node was stopping, because heartbeats still arrived on the open subscription. Nodes of earlier versions still wait for `OwnerTimeout`.
+- `BTDB.Replication`: after the event log changed its owner, a node's publications no longer pause for `OwnerTimeout` when a record published after the change reached the new owner before the retry of one that the old owner did not commit. The new owner held the later record for the earlier one, whose retry waited for the later one.
+- `BTDB.Replication.Node`: `BTDBNode.WatchChangesAsync` now ends as soon as the host begins to stop. Previously a response streaming it, for example Server-Sent Events to an open browser page, held the host for its whole shutdown timeout (30 s by default).
+
 ## 36.15.1
 
 ### Removed

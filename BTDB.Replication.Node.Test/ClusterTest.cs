@@ -1,5 +1,7 @@
+using System.Diagnostics;
 using System.Net;
 using BTDB.Replication.Azure.Test;
+using BTDB.Replication.EventLog;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -50,6 +52,100 @@ public class ClusterTest(BlobStorageFixture azure) : IClassFixture<BlobStorageFi
         Assert.Equal(BTDBPeerHttp.BuildUri(second.Node.PeerUrl!, "/internal/ping"), peerUri);
         Assert.Equal(peerUri, firstPeerHttp.BuildPeerUri("node-2", "/internal/ping"));
         Assert.False(firstPeerHttp.TryBuildPeerUri("missing-node", "/internal/ping", out _));
+    }
+
+    /// <summary>Nodes of a new generation that restored before its schema was published wait for it. The one that gets
+    /// the lease publishes it; the other must ask for a restart, which restores it.</summary>
+    [Fact]
+    public async Task NodesUpgradedTogetherAllBecomeReady()
+    {
+        using var root = new TempDirectory();
+        // The leader publishes its schema only once both nodes restored a history without it.
+        using var restored = new ManualResetEventSlim();
+        BTDBNodeOptions Build(ulong generation, NodeClusterOptions node) => TestDomain.Options(cluster: node) with
+        {
+            ApplicationGeneration = generation,
+            RelationNamespaces = generation == 1
+                ? ["BTDB.Replication.Node.Test"]
+                : ["BTDB.Replication.Node.Test", "BTDB.Replication.Node.TestExtra"],
+            Upgrade = (_, _) => Assert.True(restored.Wait(TestNode.Timeout))
+        };
+        var nodes = new[] { Node("node-1"), Node("node-2") };
+        Task<TestNode> Upgraded(int i) => TestNode.StartAsync(Path.Combine(root.Path, $"upgraded-{i}"), Build(2, nodes[i]));
+        ulong id;
+        await using (var old = await TestNode.StartAsync(Path.Combine(root.Path, "old"), Build(1, nodes[0])))
+            id = await old.AddNoteAsync("from the old build");
+
+        var upgraded = new[] { await Upgraded(0), await Upgraded(1) };
+        try
+        {
+            await TestNode.EventuallyAsync(() => Task.FromResult(
+                upgraded.All(node => node.Node.Role != ReplicationNodeRole.Restoring) ? upgraded : null), "both nodes to restore");
+            Assert.All(upgraded, node => Assert.False(node.Node.IsReady));
+            restored.Set();
+            var restarts = 0;
+            await TestNode.EventuallyAsync(async () =>
+            {
+                for (var i = 0; i < upgraded.Length; i++)
+                {
+                    if (!upgraded[i].RestartRequested) continue;
+                    restarts++;
+                    await upgraded[i].DisposeAsync();
+                    upgraded[i] = await Upgraded(i);
+                }
+                return upgraded.All(node => node.Node.IsReady) ? upgraded : null;
+            }, "both upgraded nodes to be ready");
+            Assert.Equal(1, restarts);
+            foreach (var node in upgraded) Assert.Equal("from the old build", await node.FindNoteAsync(id));
+            var next = await upgraded[0].AddNoteAsync("from the new build");
+            Assert.Equal("from the new build", await TestNode.EventuallyAsync(() => upgraded[1].FindNoteAsync(next), "the note on the other node"));
+        }
+        finally
+        {
+            await Task.WhenAll(upgraded.Select(node => node.DisposeAsync().AsTask()));
+        }
+    }
+
+    /// <summary>A running peer keeps a subscription to the stopping node's event log and a backend action exchange open.
+    /// They must not hold the host, up to its shutdown timeout, nor keep the peer from taking the event log over: the
+    /// open subscription's heartbeats made the owner look reachable while it accepted no connection any more.</summary>
+    [Fact]
+    public async Task LeaderStopsAtOnceWhileItsPeerRunsOn()
+    {
+        using var root = new TempDirectory();
+        // An exchange that the stop did not end would be held longer than the stop may take.
+        BTDBNodeOptions Build(string nodeId) => TestDomain.Options(cluster: Node(nodeId)) with
+        {
+            ConfigureActions = actions => actions.PollTimeout = TimeSpan.FromSeconds(8)
+        };
+        await using var leader = await TestNode.StartAsync(Path.Combine(root.Path, "node-1"), Build("node-1"));
+        await leader.ReadyAsync();
+        await using var peer = await TestNode.StartAsync(Path.Combine(root.Path, "node-2"), Build("node-2"));
+        await peer.ReadyAsync();
+        var id = await leader.AddNoteAsync("before");
+        Assert.Equal("before", await TestNode.EventuallyAsync(() => peer.FindNoteAsync(id), "the note on the peer"));
+        Assert.Equal(ReplicationNodeRole.Leader, leader.Node.Role);
+        Assert.True(leader.Services.GetRequiredService<EventLogService>().IsOwner(BTDBNode.DataTopic));
+        await TestNode.EventuallyAsync(async () => await leader.Node.GetActionsOverviewAsync() is { Workers.Count: 2 } overview
+            ? overview : null, "the peer's worker at the leader");
+
+        var started = Stopwatch.GetTimestamp();
+        // Some of these reach the stopping node, the others go to its successor.
+        var publishing = Task.WhenAll(Enumerable.Range(0, 20).Select(async i =>
+        {
+            await Task.Delay(i * 20);
+            return await peer.AddNoteAsync($"while stopping {i}");
+        }));
+        await leader.Host.StopAsync();
+        var stopped = Stopwatch.GetElapsedTime(started);
+        var ids = await publishing.WaitAsync(TestNode.Timeout);
+        var published = Stopwatch.GetElapsedTime(started);
+
+        var times = $"The stop took {stopped}, the peer's events {published}.";
+        Assert.True(stopped < TimeSpan.FromSeconds(5), times);
+        Assert.True(published < TimeSpan.FromSeconds(2.5), times); // without waiting for the owner timeout of 3 s
+        Assert.Equal(20, ids.Distinct().Count());
+        for (var i = 0; i < ids.Length; i++) Assert.Equal($"while stopping {i}", await peer.FindNoteAsync(ids[i]));
     }
 
     [Fact]

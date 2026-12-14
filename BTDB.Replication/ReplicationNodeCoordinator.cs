@@ -70,7 +70,10 @@ public interface IReplicationNodeHost
         throw new NotSupportedException("The host must supply the current input end for new databases.");
     // Reuse ObjectDB InitializeRelations here. Implementations revalidate authority before their writer and commit.
     ValueTask PrepareSchemaAsync(ActivationDatabase database, LeaseAuthority authority, CancellationToken cancellation) => ValueTask.CompletedTask;
-
+    // The application generation of the restored history while the application executes nothing because that history
+    // lacks its schema (TryInitializeRelationsWithoutWriting returned false); null otherwise. Such a node cannot reach
+    // the published history by executing, so the coordinator restarts it to restore that history instead of waiting.
+    ulong? AwaitingSchemaFrom(string database) => null;
 }
 
 /// <summary>Owns one node's restore/follow/activate/publish transitions. The host owns databases, ordered input
@@ -300,6 +303,9 @@ internal sealed class ReplicationNodeCoordinator(ReplicationNodeOptions options,
                 // cannot execute before its own schema exists. Restore it instead of waiting for local execution.
                 if (_leadership.Selected?.UpgradedFrom != null)
                     Restart("This node took over from an older generation and must restore the published history before publishing its schema.");
+                // The same holds when a node of this generation took over first and ended before publishing the schema.
+                else if (_leadership.Selected != null && databases.Any(d => host.AwaitingSchemaFrom(d.Name) != null))
+                    Restart("This node lags the published history and waits for its schema; it must restore that history before publishing it.");
                 return;
             }
             _publishers = publishers;
@@ -520,8 +526,23 @@ internal sealed class ReplicationNodeCoordinator(ReplicationNodeOptions options,
             // A schema commit after the canonical base is never applied or compared; one covered by it is a duplicate.
             if (status.Schema is { } schema && schema > _canonicalBase[name])
             {
-                Detach(name, follower);
+                // An older build keeps serving its own structure. Any other node continues this history, so it restores
+                // the schema, but only once the leader stored it.
+                if (_leaderGeneration > options.ApplicationGeneration) Detach(name, follower);
+                else if (status.Published is { } stored && stored >= schema)
+                {
+                    Restart("The leader published a schema newer than the history this node restored; restore it.");
+                    return false;
+                }
                 continue;
+            }
+            // A leader serves only after it published the schema of its generation, but one that restored a later
+            // checkpoint did not replay that commit and cannot announce it.
+            if (_leaderGeneration == options.ApplicationGeneration && status.Published > _canonicalBase[name] &&
+                host.AwaitingSchemaFrom(name) < options.ApplicationGeneration)
+            {
+                Restart("The leader of this generation already published the schema this node waits for; restore it.");
+                return false;
             }
             try
             {

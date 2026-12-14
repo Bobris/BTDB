@@ -5,6 +5,7 @@ using BTDB.Replication.EventSourcing;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
+using Microsoft.Extensions.Hosting;
 
 namespace BTDB.Replication.Node.Test;
 
@@ -446,6 +447,31 @@ public class SingleNodeTest
         {
             await node.DisposeAsync();
         }
+    }
+
+    [Fact]
+    public async Task WatchChangesAsyncOfANodeNotYetReadyEndsWhenTheHostBeginsToStop()
+    {
+        using var root = new TempDirectory();
+        var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings
+        {
+            ContentRootPath = root.Path, DisableDefaults = true
+        });
+        builder.AddBTDBNode(TestDomain.Options());
+        builder.Services.AddBTDBNodeInitializer((_, _, cancellation) => Task.Delay(Timeout.Infinite, cancellation));
+        using var host = builder.Build();
+        await host.StartAsync();
+        var node = host.Services.GetRequiredService<BTDBNode>();
+        await using var changes = node.WatchChangesAsync().GetAsyncEnumerator();
+        var first = changes.MoveNextAsync().AsTask();
+        await Task.Delay(50);
+        Assert.False(first.IsCompleted);
+
+        // Only the signal: the node itself stops later, after the server.
+        host.Services.GetRequiredService<IHostApplicationLifetime>().StopApplication();
+        Assert.False(await first.WaitAsync(TimeSpan.FromSeconds(5)));
+        await foreach (var _ in node.WatchChangesAsync()) Assert.Fail("A stopping node starts no stream.");
+        await host.StopAsync();
     }
 
     [Fact]

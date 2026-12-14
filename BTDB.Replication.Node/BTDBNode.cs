@@ -59,6 +59,7 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
     volatile bool _stopped;
     volatile bool _runningInitializers;
     bool _schemaReady;
+    ulong? _awaitingSchemaFrom; // Guarded by _progressLock.
 
     internal BTDBNode(NodeSettings settings, IServiceProvider services, ReplicationStatus status, TimeProvider time,
         ILogger<BTDBNode> logger, IHostApplicationLifetime lifetime)
@@ -265,20 +266,22 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
     }
 
     /// <summary>Streams event-cursor changes on this node (with optional keepalive heartbeats) for Server-Sent Events
-    /// or live caches, ending cleanly on cancellation, node shutdown, or detachment during a rolling upgrade.</summary>
+    /// or live caches, ending cleanly on cancellation, detachment during a rolling upgrade, or as soon as the host begins
+    /// to stop: the server waits for the responses that stream it before this node stops.</summary>
     public async IAsyncEnumerable<NodeChangeNotification> WatchChangesAsync(TimeSpan? heartbeatInterval = null,
         [EnumeratorCancellation] CancellationToken cancellation = default)
     {
         if (heartbeatInterval is { } interval && interval <= TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(heartbeatInterval), "Heartbeat interval must be positive.");
-        if (_stopped || cancellation.IsCancellationRequested) yield break;
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation, _stopping.Token);
+        var hostStopping = _lifetime.ApplicationStopping;
+        if (_stopped || cancellation.IsCancellationRequested || hostStopping.IsCancellationRequested) yield break;
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation, _stopping.Token, hostStopping);
         EventPublisher publisher;
         try
         {
             publisher = ActivePublisherForCaller() ?? await Ready.WaitAsync(linked.Token).ConfigureAwait(false);
         }
-        catch (Exception) when (cancellation.IsCancellationRequested || _stopped)
+        catch (Exception) when (linked.IsCancellationRequested || _stopped)
         {
             yield break;
         }
@@ -397,6 +400,7 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
         _objects.Open(_db, false, dbOptions);
         Actions().RegisterTypes(_objects);
         _schemaReady = false;
+        lock (_progressLock) _awaitingSchemaFrom = null;
         _logger.LogInformation(restored ? "Restored database {Database}" : "Starting new database {Database}", Database);
         if (restored)
         {
@@ -441,11 +445,34 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
             if (mayWrite)
                 await _objects!.InitializeRelations(relations, _settings.ApplicationGeneration, _settings.Upgrade);
             else if (!await _objects!.TryInitializeRelationsWithoutWriting(relations, _settings.ApplicationGeneration))
+            {
+                AwaitSchema();
                 return false;
+            }
             _schemaReady = true;
+            lock (_progressLock) _awaitingSchemaFrom = null;
             return true;
         }
         finally { _schema.Release(); }
+    }
+
+    void AwaitSchema()
+    {
+        ulong restored;
+        using (var read = _objects!.StartReadOnlyTransaction()) restored = read.GetApplicationGeneration();
+        lock (_progressLock)
+        {
+            if (_awaitingSchemaFrom == restored) return;
+            _awaitingSchemaFrom = restored;
+        }
+        _logger.LogInformation(
+            "Waiting for the schema of application generation {Generation}; the database holds generation {RestoredGeneration}",
+            _settings.ApplicationGeneration, restored);
+    }
+
+    public ulong? AwaitingSchemaFrom(string database)
+    {
+        lock (_progressLock) return _awaitingSchemaFrom;
     }
 
     internal Type[] ResolveRelations()

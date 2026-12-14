@@ -92,8 +92,9 @@ A node can win the lease while its local execution is still behind already publi
 keeps the lease and waits: the host must continue executing ordered inputs while the role is `Activating`, and each
 retry validates only newly completed local bytes. Only mismatching bytes or an incompatible local continuation require
 a restart and canonical restore. Enable the activation progress deadline to bound a candidate that stops catching up.
-A winner that took the lease from an older application generation does not wait: it restarts at once and restores the
-published history (see [Upgrades](#upgrades-schema-detachment-and-leak-events)).
+A winner that took the lease from an older application generation, or whose host reports `AwaitingSchemaFrom`, does not
+wait: it restarts at once and restores the published history (see
+[Upgrades](#upgrades-schema-detachment-and-leak-events)).
 
 ## Local development on one node
 
@@ -420,6 +421,20 @@ waiting to execute: its application cannot run the older generation's input befo
 restarted process restores exactly the frozen published history, acquires the lease after expiry, publishes its schema
 in `PrepareSchemaAsync` and starts its event loop from the retained input after the published `CommitUlong`.
 
+Until then every other node of the new generation, also one replaced meanwhile, restores a history without the new
+schema. Any of them may win the lease first and publish the schema. The others restore it by a restart: the coordinator
+requests one as soon as the leader stored a schema commit newer than the node's canonical base, unless the leader is of a
+newer generation than the node.
+
+While `TryInitializeRelationsWithoutWriting` returns false and the event loop is stopped, return the restored history's
+generation (`GetApplicationGeneration`) from `IReplicationNodeHost.AwaitingSchemaFrom`, and null otherwise. The
+coordinator cannot see that by itself, and then also restarts such a node in two cases where it would wait forever:
+
+- It wins the lease, lags the published history, and the leader before it was of the same generation but ended before it
+  published the schema. The node could never catch up, and no other node could lead.
+- It follows a leader of its own generation that restored a checkpoint later than the schema commit. That leader did not
+  replay the commit, so it cannot announce it.
+
 A node may call `ObjectDB.InitializeRelations` in any role and then run its event loop. If that commits a schema change
 while a leader answers, the coordinator detaches the database: the node stops comparing it, reports `SchemaDetached` and
 keeps serving locally. What happens next depends on the leader's generation:
@@ -429,7 +444,7 @@ keeps serving locally. What happens next depends on the leader's generation:
 - **Older generation:** the node takes over by itself, as any higher generation does. On receiving the lease it selects
   its generation, which keeps older nodes from leading, and requests a restart, because its local history left the
   canonical one. The restarted process restores the frozen history, acquires the lease after expiry
-  and publishes its schema. Other nodes of the new generation wait for that schema and restart to restore it.
+  and publishes its schema.
 
 A node that writes a schema
 before it knows of any leader stays eligible, and if it wins the lease it publishes that schema itself; on a new
@@ -454,8 +469,8 @@ Leadership pauses for about one lease duration plus the restore; input received 
 Old nodes may still publish input until they are replaced, and the new leader consumes it, so keep the input's types
 (event, action input and action result classes) for at least one generation after the last build that uses them.
 
-`SchemaDetached` is called when the leader announces a schema commit beyond the follower's canonical base, before
-comparison, or when the follower commits a schema of its own (above). Report that database as local-only and keep serving its ordinary reads/writes; the node can no longer
+`SchemaDetached` is called when a leader of a newer generation announces a schema commit beyond the follower's canonical
+base, before comparison, or when the follower commits a schema of its own (above). Report that database as local-only and keep serving its ordinary reads/writes; the node can no longer
 become leader in this session. `DatabaseRemoved` means the selected database set no longer contains the database;
 it stays application-owned and continues locally.
 
@@ -491,6 +506,11 @@ Host stopping immediately fences lease authority and cancels coordination; the h
 ignoring cancellation cannot renew the old authority, but may still consume the host's shutdown deadline. Application
 writers/readers and database disposal remain host-owned. Rebuild requests and fatal worker exits stop the host, even
 when its background-failure policy is `Ignore`; the supervisor must implement process restart/termination policy.
+
+Kestrel stops before the hosted services and waits for open requests up to `HostOptions.ShutdownTimeout` (30 s). No peer
+request makes it wait: host stopping ends the leader session, and with it every held `ReplicationLeaderChannel` request
+such as a backend action worker's exchange, and the event log's subscriptions (see [Event log](#event-log)). The
+application must end its own long-lived responses on `IHostApplicationLifetime.ApplicationStopping`.
 
 Coordinator transitions, lease selection/activation, peer sessions, comparers and HTTP wire DTOs remain
 internal. The public surface provides application and provider integration, not independent election control.
@@ -645,6 +665,8 @@ host demonstrates startup without recovery-root metadata.
 application's ordered input and its serializer metadata. Database replication does not depend on it. Each topic has
 one owner node, fenced by the ETag of the topic's writable tail blob. Other nodes forward publications to the owner
 and follow live records and heartbeats from it; a topic whose owner stays unreachable for `OwnerTimeout` is taken over.
+An owner whose host begins to stop ends its peers' subscriptions and says so, and they take the topic over at once. Until
+its disposal it still serves submissions and its own publishers and readers, through its successor once there is one.
 The design and its limits are in
 [EventLogImplementationPlan.md](../BTDB.Replication/EventLogImplementationPlan.md).
 

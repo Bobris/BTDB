@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -57,6 +58,8 @@ public class EventLogHttpTest
             await node._app.StartAsync();
             return node;
         }
+
+        public Task StopAsync() => _app.StopAsync();
 
         public async ValueTask DisposeAsync() => await _app.DisposeAsync();
     }
@@ -135,6 +138,63 @@ public class EventLogHttpTest
         using var cancel = new CancellationTokenSource(Timeout);
         await foreach (var record in b.Log.GetTopic(Topic).ReadAsync(1, 3, cancel.Token))
             Assert.True(record.Payload.Span.SequenceEqual(records[(int)record.Offset - 1]));
+    }
+
+    /// <summary>Lets a test hold the owner's writes.</summary>
+    sealed class HeldWrites(IEventLogStorage inner) : IEventLogStorage
+    {
+        public readonly TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource? Gate;
+
+        public async ValueTask<EventLogWriteResult> WriteAsync(string key, string? expectedVersion,
+            ReadOnlyMemory<byte> content, EventLogOwner? owner, string? sha256, CancellationToken c)
+        {
+            if (Gate is { } gate)
+            {
+                Started.TrySetResult();
+                await gate.Task;
+            }
+            return await inner.WriteAsync(key, expectedVersion, content, owner, sha256, c);
+        }
+
+        public ValueTask<EventLogBlob?> ReadAsync(string key, CancellationToken c) => inner.ReadAsync(key, c);
+        public ValueTask<EventLogBlobProperties?> GetPropertiesAsync(string key, CancellationToken c) => inner.GetPropertiesAsync(key, c);
+        public ValueTask ReadRangeAsync(string key, string version, long offset, Memory<byte> destination, CancellationToken c) =>
+            inner.ReadRangeAsync(key, version, offset, destination, c);
+        public ValueTask<EventLogWriteResult> SetOwnerAsync(string key, string expectedVersion, EventLogOwner owner, CancellationToken c) =>
+            inner.SetOwnerAsync(key, expectedVersion, owner, c);
+        public IAsyncEnumerable<EventLogObjectInfo> ListAsync(string prefix, CancellationToken c) => inner.ListAsync(prefix, c);
+        public ValueTask<string?> ScheduleDeletionAsync(string key, string version, TimeSpan delay, CancellationToken c) =>
+            inner.ScheduleDeletionAsync(key, version, delay, c);
+        public ValueTask<bool> DeleteAsync(string key, string version, CancellationToken c) => inner.DeleteAsync(key, version, c);
+    }
+
+    [Fact]
+    public async Task StoppingHostEndsSubscriptionsAndAnswersAcceptedSubmissions()
+    {
+        var storage = new HeldWrites(new InMemoryEventLogStorage());
+        await using var a = await Node.Start(storage);
+        await a.Log.GetTopic(Topic).PublishAsync(Bytes(0)).AsTask().WaitAsync(Timeout);
+        using var peer = new HttpEventLogPeerTransport(ApiKey);
+        await using var live = peer.SubscribeAsync(a.Endpoint, Topic, 0, default).GetAsyncEnumerator();
+        Assert.True(await live.MoveNextAsync().AsTask().WaitAsync(Timeout));
+        storage.Gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var submission = peer.SubmitAsync(a.Endpoint, new(Topic, 77, 1, 1, false, 1, [Bytes(1)]), default).AsTask();
+        await storage.Started.Task.WaitAsync(Timeout);
+
+        var started = Stopwatch.GetTimestamp();
+        var stopping = a.StopAsync();
+        EventLogLiveMessage last;
+        do last = live.Current;
+        while (await live.MoveNextAsync().AsTask().WaitAsync(Timeout));
+        Assert.Equal((EventLogLiveKind.NotOwner, a.Endpoint), (last.Kind, last.OwnerEndpoint));
+        Assert.False(stopping.IsCompleted); // it waits for the submission it accepted
+        storage.Gate.SetResult();
+        var response = await submission.WaitAsync(Timeout);
+        Assert.Equal(EventLogSubmitStatus.Committed, response.Status);
+        Assert.Equal([1ul], response.Offsets);
+        await stopping.WaitAsync(Timeout);
+        Assert.True(Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(5));
     }
 
     [Fact]
