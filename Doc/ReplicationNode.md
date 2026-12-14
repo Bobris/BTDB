@@ -155,9 +155,9 @@ A cluster node needs an identity, its peer address and the shared key, usually b
 ```
 
 - `NodeId` is unique and stable across restarts, such as a StatefulSet pod name.
-- `PeerUrl` is the node's origin as other nodes reach it (trailing slashes are normalized). Use HTTPS between machines:
-  every peer request carries the peer key (a warning is logged for non-loopback `http://` peer URLs). Optionally set
-  `PeerPort` to restrict peer routes to a dedicated internal Kestrel port.
+- `PeerUrl` is the node's origin as other nodes reach it (trailing slashes are normalized). Use HTTPS between machines
+  when the pod network is untrusted, as every peer request carries the peer key. Optionally set `PeerPort` to restrict
+  peer routes to a dedicated internal Kestrel port.
 - `PeerKey` authenticates the nodes' requests to each other.
 - `Azure` holds the shared state in one Blob container: set `ConnectionString` (Azurite locally) or `ServiceUri`.
   With `ServiceUri` the node authenticates with `BTDBNodeOptions.AzureCredential`, defaulting to

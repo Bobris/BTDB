@@ -726,11 +726,6 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
             "Starting BTDB node {NodeId} (cluster={ClusterId}, mode={Mode}, generation={Generation}, storage={StorageKind} at {StorageLocation}, appRelations={AppRelations}, eventHandlers={EventHandlers}, actionHandlers={ActionHandlers})",
             _settings.NodeId, _settings.ClusterId, _settings.IsCluster ? "cluster" : "single-node",
             _settings.ApplicationGeneration, storage.Kind, storage.Location, appRelations, eventHandlers, actionHandlers);
-        if (_settings.IsCluster && Uri.TryCreate(_settings.Endpoint, UriKind.Absolute, out var peerUri) &&
-            string.Equals(peerUri.Scheme, "http", StringComparison.OrdinalIgnoreCase) && !peerUri.IsLoopback)
-            _logger.LogWarning(
-                "Cluster PeerUrl {PeerUrl} uses plain HTTP on a non-loopback host; peer requests carry PeerKey in Authorization headers, so use HTTPS between machines.",
-                _settings.Endpoint);
         if (appRelations == 0 && _settings.Relations == null && _settings.RelationNamespaces is not { Length: 0 })
             _logger.LogWarning(
                 "No application relations were discovered; if relations live in another assembly, pass DomainAssemblies or verify BTDB.SourceGenerator is referenced.");
