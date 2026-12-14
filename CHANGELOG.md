@@ -2,6 +2,8 @@
 
 ## [unreleased]
 
+## 36.16.0
+
 ### Added
 
 - `BTDB.Replication`: `IReplicationNodeHost.AwaitingSchemaFrom(string database)`, by default null: the application generation of the restored history while the application executes nothing because that history lacks its schema. `BTDBNode` implements it and logs once what it waits for.
