@@ -2,6 +2,8 @@
 
 ## [unreleased]
 
+## 36.15.1
+
 ### Removed
 
 - `BTDB.Replication.Node`: removed the startup warning logged when a cluster node's `PeerUrl` uses plain `http://` on a non-loopback host.
