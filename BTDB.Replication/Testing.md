@@ -351,6 +351,9 @@ has its own suites under `EventLog/` in `BTDB.Replication.Test`, plus Azure and 
   - a reader whose listing returned merged objects made after it returned the splits reads on after them;
   - merged objects of many small records stay within `MaxMergedObjectLength`, whose header indexes every record;
   - merging in the owner service.
+- `EventLogLateCreateTest`: an owner whose successor create lands on the name of a split that merging deleted is
+  fenced, and a reader that walks on to that split does not read it: from a listing kept since before the merge with the
+  default deletion delay, and within one read.
 - `AzureEventLogStorageTest` (Azurite):
   - the conditional-write, owner, range, listing and deletion contract;
   - staged large content;

@@ -254,4 +254,82 @@ theorem merged_has_successor {L F : Nat} {σ τ : State} (h : Reach L F σ) (hs 
   have hlt : (g + 1) * F ^ l < τ.splits := Nat.lt_of_lt_of_le this (steps_splits hs)
   exact ⟨hlt, coverage (reach_steps h hs) _ hlt⟩
 
+theorem steps_ever {L F : Nat} {σ τ : State} (hs : Steps L F σ τ) {l g : Nat} (h : σ.ever l g = true) :
+    τ.ever l g = true := by
+  induction hs with
+  | refl => exact h
+  | step _ hst ih =>
+    cases hst with
+    | append => simp only [set_apply]; split <;> simp_all
+    | merge => simp only [set_apply]; split <;> simp_all
+    | delete => exact ih
+
+/-- Merging never makes a deleted split exist again. A late create on its name does (`LateCreate.lean`), but it
+changes no merged object, so the levels above are those of this model. -/
+theorem steps_split_gone {L F : Nat} {σ τ : State} (hs : Steps L F σ τ) {g : Nat} (hg : g < σ.splits)
+    (h : σ.obj 0 g = false) : τ.obj 0 g = false := by
+  induction hs with
+  | refl => exact h
+  | step hs' hst ih =>
+    have hle := steps_splits hs'
+    cases hst with
+    | append =>
+      simp only [set_apply]
+      split
+      · rename_i he; omega
+      · exact ih
+    | merge l₀ g₀ hl _ =>
+      simp only [set_apply]
+      split
+      · rename_i he; omega
+      · exact ih
+    | delete => simp only [set_apply]; split <;> simp_all
+
+/-- A reader's listing returns the splits, then the merged objects level by level (`l1/` sorts after the digits and
+before `l2/`), each page at a later state `s l`. When it shows a split whose name merging had deleted before, as a late
+create brings back, every later state still covers that split by a merged object, and the listing shows one: the reader
+takes the merged object, so a split read with its listed version is history (`EventLogStorageReader.TryLocateAsync`). -/
+theorem listing_shows_cover_of_deleted {L F : Nat} {σ : State} (h : Reach L F σ) {g : Nat}
+    (hg : σ.ever 0 g = true) (hd : σ.obj 0 g = false) (hL : 1 ≤ L) (s : Nat → State) (h1 : Steps L F σ (s 1))
+    (hstep : ∀ k, 1 ≤ k → k < L → Steps L F (s k) (s (k + 1))) :
+    ∃ l, 1 ≤ l ∧ l ≤ L ∧ (s l).obj l (g / F ^ l) = true := by
+  have hlt : g < σ.splits := (reach_inv h).splits_lt g hg
+  -- Up to level n + 1, either a page showed a cover or a cover of a level not listed yet exists.
+  have key : ∀ n, n + 1 ≤ L → Reach L F (s (n + 1)) ∧
+      ((∃ l, 1 ≤ l ∧ l < n + 1 ∧ (s l).obj l (g / F ^ l) = true) ∨
+        ∃ l', n + 1 ≤ l' ∧ l' ≤ L ∧ (s (n + 1)).obj l' (g / F ^ l') = true) := by
+    intro n
+    induction n with
+    | zero =>
+      intro _
+      have hr := reach_steps h h1
+      refine ⟨hr, Or.inr ?_⟩
+      obtain ⟨l', _, h2, h3⟩ := (reach_inv hr).covered 0 g (Nat.zero_le _) (steps_ever h1 hg)
+      simp only [Nat.sub_zero] at h3
+      by_cases hl : l' = 0
+      · subst hl
+        have := steps_split_gone h1 hlt hd
+        simp at h3; simp_all
+      · exact ⟨l', by omega, h2, h3⟩
+    | succ n ih =>
+      intro hn
+      obtain ⟨hr, hcase⟩ := ih (by omega)
+      have hs := hstep (n + 1) (by omega) (by omega)
+      have hr' := reach_steps hr hs
+      refine ⟨hr', ?_⟩
+      rcases hcase with ⟨l, h1', h2', h3'⟩ | ⟨l', h1', h2', h3'⟩
+      · exact Or.inl ⟨l, h1', by omega, h3'⟩
+      · by_cases he : l' = n + 1
+        · subst he; exact Or.inl ⟨n + 1, by omega, by omega, h3'⟩
+        · have hever := steps_ever hs ((reach_inv hr).ever_of_obj _ _ h3')
+          obtain ⟨l'', h4, h5, h6⟩ := (reach_inv hr').covered l' _ h2' hever
+          rw [div_pow_div, show l' + (l'' - l') = l'' by omega] at h6
+          exact Or.inr ⟨l'', by omega, h5, h6⟩
+  obtain ⟨_, hcase⟩ := key (L - 1) (by omega)
+  rw [show L - 1 + 1 = L by omega] at hcase
+  rcases hcase with ⟨l, h1', h2', h3'⟩ | ⟨l', h1', h2', h3'⟩
+  · exact ⟨l, h1', by omega, h3'⟩
+  · obtain rfl : l' = L := by omega
+    exact ⟨l', hL, h2', h3'⟩
+
 end EventLog.Merge

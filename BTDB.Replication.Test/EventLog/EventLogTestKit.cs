@@ -115,8 +115,14 @@ internal sealed class FaultyEventLogStorage(TimeProvider? time = null) : IEventL
         return fault == StorageFault.LoseResponse ? EventLogWriteResult.Ambiguous : result;
     }
 
-    public ValueTask<EventLogBlob?> ReadAsync(string key, CancellationToken cancellation) =>
-        Inner.ReadAsync(key, cancellation);
+    /// <summary>Runs before a whole object is read, e.g. to hold a reader there.</summary>
+    public Func<string, ValueTask>? BeforeRead { get; set; }
+
+    public async ValueTask<EventLogBlob?> ReadAsync(string key, CancellationToken cancellation)
+    {
+        if (BeforeRead is { } before) await before(key);
+        return await Inner.ReadAsync(key, cancellation);
+    }
 
     public ValueTask<EventLogBlobProperties?> GetPropertiesAsync(string key, CancellationToken cancellation) =>
         Inner.GetPropertiesAsync(key, cancellation);

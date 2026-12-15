@@ -2,6 +2,10 @@
 
 ## [unreleased]
 
+### Fixed
+
+- `BTDB.Replication`: an event log reader could return a record that is no part of history in place of a committed one. An owner that was replaced while its split was sealed, and publishes again only after merging deleted the successor that others filled, creates that successor again on the free name. Since 36.0.0 that owner is fenced and the record is published again, but a reader that walked on to the split from a listing taken before still read it, also with the default `DeletionDelay` of a day: the service keeps each topic's listing, however old. A reader now takes a split it reads for history only when it has the listed version or a listing taken after the read shows no later split, and otherwise locates the offset again.
+
 ## 36.16.0
 
 ### Added
