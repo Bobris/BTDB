@@ -2,6 +2,8 @@
 
 ## [unreleased]
 
+## 36.17.0
+
 ### Added
 
 - `BTDB.Replication`, `BTDB.Replication.Azure`: a leader that stops cleanly releases its lease, so another node leads about a second later (`ConfirmationDuration` plus activation) instead of when the lease expires, up to 15 s later with the default lease. Everything that needs a leader paused that long when a rollout replaced the leader.
