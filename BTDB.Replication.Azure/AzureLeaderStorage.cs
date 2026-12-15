@@ -26,6 +26,14 @@ public sealed class AzureLeaderStorage(BlobClient blob, TimeSpan duration, strin
         { throw new IOException("Azure lease transfer is unresolved; the target must confirm ownership by renewal.", error); }
     }
 
+    public async ValueTask ReleaseAsync(string handle, CancellationToken cancellation)
+    {
+        try { await blob.GetBlobLeaseClient(handle).ReleaseAsync(cancellationToken: cancellation).ConfigureAwait(false); }
+        catch (RequestFailedException error) when (error.Status is 404 or 409 or 412) { } // No longer this handle's lease.
+        catch (Exception error) when (IsTransient(error, cancellation))
+        { throw new IOException("Azure lease release is unresolved; the lease expires unless it landed.", error); }
+    }
+
     public async ValueTask<LeaseGrant?> AcquireAsync(CancellationToken cancellation)
     {
         if (duration < TimeSpan.FromSeconds(15) || duration > TimeSpan.FromSeconds(60) || duration.Ticks % TimeSpan.TicksPerSecond != 0)

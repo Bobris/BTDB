@@ -15,6 +15,9 @@ internal sealed class ConfirmationGrants(IReplicationScheduler clock, LeaseAutho
         return true;
     }
 
+    /// <summary>When the last issued grant has run out on every peer's clock; zero when none was issued.</summary>
+    public TimeSpan IssuedUntil => TimeSpan.FromTicks(_drainUntil);
+
     public void BeginDrain() => _draining = true;
     public bool IsDrained => _draining && clock.Elapsed.Ticks >= _drainUntil;
 }

@@ -102,11 +102,16 @@ public partial class ReplicationNodeCoordinatorTest
 
         public async ValueTask DisposeAsync()
         {
-            foreach (var node in Nodes)
+            WithoutContext(() =>
             {
-                node.Cancellation.Cancel();
-                node.Storage.HoldWrites?.TrySetResult();
-            }
+                foreach (var node in Nodes)
+                {
+                    node.Paused = false;
+                    node.Cancellation.Cancel();
+                    node.Storage.HoldWrites?.TrySetResult();
+                }
+            });
+            Advance(20); // A stopping leader waits out its grants before it releases the lease.
             foreach (var node in Nodes)
             {
                 try { await node.Run; }
@@ -165,7 +170,8 @@ public partial class ReplicationNodeCoordinatorTest
             public TaskCompletionSource? HoldWrites;
             public bool IgnoreWriteCancellation;
             public int Renews;
-            public int Acquires, Transfers;
+            public int Acquires, Transfers, Releases;
+            public bool FailRelease;
             void Check(CancellationToken cancellation)
             {
                 cancellation.ThrowIfCancellationRequested();
@@ -177,6 +183,14 @@ public partial class ReplicationNodeCoordinatorTest
                 if (cluster._lease != currentHandle || cluster._expiry <= cluster.Clock.Elapsed.Ticks) throw new IOException("Stale transfer.");
                 Transfers++;
                 cluster._lease = proposedHandle;
+                return ValueTask.CompletedTask;
+            }
+            public ValueTask ReleaseAsync(string handle, CancellationToken cancellation)
+            {
+                Releases++;
+                Check(cancellation);
+                if (FailRelease) throw new IOException("Release lost.");
+                if (cluster._lease == handle) cluster._lease = null;
                 return ValueTask.CompletedTask;
             }
             public ValueTask<LeaseGrant?> AcquireAsync(CancellationToken cancellation)
@@ -651,6 +665,7 @@ public partial class ReplicationNodeCoordinatorTest
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
         cluster.WithoutContext(a.Cancellation.Cancel);
         await Assert.ThrowsAsync<IOException>(() => held.WaitAsync(TimeSpan.FromSeconds(10)));
+        cluster.Advance(10); // The stopping leader waits out its grants.
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => a.Run);
 
         for (var i = 0; i < 40 && b.Coordinator.Role != ReplicationNodeRole.Leader; i++) cluster.Advance(5);
@@ -708,6 +723,83 @@ public partial class ReplicationNodeCoordinatorTest
         Assert.Equal(ReplicationNodeRole.Leader, leader.Coordinator.Role);
         Assert.Equal(1ul, await cluster.RestoreEvent());
         await follower.Write(3, 3);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StoppedLeaderReleasesTheLeaseOnceItsGrantsRanOutOrElseItExpires(bool failRelease)
+    {
+        await using var cluster = await Cluster.Create();
+        var leader = cluster.Start("leader");
+        cluster.Advance(10);
+        var follower = cluster.Start("follower");
+        cluster.Advance(30);
+        Assert.Equal(ReplicationNodeRole.Leader, leader.Coordinator.Role);
+        foreach (var node in cluster.Nodes) await node.Write(2, 2);
+        cluster.Advance(20);
+        Assert.Equal(2ul, await cluster.RestoreEvent());
+        leader.Storage.FailRelease = failRelease;
+
+        cluster.WithoutContext(leader.Cancellation.Cancel);
+        Assert.Null(leader.Leases.Current); // Fenced at once; only the lease itself waits for the grants.
+        Assert.False(leader.Run.IsCompleted);
+        Assert.Equal(0, leader.Storage.Releases);
+        cluster.Advance(10); // ConfirmationDuration
+        Assert.True(leader.Run.IsCanceled);
+        Assert.Equal(1, leader.Storage.Releases);
+        cluster.Advance(20);
+        Assert.Equal(failRelease ? ReplicationNodeRole.Follower : ReplicationNodeRole.Leader, follower.Coordinator.Role);
+        cluster.Advance(100); // Longer than the lease.
+        Assert.Equal(ReplicationNodeRole.Leader, follower.Coordinator.Role);
+        await follower.Write(3, 3);
+        cluster.Advance(10);
+        Assert.Equal(3ul, await cluster.RestoreEvent());
+        Assert.Equal(0, follower.Restarts);
+        Assert.Equal(1, leader.Storage.Releases);
+    }
+
+    [Fact]
+    public async Task StoppedLeaderReleasesTheLeaseOnlyAfterItsLastWriteEnded()
+    {
+        await using var cluster = await Cluster.Create();
+        var leader = cluster.Start("leader");
+        cluster.Advance(10);
+        leader.Storage.IgnoreWriteCancellation = true;
+        leader.Storage.HoldWrites = new();
+        await leader.Write(2, 2);
+        cluster.Advance(10);
+        cluster.WithoutContext(leader.Cancellation.Cancel);
+        cluster.Advance(50);
+        Assert.False(leader.Run.IsCompleted);
+        Assert.Equal(0, leader.Storage.Releases);
+        cluster.WithoutContext(() => leader.Storage.HoldWrites.TrySetResult());
+        cluster.Advance(1);
+        Assert.True(leader.Run.IsCompleted);
+        Assert.Equal(1, leader.Storage.Releases);
+    }
+
+    [Fact]
+    public async Task FollowerAndRestartingLeaderReleaseNoLease()
+    {
+        await using var cluster = await Cluster.Create();
+        var leader = cluster.Start("leader");
+        cluster.Advance(10);
+        var follower = cluster.Start("follower");
+        cluster.Advance(20);
+        cluster.WithoutContext(follower.Cancellation.Cancel);
+        Assert.True(follower.Run.IsCompleted);
+        Assert.Equal(0, follower.Storage.Releases);
+        Assert.Equal(ReplicationNodeRole.Leader, leader.Coordinator.Role);
+
+        cluster.Record = new((int.Parse(cluster.Record.Token) + 1).ToString(), "broken");
+        leader.Storage.Unavailable = true; // Loses its lease, then finds a record it cannot read.
+        cluster.Advance(120);
+        leader.Storage.Unavailable = false;
+        cluster.Advance(20);
+        Assert.Equal(1, leader.Restarts);
+        Assert.True(leader.Run.IsCompleted);
+        Assert.Equal(0, leader.Storage.Releases);
     }
 
     [Fact]

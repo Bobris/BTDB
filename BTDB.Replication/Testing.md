@@ -165,7 +165,8 @@ positive delays in virtual time.
   authority, and one drain deadline waits out every grant.
 - `LeaseSessionControllerTest` and `LeaseMaintenanceTest`: renewal before the deadline, late responses cannot revive a
   session, permanent disqualification, and a failed renewal retries before expiry even with a long retry interval
-  (`FailedRenewalRetriesBeforeTheLeaseExpiresEvenWithALongRetryInterval`).
+  (`FailedRenewalRetriesBeforeTheLeaseExpiresEvenWithALongRetryInterval`). Only a closed session releases its lease, once,
+  including one granted while the node stopped, and never a lost one.
 - `LeaderSelectionTest`: exact JSON reconciliation after a lost reply, preserved application data, the generation
   floor, malformed records, and `SameGenerationComparesDatabaseNamesAsASet`. `ReplicationApplicationDataTest` covers
   conditional `applicationData` writes, reconciliation and follower/fenced read-only access.
@@ -219,6 +220,9 @@ coordinator never runs handlers.
 - Activation conflict: `DelayedPredecessorGenesisConflictsWithActivationAndRestartsWithoutAWatchdog` lands the old
   genesis between empty-root discovery and the new leader's CAS. The new leader fences and restarts without renewing
   the lease or requiring a watchdog; a fresh node restores the winning initialization cursor and can lead.
+- Graceful shutdown: `StoppedLeaderReleasesTheLeaseOnceItsGrantsRanOutOrElseItExpires` (a lost release costs only the
+  expiry), `StoppedLeaderReleasesTheLeaseOnlyAfterItsLastWriteEnded` even when storage ignores cancellation, and
+  `FollowerAndRestartingLeaderReleaseNoLease`.
 - Upgrades and database sets: prepared highest-generation handoff before lease expiry, older generations following but
   never contending, removed databases continuing locally with their TRL released to compaction, and leader-only
   initialization that keeps its captured cursor after a lost reply or is recreated at a newer input end after leader
@@ -248,7 +252,8 @@ failures stopping the host, readiness metrics and configuration validation. See 
 when `BTDB_AZURE_BLOB_ENDPOINT` names a blob endpoint (for example `https://account.blob.core.windows.net`). Live runs
 authenticate with `DefaultAzureCredential`, which needs Storage Blob Data Contributor on the account, and create and
 delete one container per test; run them from a VM in the account's region so timings match production. It covers lease acquisition with lost-response
-reconciliation, finite lease expiry, prepared lease transfer confirmed by the target's renewal, selection requiring
+reconciliation, finite lease expiry, prepared lease transfer confirmed by the target's renewal, a released lease that is free at once
+and whose handle cannot renew, release or write under the next one, selection requiring
 lease plus ETag, atomic canonical append/adoption and version-bound reads, end-to-end acquire/select/adopt/publish/KVI
 restore, immutable PVL SHA fencing, and restore after obsolete genesis TRLs are deleted via the checkpoint root.
 Block Blob and cleanup specifics: `RepeatedAppendsReuseTheirOwnCommittedBlockList` (no block-list reads between
@@ -282,6 +287,8 @@ with `BTDB_AZURE_BLOB_ENDPOINT` (each node then authenticates with `DefaultAzure
   the leader without releasing its lease; after real lease expiry the follower publishes the compared unpublished tail
   without rerunning the handler; a resumed suspended leader follows without a restore, and a cold third process
   restores it and continues comparison.
+- `StoppedLeaderIsReplacedWithoutWaitingForItsLeaseToExpire` stops the leader's host; a follower leads within seconds
+  (1.2 s on Azurite) and continues without a restore.
 - `StalledPublicationTerminatesTheLeaderAndFollowerRecoversItsOptimisticTail`,
   `DivergentFollowerTerminatesItsProcessWithoutPublishingItsLocalOutcome` and
   `CrashedFollowerRestartsFromItsOwnDiskStorage` cover the publication watchdog, divergence exit and restart from

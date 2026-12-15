@@ -72,6 +72,14 @@ public sealed class FileSystemLeaderStorage(string directory, TimeSpan duration,
         return ValueTask.CompletedTask;
     }
 
+    public ValueTask ReleaseAsync(string handle, CancellationToken cancellation)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        using (_store.EnterLock())
+            if (handle == _store.LeaseHandle) _store.LeaseHandle = null;
+        return ValueTask.CompletedTask;
+    }
+
     void Initialize()
     {
         if (_store.Get(Key) == null)

@@ -31,6 +31,11 @@ public interface IReplicationLeaderStorage
     /// <summary>Planned handoff: change the lease to the proposed handle, confirmed by the target's renewal.</summary>
     ValueTask TransferAsync(string currentHandle, string proposedHandle, CancellationToken cancellation);
 
+    /// <summary>A leader that stopped cleanly gives its lease up, so that another node can acquire one at once. A handle
+    /// that does not hold the lease any more changes nothing, and a released handle can never be renewed. By default
+    /// nothing is released and the lease expires.</summary>
+    ValueTask ReleaseAsync(string handle, CancellationToken cancellation) => ValueTask.CompletedTask;
+
     ValueTask<LeaderRecord> ReadAsync(CancellationToken cancellation);
     ValueTask<LeaderWriteOutcome> WriteAsync(string leaseHandle, string expectedToken, string json,
         CancellationToken cancellation);

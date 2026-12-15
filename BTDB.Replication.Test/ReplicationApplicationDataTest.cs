@@ -22,6 +22,8 @@ public class ReplicationApplicationDataTest
         public ValueTask<TimeSpan?> RenewAsync(string handle, CancellationToken cancellation) => inner.RenewAsync(handle, cancellation);
         public ValueTask TransferAsync(string currentHandle, string proposedHandle, CancellationToken cancellation) =>
             inner.TransferAsync(currentHandle, proposedHandle, cancellation);
+        public ValueTask ReleaseAsync(string handle, CancellationToken cancellation) =>
+            ((IReplicationLeaderStorage)inner).ReleaseAsync(handle, cancellation);
         public ValueTask<LeaderRecord> ReadAsync(CancellationToken cancellation)
         {
             cancellation.ThrowIfCancellationRequested();

@@ -386,16 +386,18 @@ metadata, length and ETag without the body.
 ### Native Blob leases
 
 - A finite lease lasts 15-60 seconds (the adapter requires whole seconds); infinite leases also exist.
-- Leases can be acquired, renewed, changed, released or broken; the adapter uses acquire, renew and change.
+- Leases can be acquired, renewed, changed, released or broken; the adapter uses all but break.
 - Writes and deletes of a leased blob require the lease ID or fail with `412`; reads do not.
 - `Lease Blob` operations do not change the blob ETag.
 - A container lease protects container deletion only, not writes to its blobs.
 
+`Release Lease` frees the lease of a leader that stopped cleanly; it is bound to the lease ID, so a late or repeated
+release never touches a successor's lease, and a released ID cannot be renewed.
 `Change Lease` implements planned handoff without waiting for expiry: the source supplies its lease ID and the target's
 proposed GUID, and the target renews that GUID to prove ownership, also when the source lost the response. Change keeps
 the source's duration, so renewing a transferred or unknown handle assumes a conservative 15 seconds. A lost acquire
 response is likewise confirmed by renewing the proposed ID. After a graceful-shutdown cut, the old leader dispatches no
-data-plane write but may still reconcile earlier operations and renew or change the leader lease.
+data-plane write but may still reconcile earlier operations and renew, change or release the leader lease.
 
 Reference: [`Lease Blob`](https://learn.microsoft.com/en-us/rest/api/storageservices/lease-blob).
 

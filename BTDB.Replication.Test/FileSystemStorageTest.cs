@@ -127,6 +127,14 @@ public class FileSystemStorageTest : IDisposable
         Assert.Equal(TimeSpan.FromSeconds(15), await storage.RenewAsync("prepared", default));
         await Assert.ThrowsAsync<IOException>(() => storage.TransferAsync(next.Handle, "again", default).AsTask());
         Assert.Equal(LeaderWriteOutcome.Applied, await storage.WriteAsync("prepared", record.Token, "second", default));
+
+        await storage.ReleaseAsync(next.Handle, default); // Not its lease any more.
+        Assert.Null(await storage.AcquireAsync(default));
+        await storage.ReleaseAsync("prepared", default);
+        Assert.Null(await storage.RenewAsync("prepared", default));
+        record = await storage.ReadAsync(default);
+        Assert.Equal(LeaderWriteOutcome.Rejected, await storage.WriteAsync("prepared", record.Token, "released", default));
+        Assert.NotNull(await storage.AcquireAsync(default)); // At once, without waiting for the expiry.
         storage.Dispose();
 
         // A new process finds the lease free and the last record.

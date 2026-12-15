@@ -2,6 +2,13 @@
 
 ## [unreleased]
 
+### Added
+
+- `BTDB.Replication`, `BTDB.Replication.Azure`: a leader that stops cleanly releases its lease, so another node leads about a second later (`ConfirmationDuration` plus activation) instead of when the lease expires, up to 15 s later with the default lease. Everything that needs a leader paused that long when a rollout replaced the leader.
+  - The leader releases it after everything that could still write has ended and its confirmation grants have run out, so its stop takes up to `ConfirmationDuration` (1 s) longer. `RunWhileLeaderAsync` callbacks are cancelled at the start of the stop, as before, but another node may now start them after that second.
+  - When the release fails, and after a crash, a restart that replication asked for or a fatal recovery, the lease expires as before.
+  - `IReplicationLeaderStorage.ReleaseAsync(string handle, CancellationToken cancellation)` with a default implementation that releases nothing, so existing storages keep the old behavior. `AzureLeaderStorage` and `FileSystemLeaderStorage` implement it.
+
 ## 36.16.1
 
 ### Fixed

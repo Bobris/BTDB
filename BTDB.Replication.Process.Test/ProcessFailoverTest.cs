@@ -150,6 +150,20 @@ public class ProcessFailoverTest(BlobStorageFixture fixture) : IClassFixture<Blo
             using var reply = await _client.PostAsync(Endpoint + "/test/pause-publication", null);
             reply.EnsureSuccessStatusCode();
         }
+        /// <summary>The host stops as it does on SIGTERM, which Windows cannot send to one process.</summary>
+        public async Task Stop()
+        {
+            using var reply = await _client.PostAsync(Endpoint + "/test/stop", null);
+            reply.EnsureSuccessStatusCode();
+        }
+        public async Task ExpectCleanExit()
+        {
+            await _process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(20));
+            await Task.WhenAll(_output, _error);
+            Assert.Equal(0, _process.ExitCode);
+            Assert.DoesNotContain("RESTART", Diagnostics);
+            Assert.DoesNotContain("FAILED", Diagnostics);
+        }
         public async Task ExpectDivergenceExit() => await ExpectRestartExit("Follower native history diverged");
 
         public async Task ExpectRestartExit(string reason)
@@ -656,6 +670,32 @@ public class ProcessFailoverTest(BlobStorageFixture fixture) : IClassFixture<Blo
         var surviving = await leader.Wait(s => s.Role == "Leader" && s.EventId == 2, "unaffected leader");
         Assert.Equal(22, surviving.Value);
         Assert.Equal(1ul, await PublishedEvent(container));
+    }
+    [Fact]
+    public async Task StoppedLeaderIsReplacedWithoutWaitingForItsLeaseToExpire()
+    {
+        var container = await fixture.ContainerAsync();
+        await using var leader = await Node.Start(container);
+        await leader.Wait(s => s.Role == "Leader", "initial leader");
+        await leader.Apply(1, 11);
+        await WaitPublished(container, 1);
+        await using var follower = await Node.Start(container);
+        await follower.Wait(s => s.Role == "Follower" && s.EventId == 1, "restored follower");
+        await leader.Apply(2, 22);
+        await follower.Apply(2, 22);
+        await follower.Wait(s => Compared(s, 2), "comparison with the leader");
+
+        var takeover = Stopwatch.StartNew();
+        await leader.Stop();
+        await follower.Wait(s => s.Role == "Leader", "takeover");
+        takeover.Stop();
+        // It waits out the issued grants (1 s here); the lease, renewed halfway, would expire at least 7 s after the stop.
+        Assert.True(takeover.Elapsed < TimeSpan.FromSeconds(7), $"Takeover took {takeover.Elapsed}.");
+        Console.WriteLine($"Takeover from a stopped leader took {takeover.Elapsed.TotalMilliseconds:0} ms.");
+        await leader.ExpectCleanExit();
+        await follower.Apply(3, 33);
+        await WaitPublished(container, 3);
+        Assert.Equal(2, (await follower.Wait(s => s.EventId == 3, "new leader")).Applied); // Never restored again.
     }
 
     public static IEnumerable<object[]> UnavailableLeaderModes()

@@ -122,6 +122,7 @@ internal sealed class ReplicationNodeCoordinator(ReplicationNodeOptions options,
     readonly List<ReplicationMaintenanceWatchdog> _maintenanceWatchdogs = new();
     readonly TaskCompletionSource _fatalRestart = new(TaskCreationOptions.RunContinuationsAsynchronously);
     volatile bool _restart;
+    TimeSpan _grantsIssuedUntil; // Over all sessions of this node: peers may rely on them until then.
     TimeSpan _nextPresence;
     ulong _leaderGeneration;
     PreparedHandoff? _offeredUpgrade;
@@ -218,7 +219,8 @@ internal sealed class ReplicationNodeCoordinator(ReplicationNodeOptions options,
         finally
         {
             StopWatchdogs();
-            if (Volatile.Read(ref _recoveryState) == 1) await _fatalRestart.Task.ConfigureAwait(false);
+            var fatal = Volatile.Read(ref _recoveryState) == 1;
+            if (fatal) await _fatalRestart.Task.ConfigureAwait(false);
             status?.Stop();
             applicationLeadership?.Stop();
             presence?.Stop();
@@ -238,6 +240,7 @@ internal sealed class ReplicationNodeCoordinator(ReplicationNodeOptions options,
                 try { await localMaintenance.ConfigureAwait(false); }
                 catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
             }
+            if (cancellation.IsCancellationRequested && !_restart && !fatal) await ReleaseLeaseAsync().ConfigureAwait(false);
             Role = _restart ? ReplicationNodeRole.RestartRequired : ReplicationNodeRole.Stopped;
             ReportStatus();
         }
@@ -841,6 +844,7 @@ internal sealed class ReplicationNodeCoordinator(ReplicationNodeOptions options,
         if (Interlocked.Exchange(ref _serving, null) is { } serving)
         {
             serving.Close();
+            if (serving.GrantsIssuedUntil is var issued && issued > _grantsIssuedUntil) _grantsIssuedUntil = issued;
             status?.LeaderSessionEnded();
         }
         remoteWork?.Cancel();
@@ -867,6 +871,25 @@ internal sealed class ReplicationNodeCoordinator(ReplicationNodeOptions options,
         _publishers = null;
         _leadership = null;
         _candidate = null;
+    }
+
+    /// <summary>A leader that stops cleanly gives its lease up, so that another node leads without waiting for it to expire.
+    /// Every operation of this node has ended by now. Like a planned handoff this still waits out the issued grants, so
+    /// requests cancelled in flight have that long to land too; a later one is fenced by its own condition, as after an
+    /// expiry. A failure leaves the lease to expire.</summary>
+    async Task ReleaseLeaseAsync()
+    {
+        if (!leases.MayHoldLease) return;
+        if (_grantsIssuedUntil - scheduler.Elapsed is var remaining && remaining > TimeSpan.Zero)
+        {
+            var drained = new TaskCompletionSource();
+            using var timer = scheduler.Schedule(remaining, () => drained.TrySetResult(), "confirmation grant drain");
+            await drained.Task.ConfigureAwait(false);
+        }
+        using var request = new CancellationTokenSource();
+        using var timeout = scheduler.Schedule(options.RequestTimeout, () => ReplicationTimeouts.Cancel(request), "lease release timeout");
+        try { await leases.ReleaseAsync(request.Token).ConfigureAwait(false); }
+        catch (Exception) { /* The node stops all the same. */ }
     }
 
     static void ReleaseSession(ReplicationMaintenance[] jobs, LeadershipSession? leadership, CancellationTokenSource? remoteWork)

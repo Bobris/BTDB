@@ -20,6 +20,8 @@ Scenarios:
   event 2 without re-executing it. A suspended old leader later resumes and follows the new leader, confirming its own
   unpublished tail without a restore. A third process with no local cache restores the result and follows the new
   leader.
+- **Stopped leader.** A leader whose host stops releases its lease once its confirmation grants ran out, and a follower
+  takes over without waiting for the lease to expire.
 - **Crashed follower.** A follower killed without shutdown restarts from its own disk storage, restores canonical
   state instead of replaying its local tail, and continues comparing.
 - **Stalled publication.** With a publication deadline, a leader whose publication stops fences, exits through fatal

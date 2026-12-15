@@ -487,6 +487,26 @@ public class AzureReplicationTest(BlobStorageFixture fixture) : IClassFixture<Bl
     }
 
     [Fact]
+    public async Task ReleasedLeaseIsFreeAtOnceAndItsHandleCannotTouchTheNextOne()
+    {
+        var container = await fixture.ContainerAsync(new Faults());
+        AzureLeaderStorage Storage() =>
+            new(container.GetBlobClient("cluster/leader.json"), TimeSpan.FromSeconds(15), Initial);
+        var stopped = Storage();
+        var next = Storage();
+        var grant = (await stopped.AcquireAsync(default))!;
+        Assert.Null(await next.AcquireAsync(default));
+        await stopped.ReleaseAsync(grant.Handle, default);
+        Assert.Null(await stopped.RenewAsync(grant.Handle, default)); // A renewal that lands late revives nothing.
+        var record = await next.ReadAsync(default);
+        Assert.Equal(LeaderWriteOutcome.Rejected, await stopped.WriteAsync(grant.Handle, record.Token, "{}", default));
+        var taken = (await next.AcquireAsync(default))!;
+        await stopped.ReleaseAsync(grant.Handle, default); // Neither does a release that is sent or lands twice.
+        Assert.NotNull(await next.RenewAsync(taken.Handle, default));
+        Assert.Null(await stopped.AcquireAsync(default));
+    }
+
+    [Fact]
     public async Task SameNodeAcquiresAFreshLeaseAfterAnOutageLongerThanTheFiniteLease()
     {
         var faults = new Faults();

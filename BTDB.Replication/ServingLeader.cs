@@ -35,6 +35,7 @@ internal sealed class ServingLeader(ReplicationPeerIdentity identity, LeaseAutho
     PreparedHandoff? _handoff;
     public PreparedHandoff? Handoff { get { lock (_lock) return _handoff; } }
     public bool IsDrained { get { lock (_lock) return _grants.IsDrained; } }
+    public TimeSpan GrantsIssuedUntil { get { lock (_lock) return _grants.IssuedUntil; } }
 
     internal void StartApplicationLeadership(CancellationToken shutdown)
     {

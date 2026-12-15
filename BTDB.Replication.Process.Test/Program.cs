@@ -112,6 +112,7 @@ internal static class Program
         });
         app.MapGet("/test/orders", (string? db) => node.OrdersAsync(db ?? names[0]));
         app.MapPost("/test/pause-publication", () => { node.PausePublication(); return Results.NoContent(); });
+        app.MapPost("/test/stop", (IHostApplicationLifetime lifetime) => { lifetime.StopApplication(); return Results.NoContent(); });
         app.MapPost("/test/prepare-upgrade", () => { node.PrepareUpgrade(); return Results.NoContent(); });
         app.MapPost("/test/partition/{target}/{enabled:bool}", (string target, bool enabled) =>
         {

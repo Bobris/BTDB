@@ -167,11 +167,63 @@ public class LeaseSessionControllerTest
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
     }
 
+    [Fact]
+    public async Task OnlyAClosedSessionReleasesItsLastGrantAndOnlyOnce()
+    {
+        var clock = new DeterministicScheduler(508);
+        var storage = new Storage();
+        var controller = new LeaseSessionController(storage, clock.CreateScope("node"), 0, TimeSpan.Zero);
+        Assert.False(controller.MayHoldLease);
+        Assert.NotNull(await controller.MaintainAsync());
+        await Assert.ThrowsAsync<InvalidOperationException>(() => controller.ReleaseAsync(default).AsTask());
+        controller.Close();
+        Assert.True(controller.MayHoldLease); // The fenced authority says nothing about the provider's lease.
+        await controller.ReleaseAsync(default);
+        await controller.ReleaseAsync(default);
+        Assert.Equal(new[] { "1" }, storage.Released);
+        Assert.False(controller.MayHoldLease);
+    }
+
+    [Fact]
+    public async Task LeaseGrantedWhileTheNodeStopsIsReleasedAlthoughItNeverGaveAuthority()
+    {
+        var clock = new DeterministicScheduler(509);
+        var storage = new Storage();
+        var controller = new LeaseSessionController(storage, clock.CreateScope("node"), 0, TimeSpan.Zero);
+        using var stop = new CancellationTokenSource();
+        storage.BeforeAcquire = () => { controller.Close(); stop.Cancel(); return Task.CompletedTask; };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => controller.MaintainAsync(stop.Token).AsTask());
+        Assert.Null(controller.Current);
+        await controller.ReleaseAsync(default);
+        Assert.Equal(new[] { "1" }, storage.Released);
+    }
+
+    [Fact]
+    public async Task LostLeaseIsNotReleased()
+    {
+        var clock = new DeterministicScheduler(510);
+        var storage = new Storage();
+        var controller = new LeaseSessionController(storage, clock.CreateScope("node"), 0, TimeSpan.Zero);
+        Assert.NotNull(await controller.MaintainAsync());
+        clock.AdvanceBy(TimeSpan.FromTicks(100));
+        storage.Available = false; // Another node acquired it after the expiry.
+        Assert.Null(await controller.MaintainAsync());
+        controller.Close();
+        await controller.ReleaseAsync(default);
+        Assert.Empty(storage.Released);
+    }
+
     sealed class Storage : IReplicationLeaderStorage
     {
         public bool Available = true;
         public int Acquires, Renews;
+        public readonly List<string> Released = new();
         public Func<Task>? BeforeAcquire, BeforeRenew;
+        public ValueTask ReleaseAsync(string handle, CancellationToken cancellation)
+        {
+            Released.Add(handle);
+            return ValueTask.CompletedTask;
+        }
         public ValueTask TransferAsync(string currentHandle, string proposedHandle, CancellationToken cancellation) =>
             throw new NotSupportedException();
         public ValueTask<LeaderRecord> ReadAsync(CancellationToken cancellation) => throw new NotSupportedException();

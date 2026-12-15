@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.IO;
 using System.Linq;
@@ -57,6 +58,12 @@ public class ReplicationHostingTest
                 work.Callback();
             }
         }
+        public async Task FireOnceScheduled(string description)
+        {
+            bool Scheduled() { lock (_lock) return _work.Exists(w => w.Description == description); }
+            for (var waited = Stopwatch.StartNew(); !Scheduled() && waited.Elapsed < Timeout;) await Task.Delay(5);
+            Fire(description);
+        }
         public int Pending { get { lock (_lock) return _work.Count; } }
         sealed class Work(Clock owner, Action callback, string description) : IDisposable
         {
@@ -72,7 +79,7 @@ public class ReplicationHostingTest
         LeaderRecord _record = new("0", """
             {"format":1,"clusterId":"cluster","term":0,"revision":0,"applicationGeneration":0,"databaseNames":[]}
             """);
-        public int Acquires;
+        public int Acquires, Releases;
         public bool BlockRenewal;
         public bool BlockSelection;
         public readonly TaskCompletionSource Selecting = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -96,6 +103,12 @@ public class ReplicationHostingTest
         }
         public ValueTask TransferAsync(string currentHandle, string proposedHandle, CancellationToken cancellation) =>
             throw new NotSupportedException();
+        public ValueTask ReleaseAsync(string handle, CancellationToken cancellation)
+        {
+            Assert.Equal("lease", handle);
+            Releases++;
+            return ValueTask.CompletedTask;
+        }
         public ValueTask<LeaderRecord> ReadAsync(CancellationToken cancellation)
         {
             cancellation.ThrowIfCancellationRequested();
@@ -223,7 +236,10 @@ public class ReplicationHostingTest
         host.Lifetime.StopApplication();
         Assert.Null(host.Leases.Current);
         Assert.Equal(LeaderWriteOutcome.Rejected, await data.TryWriteAsync(await data.ReadAsync(), null));
+        Assert.Equal(0, host.Storage.Releases);
+        await host.Clock.FireOnceScheduled("confirmation grant drain"); // The peer above holds a grant.
         await host.Worker.ExecuteTask!.WaitAsync(Timeout);
+        Assert.Equal(1, host.Storage.Releases);
         Assert.Equal(ReplicationNodeRole.Stopped, host.Coordinator.Role);
         Assert.Equal(0, host.Clock.Pending);
     }

@@ -21,7 +21,7 @@ Register one node per ASP.NET host. The application supplies:
 | Service | Responsibility |
 | --- | --- |
 | `IReplicationNodeHost` | Restore databases, supply fresh candidate identity, report completed application progress, prepare genesis/schema and handle restart, fatal restart, removal and detachment. |
-| `IReplicationLeaderStorage` | Confirm exclusive finite lease acquisition/renewal (no grant when ownership is uncertain), transfer it for a prepared handoff, and read/replace the leader document conditionally on lease plus version. |
+| `IReplicationLeaderStorage` | Confirm exclusive finite lease acquisition/renewal (no grant when ownership is uncertain), transfer it for a prepared handoff, release it when a leader stopped cleanly (optional, `ReleaseAsync`; without it the lease expires), and read/replace the leader document conditionally on lease plus version. |
 | `IReplicationScheduler` | Optional: node-local monotonic elapsed time and serialized scheduled callbacks. Defaults to `SystemReplicationScheduler` (see *Clock and lease settings*). |
 
 `AzureLeaderStorage` implements it with a native Blob lease on `leader.json`. Clients are
@@ -157,8 +157,8 @@ uses a fixed identity for the same reason.
 - **Not a backup format.** The directories mirror the canonical history but use their own layout; copy history
   between providers by running a node, not by copying files.
 - **Disposal.** Dispose the storages after the host stopped and the application disposed its databases. A host
-  restarted in the same process (an integration test) otherwise shares the old instances' lock and lease: its first
-  acquisition waits until the abandoned lease expires, a full lease duration. Register the storages with factories
+  restarted in the same process (an integration test) otherwise shares the old instances' lock, and the lease of a host
+  that did not stop cleanly: its first acquisition then waits until that lease expires. Register the storages with factories
   (`AddSingleton<T>(_ => new …)`), because a DI container never disposes an instance passed to
   `AddSingleton(instance)`. Mind the order: the container disposes singletons in reverse creation order, so an
   application that resolves `IEventLog` lazily is created before the EventLog storage and would be disposed after it.
@@ -388,13 +388,13 @@ Values qualified by the subprocess tests on live Azure; measure restore and expo
 
 | Setting | Value | Why |
 | --- | --- | --- |
-| Lease duration (`AzureLeaderStorage`) | 15 s | Azure minimum; takeover after a crash takes one lease plus activation. |
+| Lease duration (`AzureLeaderStorage`) | 15 s | Azure minimum; takeover after a crash takes one lease plus activation. A leader that stops cleanly releases it. |
 | `maximumClockDriftPpm`, `safetyMargin` | 1000 ppm, 250 ms | See *Clock and lease settings*. |
 | `PollInterval` | 50–200 ms | Comparison latency against one small request per follower per interval. |
 | `PresenceInterval` | 1 s (default) | One small presence request per follower per interval; changes travel with the next poll step. |
 | `LeaseRetryInterval` | 250 ms | Acquisition retries only; renewals schedule themselves within the lease. |
 | `RequestTimeout` | 2 s | Must be below half of the usable lease (validated when the first lease is acquired). |
-| `ConfirmationDuration` | 1 s | Planned handoff waits this long; must be below half of the usable lease (validated). |
+| `ConfirmationDuration` | 1 s | Planned handoff and the stop of a leader wait this long; must be below half of the usable lease (validated). |
 | `CheckpointPolicy` (`ReplicationMaintenance`) | defaults: 5 min – 1 day, 64 MiB, ratio 1 | A checkpoint uploads the whole KVI, so it waits until the log appended since the last one is worth it: at least 64 MiB and the previous KVI's length, or a rotated TRL, or a day. Restore then replays about one KVI's worth of log at most. A checkpoint of 100 GiB uploads at 330–450 MiB/s, so its KVI (20–30 % of the data) takes 1–2 minutes. |
 | Deletion delay | 1 day or more | Above the longest restore; late predecessor marks can never become due. |
 | `ProgressTimeouts` | activation 15 min, publication 2 min, `RestartDelay` 90 s | A cold 100 GiB restore takes 4.4–9 minutes on E8 VMs; restart replication work that stops moving. |
@@ -502,7 +502,11 @@ still contain credentials and must not be logged by destructuring/serialization.
 ## Startup, shutdown and current limits
 
 The hosted worker starts after Kestrel is listening. Missing routes and invalid/duplicate registration fail early.
-Host stopping immediately fences lease authority and cancels coordination; the hosted task joins cleanup. A provider
+Host stopping immediately fences lease authority and cancels coordination; the hosted task joins cleanup. A leader then
+waits until its confirmation grants have run out (`ConfirmationDuration` at most) and releases its lease, so another node
+leads about a second later instead of after the rest of the lease. Leader callbacks are cancelled when the stop begins
+and have that long to end before another node may start them; replication does not wait for them. If the release fails,
+or the process is killed before it, the lease expires as after a crash. A provider
 ignoring cancellation cannot renew the old authority, but may still consume the host's shutdown deadline. Application
 writers/readers and database disposal remain host-owned. Rebuild requests and fatal worker exits stop the host, even
 when its background-failure policy is `Ignore`; the supervisor must implement process restart/termination policy.

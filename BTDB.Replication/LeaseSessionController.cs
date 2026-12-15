@@ -144,6 +144,8 @@ internal sealed class LeaseSessionController(IReplicationLeaderStorage storage, 
         if (proposed != null && await storage.RenewAsync(proposed, cancellation).ConfigureAwait(false) is { } transferred)
             grant = new(proposed, transferred);
         grant ??= await storage.AcquireAsync(cancellation).ConfigureAwait(false);
+        // Even without authority: a node that stopped meanwhile still releases what it was granted.
+        if (grant != null) lock (_stateLock) _handle = grant.Handle;
         cancellation.ThrowIfCancellationRequested();
         if (grant != null) Validate(candidate, grant.GuaranteedDuration);
         lock (_stateLock)
@@ -151,7 +153,6 @@ internal sealed class LeaseSessionController(IReplicationLeaderStorage storage, 
             if (_closed || _ineligible || grant == null || !candidate.AcceptSuccess(acquire, grant.GuaranteedDuration)) return null;
             // A transferred handle is consumed; a later reacquisition must not renew it again.
             if (grant.Handle == _proposedHandle) _proposedHandle = null;
-            _handle = grant.Handle;
             _authority = candidate;
             return candidate;
         }
@@ -171,6 +172,24 @@ internal sealed class LeaseSessionController(IReplicationLeaderStorage storage, 
         if (_confirmationDuration is { } confirmation && candidate.BoundPeerWindow(confirmation).Ticks * 2 >= usable.Ticks)
             throw new InvalidOperationException($"ConfirmationDuration {confirmation.TotalSeconds:0.###} s must be below " +
                                                 $"half of the {usable.TotalSeconds:0.###} s usable lease authority.");
+    }
+
+    /// <summary>Whether the last grant may still hold the lease, even though its authority is fenced.</summary>
+    public bool MayHoldLease { get { lock (_stateLock) return _handle != null; } }
+
+    /// <summary>Gives up the lease after <see cref="Close"/>, once maintenance ended and nothing of the session can dispatch
+    /// a write any more. A lease that was transferred or lost is not this handle's, so nothing happens to it. Without a
+    /// release, or when it fails, the lease expires.</summary>
+    public async ValueTask ReleaseAsync(CancellationToken cancellation)
+    {
+        string? handle;
+        lock (_stateLock)
+        {
+            if (!_closed) throw new InvalidOperationException("Only a closed lease session can release its lease.");
+            handle = _handle;
+            _handle = null;
+        }
+        if (handle != null) await storage.ReleaseAsync(handle, cancellation).ConfigureAwait(false);
     }
 
     public void Close()

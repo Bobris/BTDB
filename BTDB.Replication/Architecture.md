@@ -218,9 +218,16 @@ behind the published history of the older generation, the node restarts to resto
 execution, which cannot run before its schema is published. A lost transfer response leaves the old leader
 permanently disqualified; the target probes by renewal and otherwise the lease expires.
 
-Same-generation handoff on graceful shutdown is not implemented: shutdown fences authority and publication
-synchronously and the lease expires. Local work after the stop remains ordinary local files that the next startup
-validates or discards.
+### Graceful shutdown
+
+Shutdown fences authority and publication synchronously. A leader then joins everything that could still write, waits
+until the latest issued confirmation grant has expired, as before a planned handoff, and releases its lease
+(`IReplicationLeaderStorage.ReleaseAsync`). Any eligible node acquires the free lease at its next attempt and runs
+ordinary activation; the stopping leader chooses no successor. Requests it cancelled in flight may still land, within
+the grant wait or later, and are fenced by the same conditions as a predecessor's after an expiry. The release is an
+optimization and never a proof: when it fails or exceeds `RequestTimeout`, the lease expires. A session that ends for a
+restart, fatal recovery or another fault does not release. Local work after the stop remains ordinary local files that
+the next startup validates or discards.
 
 ## Canonical TRL publication
 
@@ -423,7 +430,6 @@ Backlog within the selected design:
 | Area | Remaining work |
 | --- | --- |
 | Restore performance | Measured on Azure ([Measurements.md](Measurements.md)): 100 GiB cold in 4.4 minutes, warm in 100 s; 30 GiB with production file sizes cold in 83–156 s. Warm starts hash only files used by the selected recovery closure; no trusted-cache receipt is needed. Qualify the production workload separately. |
-| Graceful shutdown | Same-generation lease handoff on shutdown instead of waiting for lease expiry, if the pause proves significant. |
 | Providers | S3 adapter research (ObjectStorages.md); production Kestrel/proxy qualification of the HTTP transport. |
 | Stronger reads | Confirmed-only, bounded-lag or minimum-position reads are optional future APIs, not requirements. |
 
