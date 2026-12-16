@@ -96,10 +96,10 @@ public sealed class OnDiskReplicationFileStorageTest : IDisposable
         var expected = Pattern(9 * 1024 * 1024 + 17, 5); // Several mapping growth chunks.
         var writer = new MemWriter(file.GetAppenderWriter());
         using var stop = new CancellationTokenSource();
-        var reader = Task.Run(() =>
+        using var reading = new ManualResetEventSlim();
+        var reader = Task.Factory.StartNew(() =>
         {
             var buffer = new byte[4096];
-            var checks = 0;
             while (!stop.IsCancellationRequested)
             {
                 var size = file.GetSize();
@@ -107,17 +107,19 @@ public sealed class OnDiskReplicationFileStorageTest : IDisposable
                 var position = size - (ulong)buffer.Length;
                 file.RandomRead(buffer, position, false);
                 Assert.True(buffer.AsSpan().SequenceEqual(expected.AsSpan((int)position, buffer.Length)));
-                checks++;
+                reading.Set();
             }
-            return checks;
-        });
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         for (var offset = 0; offset < expected.Length; offset += 1000)
         {
             writer.WriteBlock(expected.AsSpan(offset, Math.Min(1000, expected.Length - offset)));
             writer.Flush();
+            // On a busy machine all of it may be written before the reader gets to run.
+            if (offset == 10_000) reading.Wait(TimeSpan.FromSeconds(30));
         }
         stop.Cancel();
-        Assert.True(await reader > 0);
+        await reader;
+        Assert.True(reading.IsSet);
         var exclusive = new MemReader(file.GetExclusiveReader());
         var copy = new byte[expected.Length];
         exclusive.ReadBlock(copy.AsSpan(0, 70_000));

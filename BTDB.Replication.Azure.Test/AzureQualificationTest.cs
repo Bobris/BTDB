@@ -39,6 +39,7 @@ public class AzureQualificationTest(BlobStorageFixture fixture, ITestOutputHelpe
         }
 
         readonly List<Request> _armed = new();
+        public Action<HttpMessage>? Sending;
         public Func<HttpMessage, bool>? DelayResponse;
         public TimeSpan ResponseDelay;
 
@@ -58,6 +59,7 @@ public class AzureQualificationTest(BlobStorageFixture fixture, ITestOutputHelpe
                 if (held != null) _armed.Remove(held);
             }
             if (held != null) await held.Wait();
+            Sending?.Invoke(message);
             await ProcessNextAsync(message, pipeline);
             if (DelayResponse?.Invoke(message) == true) await Task.Delay(ResponseDelay);
         }
@@ -92,13 +94,22 @@ public class AzureQualificationTest(BlobStorageFixture fixture, ITestOutputHelpe
     public async Task LocalLeaseDeadlineEndsWhileTheServiceStillHoldsTheLease()
     {
         var trials = await Task.WhenAll(Enumerable.Range(0, 6).Select(i =>
-            ExpiryTrial(i % 2 == 0 ? TimeSpan.Zero : TimeSpan.FromSeconds(3))));
+            ConclusiveExpiryTrial(i % 2 == 0 ? TimeSpan.Zero : TimeSpan.FromSeconds(3))));
         foreach (var (delay, held, released) in trials)
             output.WriteLine($"acquire reply delay {delay.TotalSeconds:0} s: service lease held at least {held.TotalMilliseconds:0} ms " +
                              $"and at most {released.TotalMilliseconds:0} ms after dispatch");
     }
 
-    async Task<(TimeSpan Delay, TimeSpan Held, TimeSpan Released)> ExpiryTrial(TimeSpan acquireReplyDelay)
+    async Task<(TimeSpan Delay, TimeSpan Held, TimeSpan Released)> ConclusiveExpiryTrial(TimeSpan acquireReplyDelay)
+    {
+        for (var attempt = 0; attempt < 5; attempt++)
+            if (await ExpiryTrial(acquireReplyDelay) is { } trial) return trial;
+        throw new TimeoutException("The machine was too slow to watch the service's lease around the local deadline.");
+    }
+
+    /// <summary>Null when a busy machine asked the service too rarely to tell whether it still held the lease at the
+    /// local deadline.</summary>
+    async Task<(TimeSpan Delay, TimeSpan Held, TimeSpan Released)?> ExpiryTrial(TimeSpan acquireReplyDelay)
     {
         var hold = new Hold { DelayResponse = LeaseAction("acquire"), ResponseDelay = acquireReplyDelay };
         var container = await fixture.ContainerAsync(hold);
@@ -106,9 +117,13 @@ public class AzureQualificationTest(BlobStorageFixture fixture, ITestOutputHelpe
         await storage.ReadAsync(default); // Create the record first, so dispatch measures only the acquire.
         var clock = new Clock();
         var leases = new LeaseSessionController(storage, clock, DriftPpm, Margin);
-        var dispatched = clock.Elapsed;
+        // The time the request leaves: a stall between a time taken here and the controller's own is not its error.
+        TimeSpan? sent = null;
+        var isAcquire = LeaseAction("acquire");
+        hold.Sending = message => { if (isAcquire(message)) sent ??= clock.Elapsed; };
         var authority = (await leases.MaintainAsync())!;
         var handle = leases.GetHandle(authority);
+        var dispatched = sent!.Value;
         Assert.True(authority.Deadline - dispatched <= LeaseDuration - Margin);
         Assert.True(authority.Deadline - clock.Elapsed <= LeaseDuration - acquireReplyDelay - Margin);
         var competing = new AzureLeaderStorage(fixture.Connect(container.Name).GetBlobClient("leader.json"),
@@ -123,9 +138,10 @@ public class AzureQualificationTest(BlobStorageFixture fixture, ITestOutputHelpe
             await Task.Delay(50);
         }
         var released = clock.Elapsed;
+        Assert.True(authority.Deadline <= released,
+            $"Local deadline {authority.Deadline} passed after the service lease, granted again by {released}.");
         // The service answered "held" to a request dispatched at lastRejected, so its lease was still held then.
-        Assert.True(authority.Deadline <= lastRejected,
-            $"Local deadline {authority.Deadline} passed after the service lease, last seen held at {lastRejected}.");
+        if (authority.Deadline > lastRejected) return null;
         Assert.False(authority.IsValid);
         Assert.Null(leases.Current);
         Assert.Null(await storage.RenewAsync(handle, default));

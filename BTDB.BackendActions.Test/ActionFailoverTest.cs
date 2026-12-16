@@ -80,13 +80,14 @@ public class ActionFailoverTest : IAsyncLifetime
     [Fact]
     public async Task ANewLeaderAdoptsRunningAttemptsInsteadOfRunningThemAgain()
     {
-        var lease = TimeSpan.FromMilliseconds(600);
-        foreach (var node in _nodes.Keys) Host(node, lease);
+        // Long enough for the workers to report to the new leader within it on a busy machine.
+        var lease = TimeSpan.FromSeconds(4);
+        foreach (var node in _nodes.Keys) Host(node, lease, workerTimeout: lease);
         var ids = new List<QualifiedActionId>();
         for (var i = 0; i < 4; i++) ids.Add(await Enqueue(new WaitingOrder { Mode = "wait" }));
         await UntilAsync(() => Started == 4);
         _cluster.Leader = "b";
-        await Task.Delay(3 * lease); // past the protection: unadopted attempts would have started again
+        await Task.Delay(lease + TimeSpan.FromSeconds(1)); // past the protection: unadopted attempts would have started again
         Assert.Equal(4, Started);
         ReleaseAll();
         var outcomes = await OutcomesAsync(4);

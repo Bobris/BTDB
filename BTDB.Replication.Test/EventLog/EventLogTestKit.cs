@@ -12,8 +12,9 @@ namespace BTDB.Replication.Test.EventLog;
 /// callbacks run when <see cref="Advance"/> passes their due time.</summary>
 internal sealed class TestScheduler(bool manual = false) : IReplicationScheduler
 {
-    sealed class Work(long due, Action callback) : IDisposable
+    sealed class Work(long due, Action callback, string description) : IDisposable
     {
+        public readonly string Description = description;
         public readonly long Due = due;
         public readonly Action Callback = callback;
         public bool Cancelled;
@@ -33,7 +34,7 @@ internal sealed class TestScheduler(bool manual = false) : IReplicationScheduler
     {
         lock (_lock)
         {
-            var work = new Work(_elapsed + delay.Ticks, callback);
+            var work = new Work(_elapsed + delay.Ticks, callback, description);
             if (manual) _work.Add(work);
             else
                 ThreadPool.QueueUserWorkItem(_ =>
@@ -43,6 +44,19 @@ internal sealed class TestScheduler(bool manual = false) : IReplicationScheduler
                     callback();
                 });
             return work;
+        }
+    }
+
+    /// <summary>Waits until work with this description waits for its time, which <see cref="Advance"/> would otherwise
+    /// pass before it is scheduled.</summary>
+    public async Task WaitForScheduledAsync(string description)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        while (true)
+        {
+            lock (_lock)
+                if (_work.Any(w => !w.Cancelled && w.Description == description)) return;
+            await Task.Delay(1, timeout.Token);
         }
     }
 

@@ -108,7 +108,7 @@ public class EventLogOwnerLaneTest
         var before = storage.Mutations("write");
         var first = Submit(lane, 7, 1, Bytes(0)).AsTask();
         var second = Submit(lane, 7, 2, Bytes(1)).AsTask();
-        await Task.Delay(50);
+        await scheduler.WaitForScheduledAsync("event log commit linger");
         Assert.False(first.IsCompleted);
         Assert.Equal(before, storage.Mutations("write"));
         scheduler.Advance(TimeSpan.FromMilliseconds(5));
@@ -132,13 +132,13 @@ public class EventLogOwnerLaneTest
             return new(gate.Task);
         };
         var first = Submit(lane, 7, 1, Bytes(0)).AsTask();
-        await Task.Delay(20);
+        await scheduler.WaitForScheduledAsync("event log commit linger");
         scheduler.Advance(TimeSpan.FromMilliseconds(5));
         await writing.Task.WaitAsync(TimeSpan.FromSeconds(10));
         var second = Submit(lane, 7, 2, Bytes(1)).AsTask(); // queued while the first write is in flight
         gate.SetResult();
         Assert.Equal(0ul, await first.WaitAsync(TimeSpan.FromSeconds(10)));
-        await Task.Delay(50);
+        await scheduler.WaitForScheduledAsync("event log commit linger");
         Assert.False(second.IsCompleted); // the next write waits for the window
         var third = Submit(lane, 7, 3, Bytes(2)).AsTask();
         scheduler.Advance(TimeSpan.FromMilliseconds(5));
