@@ -26,6 +26,57 @@ public class KeyValueDBCursorRegressionTest
         tr.Commit();
     }
 
+    [Fact]
+    public void UpsertDiscardsTheOldIndexEvenWhenNoOtherCursorNeedsIt()
+    {
+        using var db = Create("BTree");
+        using var tr = db.StartTransaction();
+        using var writer = tr.CreateCursor();
+        using var unpositioned = tr.CreateCursor();
+        for (byte i = 1; i <= 100; i++)
+            writer.CreateOrUpdateKeyValue([i], []);
+
+        Assert.Equal(99, writer.GetKeyIndex());
+        Assert.True(writer.CreateOrUpdateKeyValue([0], []));
+        Assert.Equal(0, writer.GetKeyIndex());
+        Assert.False(writer.CreateOrUpdateKeyValue([75], [1]));
+        Assert.True(writer.FindPreviousKey([]));
+        Assert.Equal(74, writer.GetKeyIndex());
+        Assert.False(writer.CreateOrUpdateKeyValue([40], [2]));
+        writer.EraseCurrent();
+        Assert.True(writer.FindNextKey([]));
+        Assert.Equal(new byte[] { 41 }, writer.SlowGetKey());
+        Assert.Equal(40, writer.GetKeyIndex());
+        Assert.False(unpositioned.IsValid());
+    }
+
+    [Fact]
+    public void InsertKeepsPositionedAndErasedCursorsInOrder()
+    {
+        using var db = Create("BTree");
+        Fill(db, [10], [30], [50]);
+        using var tr = db.StartTransaction();
+        using var writer = tr.CreateCursor();
+        using var erased = tr.CreateCursor();
+        using var last = tr.CreateCursor();
+        Assert.False(last.CreateOrUpdateKeyValue([50], [1]));
+        Assert.True(erased.FindExactKey([30]));
+        erased.EraseCurrent();
+
+        Assert.True(writer.CreateOrUpdateKeyValue([20], []));
+        Assert.False(erased.IsValid());
+        Assert.Equal(1, erased.GetKeyIndex());
+        Assert.True(writer.CreateOrUpdateKeyValue([40], []));
+        Assert.False(erased.IsValid());
+        Assert.Equal(1, erased.GetKeyIndex());
+        Assert.True(writer.CreateOrUpdateKeyValue([30], []));
+        Assert.Equal(2, writer.GetKeyIndex());
+        Assert.True(erased.IsValid());
+        Assert.Equal(new byte[] { 30 }, erased.SlowGetKey());
+        Assert.Equal(4, last.GetKeyIndex());
+        Assert.Equal(new byte[] { 50 }, last.SlowGetKey());
+    }
+
     [Theory]
     [MemberData(nameof(AllKinds))]
     public void ValueWrittenInCurrentTransactionIsNotCorrupted(string kind)

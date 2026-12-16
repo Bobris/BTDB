@@ -559,7 +559,7 @@ public class BTreeKeyValueDBCursor : IKeyValueDBCursorInternal
         Span<byte> trueValue = stackalloc byte[12];
         _transaction.KeyValueDB.WriteCreateOrUpdateCommand(key, default, value, trueValue);
         var result = _cursor!.Upsert(key, trueValue);
-        _keyIndex = _cursor.CalcIndex();
+        _keyIndex = -1;
         _modifiedFromLastFind = false;
         _removedCurrent = false;
         if (result)
@@ -567,9 +567,11 @@ public class BTreeKeyValueDBCursor : IKeyValueDBCursorInternal
             cursor = (IKeyValueDBCursorInternal)_transaction.FirstCursor;
             while (cursor != null)
             {
-                if (cursor != this)
+                // PreNotifyUpsert saved the index of every positioned cursor, including erased ones.
+                var other = (BTreeKeyValueDBCursor)cursor;
+                if (other != this && other._keyIndex != -1)
                 {
-                    ((BTreeKeyValueDBCursor)cursor).NotifyInsert((ulong)_keyIndex, key);
+                    other.NotifyInsert((ulong)GetKeyIndex(), key);
                 }
 
                 cursor = cursor.NextCursor;
