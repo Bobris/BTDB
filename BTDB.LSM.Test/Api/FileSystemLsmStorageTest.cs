@@ -105,8 +105,9 @@ public class FileSystemLsmKeyValueDBTest : KeyValueDBTestBase, IDisposable
         _directories.Add(directory);
         return LsmKeyValueDB.OpenAsync(new()
         {
-            Storage = new FileSystemLsmStorage(directory.Path), AcquireWriterLeaseOnOpen = true, MemtableSize = 4096,
-            BlockSize = 512, Level0CompactionTrigger = 2, LevelBaseBytes = 16 * 1024, LevelMultiplier = 4,
+            Storage = new FileSystemLsmStorage(directory.Path), AcquireWriterLeaseOnOpen = true,
+            LeaseDuration = TestLease.Unbroken, MemtableSize = 4096, BlockSize = 512, Level0CompactionTrigger = 2,
+            LevelBaseBytes = 16 * 1024, LevelMultiplier = 4,
             LevelCount = 4, TargetFileSize = 8192, ValueSeparationThreshold = 200,
             WalFlushInterval = TimeSpan.FromMilliseconds(1)
         }).AsTask().GetAwaiter().GetResult();

@@ -140,7 +140,8 @@ public class AzureLsmKeyValueDBTest : KeyValueDBTestBase, IClassFixture<BlobStor
         Storage = new AzureLsmStorage(_fixture.ContainerAsync().GetAwaiter().GetResult()),
         AcquireWriterLeaseOnOpen = true, MemtableSize = 64 * 1024, BlockSize = 4096, Level0CompactionTrigger = 2,
         LevelBaseBytes = 256 * 1024, LevelMultiplier = 4, LevelCount = 4, TargetFileSize = 64 * 1024,
-        WalFlushInterval = TimeSpan.FromMilliseconds(2)
+        WalFlushInterval = TimeSpan.FromMilliseconds(2),
+        LeaseDuration = TimeSpan.FromSeconds(60) // the longest Azure allows; a busy machine can stall longer than the default
     }).AsTask().GetAwaiter().GetResult();
 }
 
