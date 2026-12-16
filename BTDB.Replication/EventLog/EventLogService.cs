@@ -153,6 +153,8 @@ internal sealed class EventLogTopic : IEventTopic, IAsyncDisposable
     // The owner that said it stops. Unlike a suspect it stays one after a failed takeover, which loses only to what the
     // owner still commits, until the topic had another owner.
     string? _leavingEndpoint;
+    // Ends the submissions in flight to the remote owner when this node gives it up.
+    CancellationTokenSource _remoteRounds = new();
     TimeSpan? _unreachableSince;
     long _cacheBytes;
     ulong _cacheStart;
@@ -422,15 +424,26 @@ internal sealed class EventLogTopic : IEventTopic, IAsyncDisposable
 
     async Task<bool> SubmitRemoteAsync(string endpoint, List<Outstanding> round, CancellationToken cancellation)
     {
+        CancellationToken givenUp;
+        lock (_lock)
+        {
+            if (_ownerEndpoint != endpoint) return false; // given up since it was resolved
+            givenUp = _remoteRounds.Token;
+        }
         var (previously, resumeFrom, oldest) = PrepareRound(round);
         var records = new ReadOnlyMemory<byte>[round.Count];
         for (var i = 0; i < round.Count; i++) records[i] = round[i].Record;
         EventLogSubmitResponse response;
+        using var request = CancellationTokenSource.CreateLinkedTokenSource(cancellation, givenUp);
         try
         {
             response = await _service.Transport.SubmitAsync(endpoint,
                 new(Name, _session, round[0].Sequence, oldest, previously, resumeFrom, records),
-                cancellation).ConfigureAwait(false);
+                request.Token).ConfigureAwait(false);
+        }
+        catch (Exception) when (givenUp.IsCancellationRequested && !cancellation.IsCancellationRequested)
+        {
+            return false; // Unresolved like any lost answer: the next owner reconciles it with what this one committed.
         }
         catch (Exception) when (!cancellation.IsCancellationRequested)
         {
@@ -461,6 +474,7 @@ internal sealed class EventLogTopic : IEventTopic, IAsyncDisposable
 
     void PeerFailed(string endpoint)
     {
+        CancellationTokenSource rounds;
         lock (_lock)
         {
             if (_ownerEndpoint != endpoint) return;
@@ -469,7 +483,19 @@ internal sealed class EventLogTopic : IEventTopic, IAsyncDisposable
             _suspectEndpoint = endpoint;
             _ownerEndpoint = null;
             _unreachableSince = null;
+            rounds = TakeRemoteRoundsLocked();
         }
+        rounds.Cancel();
+    }
+
+    /// <summary>The remote owner was given up, so the caller cancels the result after it releases the lock: the records in
+    /// flight then go to the next owner at once. They would otherwise wait for the old one's answer, which for a node that
+    /// stopped comes only when connecting to it fails, and every later record would wait for them.</summary>
+    CancellationTokenSource TakeRemoteRoundsLocked()
+    {
+        var rounds = _remoteRounds;
+        _remoteRounds = new();
+        return rounds;
     }
 
     void PeerAnswered(string endpoint, ulong durableNext)
@@ -1013,14 +1039,20 @@ internal sealed class EventLogTopic : IEventTopic, IAsyncDisposable
                 switch (message.Kind)
                 {
                     case EventLogLiveKind.NotOwner:
+                        CancellationTokenSource? rounds = null;
                         lock (_topic._lock)
                             if (_endpoint != null && _topic._ownerEndpoint == _endpoint)
                             {
                                 var leaving = message.OwnerEndpoint == _endpoint;
-                                if (leaving) _topic._leavingEndpoint = _endpoint;
+                                if (leaving)
+                                {
+                                    _topic._leavingEndpoint = _endpoint;
+                                    rounds = _topic.TakeRemoteRoundsLocked();
+                                }
                                 _topic._ownerEndpoint = leaving || message.OwnerEndpoint == _topic._service.Endpoint
                                     ? null : message.OwnerEndpoint;
                             }
+                        rounds?.Cancel();
                         End = LiveEnd.NotOwner;
                         _done = true;
                         return null;

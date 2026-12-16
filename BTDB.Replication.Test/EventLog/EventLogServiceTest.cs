@@ -134,6 +134,7 @@ public class EventLogServiceTest
         int _submits;
         public int Submits => Volatile.Read(ref _submits);
         public Func<int, SubmitLoss>? Loss;
+        public bool IgnoreCancellation;
         public readonly ConcurrentQueue<EventLogSubmitRequest> Requests = new();
 
         public async ValueTask<EventLogSubmitResponse> SubmitAsync(EventLogSubmitRequest request,
@@ -143,7 +144,8 @@ public class EventLogServiceTest
             var index = Interlocked.Increment(ref _submits);
             var loss = Loss?.Invoke(index) ?? SubmitLoss.None;
             if (loss == SubmitLoss.Request) throw new PeerUnavailableException("lost request");
-            var response = await inner.SubmitAsync(request, cancellation);
+            if (loss == SubmitLoss.Connecting) await Task.Delay(System.Threading.Timeout.Infinite, cancellation);
+            var response = await inner.SubmitAsync(request, IgnoreCancellation ? default : cancellation);
             if (loss == SubmitLoss.Response) throw new PeerUnavailableException("lost response");
             return response;
         }
@@ -155,7 +157,8 @@ public class EventLogServiceTest
             CancellationToken cancellation) => inner.SubscribeAsync(topic, from, cancellation);
     }
 
-    public enum SubmitLoss { None, Request, Response }
+    /// <summary>Connecting neither succeeds nor fails before the caller gives up.</summary>
+    public enum SubmitLoss { None, Request, Response, Connecting }
 
     static (EventLogService Owner, EventLogService Follower, SubmitInterceptor Interceptor) StartPair(
         IEventLogStorage storage, EventLogOptions options)
@@ -420,6 +423,41 @@ public class EventLogServiceTest
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => following);
     }
 
+    /// <summary>Connecting to a node that stopped can take seconds to fail. The records sent to it meanwhile go to its
+    /// successor as soon as this node knows that it left or gave it up, not when their requests end.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RecordsOnTheirWayToAnOwnerThatIsGoneDoNotWaitForTheirRequests(bool saysGoodbye)
+    {
+        var storage = new FaultyEventLogStorage();
+        var options = saysGoodbye ? LeavingOptions : EventLogCluster.FastOptions;
+        var (a, b, interceptor) = StartPair(storage, options);
+        await using var _ = a;
+        await using var __ = b;
+        await Publish(a, 0);
+        using var cancel = new CancellationTokenSource();
+        var onB = new ConcurrentQueue<int>();
+        var following = Follow(b, 0, onB, cancel.Token);
+        await Until(() => onB.Count == 1, Timeout, "the peer follows");
+
+        interceptor.Loss = _ => SubmitLoss.Connecting;
+        var published = new List<Task<ulong>>();
+        for (var i = 1; i <= 3; i++)
+        {
+            published.Add(Publish(b, i));
+            await Until(() => interceptor.Submits == published.Count, Timeout, "the submission to the old owner");
+        }
+        if (saysGoodbye) a.BeginLeaving();
+        else await a.DisposeAsync();
+        var offsets = await Task.WhenAll(published).WaitAsync(AtOnce);
+        Assert.Equal([1ul, 2ul, 3ul], offsets);
+        await Until(() => onB.Count == 4, AtOnce, "every record on the peer");
+        Assert.Equal([0, 1, 2, 3], onB);
+        cancel.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => following);
+    }
+
     /// <summary>A record published after the takeover reaches the new owner before the retry of one that the old owner
     /// did not commit. The new owner holds it for that predecessor, so the retry must not wait for it in turn.</summary>
     [Fact]
@@ -427,6 +465,7 @@ public class EventLogServiceTest
     {
         var storage = new FaultyEventLogStorage();
         var (a, b, interceptor) = StartPair(storage, LeavingOptions);
+        interceptor.IgnoreCancellation = true; // the first record's request outlives the takeover
         await using var _ = a;
         await using var __ = b;
         await Publish(a, 0);

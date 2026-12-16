@@ -669,8 +669,11 @@ host demonstrates startup without recovery-root metadata.
 application's ordered input and its serializer metadata. Database replication does not depend on it. Each topic has
 one owner node, fenced by the ETag of the topic's writable tail blob. Other nodes forward publications to the owner
 and follow live records and heartbeats from it; a topic whose owner stays unreachable for `OwnerTimeout` is taken over.
-An owner whose host begins to stop ends its peers' subscriptions and says so, and they take the topic over at once. Until
-its disposal it still serves submissions and its own publishers and readers, through its successor once there is one.
+An owner whose host begins to stop ends its peers' subscriptions and says so, and they take the topic over at once. A
+node that learns it this way, or gives an unreachable owner up, cancels its submissions still on their way to that owner
+and sends their records to the next one; each is committed once, also when the old owner had written it. Until its
+disposal the old owner still serves submissions and its own publishers and readers, through its successor once there is
+one.
 The design and its limits are in
 [EventLogImplementationPlan.md](../BTDB.Replication/EventLogImplementationPlan.md).
 
