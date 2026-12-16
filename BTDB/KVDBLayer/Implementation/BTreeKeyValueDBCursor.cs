@@ -577,7 +577,7 @@ public class BTreeKeyValueDBCursor : IKeyValueDBCursorInternal
         var result = position is FindResult.Previous or FindResult.Next && _cursor is Cursor12 tree
             ? tree.InsertAfterFind(position, key, trueValue)
             : _cursor!.Upsert(key, trueValue);
-        _keyIndex = _cursor.CalcIndex();
+        _keyIndex = -1;
         _modifiedFromLastFind = false;
         _removedCurrent = false;
         if (result)
@@ -585,9 +585,11 @@ public class BTreeKeyValueDBCursor : IKeyValueDBCursorInternal
             cursor = (IKeyValueDBCursorInternal)_transaction.FirstCursor;
             while (cursor != null)
             {
-                if (cursor != this)
+                // PreNotifyUpsert saved the index of every positioned cursor, including erased ones.
+                var other = (BTreeKeyValueDBCursor)cursor;
+                if (other != this && other._keyIndex != -1)
                 {
-                    ((BTreeKeyValueDBCursor)cursor).NotifyInsert((ulong)_keyIndex, key);
+                    other.NotifyInsert((ulong)GetKeyIndex(), key);
                 }
 
                 cursor = cursor.NextCursor;
