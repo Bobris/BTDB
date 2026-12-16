@@ -136,10 +136,13 @@ public class ClusterTest(BlobStorageFixture azure) : IClassFixture<BlobStorageFi
             await Task.Delay(i * 20);
             return await peer.AddNoteAsync($"while stopping {i}");
         }));
+        // Not read after the stop, which also waits out the leader's confirmation grants.
+        var publishedAt = publishing.ContinueWith(_ => Stopwatch.GetElapsedTime(started),
+            TaskContinuationOptions.ExecuteSynchronously);
         await leader.Host.StopAsync();
         var stopped = Stopwatch.GetElapsedTime(started);
         var ids = await publishing.WaitAsync(TestNode.Timeout);
-        var published = Stopwatch.GetElapsedTime(started);
+        var published = await publishedAt;
 
         var times = $"The stop took {stopped}, the peer's events {published}.";
         Assert.True(stopped < TimeSpan.FromSeconds(5), times);
