@@ -291,7 +291,9 @@ internal sealed class ReplicationNodeCoordinator(ReplicationNodeOptions options,
             {
                 if (_serving.IsDrained)
                 {
-                    try { await leases.TransferAsync(handoff.TransferId, cancellation).ConfigureAwait(false); }
+                    // Not the session's token: giving the authority up ends the session's remote work, so the next lease
+                    // maintenance would cancel this request, and nobody could lead until the lease expired.
+                    try { await leases.TransferAsync(handoff.TransferId, requestCancellation).ConfigureAwait(false); }
                     finally { DropLeadership(); }
                 }
                 return; // No publication after the drain starts; application work remains independent.

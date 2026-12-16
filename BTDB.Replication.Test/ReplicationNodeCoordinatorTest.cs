@@ -133,7 +133,7 @@ public partial class ReplicationNodeCoordinatorTest
                 SimulateCheckpoints ? ValueTask.CompletedTask : cluster.Trls.EnsurePureValuesAsync(id, source, cancellation);
             public bool FailCheckpoint;
             public int CheckpointAttempts, CheckpointsPublished;
-            public long CheckpointDelayTicks, WriteDelayTicks;
+            public long CheckpointDelayTicks, WriteDelayTicks, TransferDelayTicks;
             // The canonical TRL fixture has no immutable-file store; record published KVI identities instead.
             public bool SimulateCheckpoints;
             readonly List<uint> _keyIndexes = new();
@@ -177,13 +177,13 @@ public partial class ReplicationNodeCoordinatorTest
                 cancellation.ThrowIfCancellationRequested();
                 if (Unavailable) throw new IOException("Node cannot reach Blob storage.");
             }
-            public ValueTask TransferAsync(string currentHandle, string proposedHandle, CancellationToken cancellation)
+            public async ValueTask TransferAsync(string currentHandle, string proposedHandle, CancellationToken cancellation)
             {
                 Check(cancellation);
+                if (TransferDelayTicks != 0) await DelayAsync(TransferDelayTicks, cancellation).ConfigureAwait(false);
                 if (cluster._lease != currentHandle || cluster._expiry <= cluster.Clock.Elapsed.Ticks) throw new IOException("Stale transfer.");
                 Transfers++;
                 cluster._lease = proposedHandle;
-                return ValueTask.CompletedTask;
             }
             public ValueTask ReleaseAsync(string handle, CancellationToken cancellation)
             {
@@ -825,6 +825,26 @@ public partial class ReplicationNodeCoordinatorTest
         await old.Write(2, 2);
         Assert.Equal(1, old.Applied);
         Assert.All(cluster.Nodes, n => Assert.Equal(0, n.Restarts));
+    }
+
+    /// <summary>The leader gives its authority up before the request, and its lease maintenance notices that meanwhile. It must
+    /// not cancel the request: the lease would then have to expire before anybody could lead.</summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(5)]
+    [InlineData(10)]
+    [InlineData(15)]
+    public async Task TransferThatOutlastsALeaseMaintenanceRoundStillHandsTheLeaseOver(long phase)
+    {
+        await using var cluster = await Cluster.Create();
+        var old = cluster.Start("old");
+        cluster.Advance(20 + phase);
+        old.Storage.TransferDelayTicks = 12; // Maintenance runs every 20 ticks, RequestTimeout is 15.
+        var next = cluster.Start("next", generation: 2);
+        next.SchemaOnActivation = true;
+        cluster.Advance(80); // Less than the lease's 100 ticks.
+        Assert.Equal(1, old.Storage.Transfers);
+        Assert.Equal(ReplicationNodeRole.Leader, next.Coordinator.Role);
     }
 
     [Fact]

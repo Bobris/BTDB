@@ -2,6 +2,10 @@
 
 ## [unreleased]
 
+### Fixed
+
+- `BTDB.Replication`: a leader that hands over to a node of a newer application generation no longer cancels its own lease transfer. It gives its authority up before it sends the transfer, and its next lease maintenance then cancelled the request when storage had not answered yet. Nobody could lead until the lease expired, 15 s by default, and then often a node of the old generation led first, so an upgrade could pause for half a minute or more. The slower the storage answered, the likelier it was.
+
 ## 36.17.0
 
 ### Added

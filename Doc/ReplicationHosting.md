@@ -414,7 +414,7 @@ chooses the transfer UUID. The node repeats its first offer unchanged, because t
 proposed last and the leader drains for the first offer it accepted. Only an offer of a higher generation than the
 leader's starts a handoff; among equal offers the first observed wins. The leader drains grants and transfers through
 `IReplicationLeaderStorage.TransferAsync` (Azure native lease Change); the target proves ownership by renewal and then
-activates.
+activates. When the transfer fails, for example because storage is unreachable, the lease expires first.
 
 A winner that took the lease from an older generation and lags the published history restarts at once instead of
 waiting to execute: its application cannot run the older generation's input before its own schema exists. The
