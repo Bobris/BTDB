@@ -10,6 +10,7 @@
 ### Changed
 
 - `BTreeKeyValueDB` now computes a key's index after an upsert only when the caller asks for it or an insert needs to adjust another cursor's position. Writes with no other positioned cursor skip counting the preceding subtrees.
+- When inserting a relation row with an exact primary key, `BTreeKeyValueDB` reuses the path found by the duplicate check. If serializing the value changes the tree, the insert checks the key again. Keys with an `InKeyValue` suffix still use the prefix check.
 
 ## 36.17.0
 

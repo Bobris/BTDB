@@ -378,6 +378,13 @@ class Cursor12 : ICursor
         return _rootNode.Impl.Upsert(_rootNode, ref _stack, key, content);
     }
 
+    internal bool InsertAfterFind(FindResult position, in ReadOnlySpan<byte> key, in ReadOnlySpan<byte> content)
+    {
+        AssertWritable();
+        AssertValid();
+        return _rootNode.Impl.InsertAfterFind(_rootNode, ref _stack, position, key, content);
+    }
+
     public bool WriteValue(in ReadOnlySpan<byte> content)
     {
         AssertWritable();

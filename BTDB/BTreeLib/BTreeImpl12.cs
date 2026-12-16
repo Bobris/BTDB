@@ -1618,15 +1618,89 @@ public class BTreeImpl12
                 return false;
             }
 
-            idx = idx / 2;
-            if (header._childCount < MaxChildren)
+            return InsertAt(rootNode, ref stack, top, idx / 2, key, content);
+        }
+    }
+
+    internal bool InsertAfterFind(RootNode12 rootNode, ref StructList<CursorItem> stack, FindResult position,
+        in ReadOnlySpan<byte> key, in ReadOnlySpan<byte> content)
+    {
+        CheckContent12(content);
+        Debug.Assert(position is FindResult.Previous or FindResult.Next);
+        // Find leaves us on a neighbour in the leaf where the search ended. InsertAt takes the
+        // path to its parent and rebuilds the last step, including when the leaf splits.
+        var leaf = stack.Last;
+        var index = leaf._posInNode + (position == FindResult.Previous ? 1 : 0);
+        stack.Pop();
+        return InsertAt(rootNode, ref stack, leaf._node, index, key, content);
+    }
+
+    bool InsertAt(RootNode12 rootNode, ref StructList<CursorItem> stack, IntPtr top, int idx,
+        in ReadOnlySpan<byte> key, in ReadOnlySpan<byte> content)
+    {
+        ref var header = ref NodeUtils12.Ptr2NodeHeader(top);
+        if (header._childCount < MaxChildren)
+        {
+            var newPrefixLen = CalcCommonPrefix(top, key);
+            var newSuffixLen = NodeUtils12.GetTotalSuffixLen(top) +
+                               header._keyPrefixLength * header._childCount;
+            newSuffixLen -= newPrefixLen * (header._childCount + 1) - key.Length;
+            var newNode = AllocateLeaf((uint)header._childCount + 1, (uint)newPrefixLen, (ulong)newSuffixLen,
+                out var keyPusher);
+            var prefixBytes = NodeUtils12.GetPrefixSpan(top);
+            if (header.HasLongKeys)
             {
-                var newPrefixLen = CalcCommonPrefix(top, key);
-                var newSuffixLen = NodeUtils12.GetTotalSuffixLen(top) +
-                                   header._keyPrefixLength * header._childCount;
-                newSuffixLen -= newPrefixLen * (header._childCount + 1) - key.Length;
-                var newNode = AllocateLeaf((uint)header._childCount + 1, (uint)newPrefixLen, (ulong)newSuffixLen,
-                    out var keyPusher);
+                var longKeys = NodeUtils12.GetLongKeyPtrs(top);
+                for (var i = 0; i < idx; i++)
+                {
+                    keyPusher.AddKey(prefixBytes, NodeUtils12.LongKeyPtrToSpan(longKeys[i]));
+                }
+
+                keyPusher.AddKey(key);
+                for (var i = idx; i < longKeys.Length; i++)
+                {
+                    keyPusher.AddKey(prefixBytes, NodeUtils12.LongKeyPtrToSpan(longKeys[i]));
+                }
+            }
+            else
+            {
+                var keyOfs = NodeUtils12.GetKeySpans(top, out var keyData);
+                for (var i = 0; i < idx; i++)
+                {
+                    keyPusher.AddKey(prefixBytes, GetShortKey(keyOfs, keyData, i));
+                }
+
+                keyPusher.AddKey(key);
+                for (var i = idx; i < keyOfs.Length - 1; i++)
+                {
+                    keyPusher.AddKey(prefixBytes, GetShortKey(keyOfs, keyData, i));
+                }
+            }
+
+            keyPusher.Finish();
+            var newValues = NodeUtils12.GetLeafValues(newNode);
+            var oldValues = NodeUtils12.GetLeafValues(top);
+            oldValues.Slice(0, 12 * idx).CopyTo(newValues);
+            newValues = newValues.Slice(12 * idx);
+            content.CopyTo(newValues);
+            newValues = newValues.Slice(12);
+            oldValues.Slice(12 * idx).CopyTo(newValues);
+            MakeUnique(rootNode, stack.AsSpan());
+            AdjustRecursiveChildCount(stack.AsSpan(), 1);
+            stack.AddRef().Set(top, (byte)idx);
+            OverwriteNodePtrInStack(rootNode, stack.AsSpan(), (int)stack.Count - 1, newNode);
+            return true;
+        }
+        else
+        {
+            if (idx < MaxChildren / 2)
+            {
+                var newPrefixLen = CalcCommonPrefix(top, 0, MaxChildren / 2, key);
+                var newSuffixLen = NodeUtils12.GetTotalSuffixLen(top, 0, MaxChildren / 2) +
+                                   header._keyPrefixLength * (MaxChildren / 2);
+                newSuffixLen -= newPrefixLen * (MaxChildren / 2 + 1) - key.Length;
+                var newNode = AllocateLeaf((uint)MaxChildren / 2 + 1, (uint)newPrefixLen,
+                    (ulong)newSuffixLen, out var keyPusher);
                 var prefixBytes = NodeUtils12.GetPrefixSpan(top);
                 if (header.HasLongKeys)
                 {
@@ -1637,7 +1711,7 @@ public class BTreeImpl12
                     }
 
                     keyPusher.AddKey(key);
-                    for (var i = idx; i < longKeys.Length; i++)
+                    for (var i = idx; i < MaxChildren / 2; i++)
                     {
                         keyPusher.AddKey(prefixBytes, NodeUtils12.LongKeyPtrToSpan(longKeys[i]));
                     }
@@ -1651,7 +1725,7 @@ public class BTreeImpl12
                     }
 
                     keyPusher.AddKey(key);
-                    for (var i = idx; i < keyOfs.Length - 1; i++)
+                    for (var i = idx; i < MaxChildren / 2; i++)
                     {
                         keyPusher.AddKey(prefixBytes, GetShortKey(keyOfs, keyData, i));
                     }
@@ -1664,178 +1738,123 @@ public class BTreeImpl12
                 newValues = newValues.Slice(12 * idx);
                 content.CopyTo(newValues);
                 newValues = newValues.Slice(12);
-                oldValues.Slice(12 * idx).CopyTo(newValues);
-                MakeUnique(rootNode, stack.AsSpan());
-                AdjustRecursiveChildCount(stack.AsSpan(), 1);
-                stack.AddRef().Set(top, (byte)idx);
-                OverwriteNodePtrInStack(rootNode, stack.AsSpan(), (int)stack.Count - 1, newNode);
-                return true;
-            }
-            else
-            {
-                if (idx < MaxChildren / 2)
+                oldValues.Slice(12 * idx, newValues.Length).CopyTo(newValues);
+                oldValues = oldValues.Slice(12 * idx + newValues.Length);
+
+                newPrefixLen = CalcCommonPrefix(top, MaxChildren / 2, MaxChildren);
+                var rightCount = MaxChildren - MaxChildren / 2;
+                newSuffixLen = NodeUtils12.GetTotalSuffixLen(top, MaxChildren / 2, MaxChildren) +
+                               header._keyPrefixLength * rightCount;
+                newSuffixLen -= newPrefixLen * rightCount;
+                var newNode2 = AllocateLeaf((uint)rightCount, (uint)newPrefixLen, (ulong)newSuffixLen,
+                    out keyPusher);
+                prefixBytes = NodeUtils12.GetPrefixSpan(top);
+                if (header.HasLongKeys)
                 {
-                    var newPrefixLen = CalcCommonPrefix(top, 0, MaxChildren / 2, key);
-                    var newSuffixLen = NodeUtils12.GetTotalSuffixLen(top, 0, MaxChildren / 2) +
-                                       header._keyPrefixLength * (MaxChildren / 2);
-                    newSuffixLen -= newPrefixLen * (MaxChildren / 2 + 1) - key.Length;
-                    var newNode = AllocateLeaf((uint)MaxChildren / 2 + 1, (uint)newPrefixLen,
-                        (ulong)newSuffixLen, out var keyPusher);
-                    var prefixBytes = NodeUtils12.GetPrefixSpan(top);
-                    if (header.HasLongKeys)
+                    var longKeys = NodeUtils12.GetLongKeyPtrs(top);
+                    for (var i = MaxChildren / 2; i < MaxChildren; i++)
                     {
-                        var longKeys = NodeUtils12.GetLongKeyPtrs(top);
-                        for (var i = 0; i < idx; i++)
-                        {
-                            keyPusher.AddKey(prefixBytes, NodeUtils12.LongKeyPtrToSpan(longKeys[i]));
-                        }
-
-                        keyPusher.AddKey(key);
-                        for (var i = idx; i < MaxChildren / 2; i++)
-                        {
-                            keyPusher.AddKey(prefixBytes, NodeUtils12.LongKeyPtrToSpan(longKeys[i]));
-                        }
+                        keyPusher.AddKey(prefixBytes, NodeUtils12.LongKeyPtrToSpan(longKeys[i]));
                     }
-                    else
-                    {
-                        var keyOfs = NodeUtils12.GetKeySpans(top, out var keyData);
-                        for (var i = 0; i < idx; i++)
-                        {
-                            keyPusher.AddKey(prefixBytes, GetShortKey(keyOfs, keyData, i));
-                        }
-
-                        keyPusher.AddKey(key);
-                        for (var i = idx; i < MaxChildren / 2; i++)
-                        {
-                            keyPusher.AddKey(prefixBytes, GetShortKey(keyOfs, keyData, i));
-                        }
-                    }
-
-                    keyPusher.Finish();
-                    var newValues = NodeUtils12.GetLeafValues(newNode);
-                    var oldValues = NodeUtils12.GetLeafValues(top);
-                    oldValues.Slice(0, 12 * idx).CopyTo(newValues);
-                    newValues = newValues.Slice(12 * idx);
-                    content.CopyTo(newValues);
-                    newValues = newValues.Slice(12);
-                    oldValues.Slice(12 * idx, newValues.Length).CopyTo(newValues);
-                    oldValues = oldValues.Slice(12 * idx + newValues.Length);
-
-                    newPrefixLen = CalcCommonPrefix(top, MaxChildren / 2, MaxChildren);
-                    var rightCount = MaxChildren - MaxChildren / 2;
-                    newSuffixLen = NodeUtils12.GetTotalSuffixLen(top, MaxChildren / 2, MaxChildren) +
-                                   header._keyPrefixLength * rightCount;
-                    newSuffixLen -= newPrefixLen * rightCount;
-                    var newNode2 = AllocateLeaf((uint)rightCount, (uint)newPrefixLen, (ulong)newSuffixLen,
-                        out keyPusher);
-                    prefixBytes = NodeUtils12.GetPrefixSpan(top);
-                    if (header.HasLongKeys)
-                    {
-                        var longKeys = NodeUtils12.GetLongKeyPtrs(top);
-                        for (var i = MaxChildren / 2; i < MaxChildren; i++)
-                        {
-                            keyPusher.AddKey(prefixBytes, NodeUtils12.LongKeyPtrToSpan(longKeys[i]));
-                        }
-                    }
-                    else
-                    {
-                        var keyOfs = NodeUtils12.GetKeySpans(top, out var keyData);
-                        for (var i = MaxChildren / 2; i < MaxChildren; i++)
-                        {
-                            keyPusher.AddKey(prefixBytes, GetShortKey(keyOfs, keyData, i));
-                        }
-                    }
-
-                    keyPusher.Finish();
-                    newValues = NodeUtils12.GetLeafValues(newNode2);
-                    oldValues.CopyTo(newValues);
-                    stack.AddRef().Set(newNode, (byte)idx);
-                    var splitInserter = new SplitInserter(this, rootNode, newNode, newNode2);
-                    splitInserter.Run(ref stack, false);
                 }
                 else
                 {
-                    var newPrefixLen = CalcCommonPrefix(top, 0, MaxChildren / 2);
-                    var newSuffixLen = NodeUtils12.GetTotalSuffixLen(top, 0, MaxChildren / 2) +
-                                       header._keyPrefixLength * (MaxChildren / 2);
-                    newSuffixLen -= newPrefixLen * (MaxChildren / 2);
-                    var newNode = AllocateLeaf((uint)MaxChildren / 2, (uint)newPrefixLen, (ulong)newSuffixLen,
-                        out var keyPusher);
-                    var prefixBytes = NodeUtils12.GetPrefixSpan(top);
-                    if (header.HasLongKeys)
+                    var keyOfs = NodeUtils12.GetKeySpans(top, out var keyData);
+                    for (var i = MaxChildren / 2; i < MaxChildren; i++)
                     {
-                        var longKeys = NodeUtils12.GetLongKeyPtrs(top);
-                        for (var i = 0; i < MaxChildren / 2; i++)
-                        {
-                            keyPusher.AddKey(prefixBytes, NodeUtils12.LongKeyPtrToSpan(longKeys[i]));
-                        }
+                        keyPusher.AddKey(prefixBytes, GetShortKey(keyOfs, keyData, i));
                     }
-                    else
-                    {
-                        var keyOfs = NodeUtils12.GetKeySpans(top, out var keyData);
-                        for (var i = 0; i < MaxChildren / 2; i++)
-                        {
-                            keyPusher.AddKey(prefixBytes, GetShortKey(keyOfs, keyData, i));
-                        }
-                    }
-
-                    keyPusher.Finish();
-                    var newValues = NodeUtils12.GetLeafValues(newNode);
-                    var oldValues = NodeUtils12.GetLeafValues(top);
-                    oldValues.Slice(0, 12 * (MaxChildren / 2)).CopyTo(newValues);
-                    oldValues = oldValues.Slice(12 * (MaxChildren / 2));
-
-                    newPrefixLen = CalcCommonPrefix(top, MaxChildren / 2, MaxChildren, key);
-                    var rightCount = MaxChildren - MaxChildren / 2 + 1;
-                    newSuffixLen = NodeUtils12.GetTotalSuffixLen(top, MaxChildren / 2, MaxChildren) +
-                                   header._keyPrefixLength * (rightCount - 1);
-                    newSuffixLen -= newPrefixLen * rightCount - key.Length;
-                    var newNode2 = AllocateLeaf((uint)rightCount, (uint)newPrefixLen, (ulong)newSuffixLen,
-                        out keyPusher);
-                    prefixBytes = NodeUtils12.GetPrefixSpan(top);
-                    if (header.HasLongKeys)
-                    {
-                        var longKeys = NodeUtils12.GetLongKeyPtrs(top);
-                        for (var i = MaxChildren / 2; i < idx; i++)
-                        {
-                            keyPusher.AddKey(prefixBytes, NodeUtils12.LongKeyPtrToSpan(longKeys[i]));
-                        }
-
-                        keyPusher.AddKey(key);
-                        for (var i = idx; i < MaxChildren; i++)
-                        {
-                            keyPusher.AddKey(prefixBytes, NodeUtils12.LongKeyPtrToSpan(longKeys[i]));
-                        }
-                    }
-                    else
-                    {
-                        var keyOfs = NodeUtils12.GetKeySpans(top, out var keyData);
-                        for (var i = MaxChildren / 2; i < idx; i++)
-                        {
-                            keyPusher.AddKey(prefixBytes, GetShortKey(keyOfs, keyData, i));
-                        }
-
-                        keyPusher.AddKey(key);
-                        for (var i = idx; i < MaxChildren; i++)
-                        {
-                            keyPusher.AddKey(prefixBytes, GetShortKey(keyOfs, keyData, i));
-                        }
-                    }
-
-                    keyPusher.Finish();
-                    newValues = NodeUtils12.GetLeafValues(newNode2);
-                    oldValues.Slice(0, 12 * (idx - MaxChildren / 2)).CopyTo(newValues);
-                    newValues = newValues.Slice(12 * (idx - MaxChildren / 2));
-                    content.CopyTo(newValues);
-                    newValues = newValues.Slice(12);
-                    oldValues.Slice(12 * (idx - MaxChildren / 2)).CopyTo(newValues);
-                    stack.AddRef().Set(newNode2, (byte)(idx - MaxChildren / 2));
-                    var splitInserter = new SplitInserter(this, rootNode, newNode, newNode2);
-                    splitInserter.Run(ref stack, true);
                 }
 
-                return true;
+                keyPusher.Finish();
+                newValues = NodeUtils12.GetLeafValues(newNode2);
+                oldValues.CopyTo(newValues);
+                stack.AddRef().Set(newNode, (byte)idx);
+                var splitInserter = new SplitInserter(this, rootNode, newNode, newNode2);
+                splitInserter.Run(ref stack, false);
             }
+            else
+            {
+                var newPrefixLen = CalcCommonPrefix(top, 0, MaxChildren / 2);
+                var newSuffixLen = NodeUtils12.GetTotalSuffixLen(top, 0, MaxChildren / 2) +
+                                   header._keyPrefixLength * (MaxChildren / 2);
+                newSuffixLen -= newPrefixLen * (MaxChildren / 2);
+                var newNode = AllocateLeaf((uint)MaxChildren / 2, (uint)newPrefixLen, (ulong)newSuffixLen,
+                    out var keyPusher);
+                var prefixBytes = NodeUtils12.GetPrefixSpan(top);
+                if (header.HasLongKeys)
+                {
+                    var longKeys = NodeUtils12.GetLongKeyPtrs(top);
+                    for (var i = 0; i < MaxChildren / 2; i++)
+                    {
+                        keyPusher.AddKey(prefixBytes, NodeUtils12.LongKeyPtrToSpan(longKeys[i]));
+                    }
+                }
+                else
+                {
+                    var keyOfs = NodeUtils12.GetKeySpans(top, out var keyData);
+                    for (var i = 0; i < MaxChildren / 2; i++)
+                    {
+                        keyPusher.AddKey(prefixBytes, GetShortKey(keyOfs, keyData, i));
+                    }
+                }
+
+                keyPusher.Finish();
+                var newValues = NodeUtils12.GetLeafValues(newNode);
+                var oldValues = NodeUtils12.GetLeafValues(top);
+                oldValues.Slice(0, 12 * (MaxChildren / 2)).CopyTo(newValues);
+                oldValues = oldValues.Slice(12 * (MaxChildren / 2));
+
+                newPrefixLen = CalcCommonPrefix(top, MaxChildren / 2, MaxChildren, key);
+                var rightCount = MaxChildren - MaxChildren / 2 + 1;
+                newSuffixLen = NodeUtils12.GetTotalSuffixLen(top, MaxChildren / 2, MaxChildren) +
+                               header._keyPrefixLength * (rightCount - 1);
+                newSuffixLen -= newPrefixLen * rightCount - key.Length;
+                var newNode2 = AllocateLeaf((uint)rightCount, (uint)newPrefixLen, (ulong)newSuffixLen,
+                    out keyPusher);
+                prefixBytes = NodeUtils12.GetPrefixSpan(top);
+                if (header.HasLongKeys)
+                {
+                    var longKeys = NodeUtils12.GetLongKeyPtrs(top);
+                    for (var i = MaxChildren / 2; i < idx; i++)
+                    {
+                        keyPusher.AddKey(prefixBytes, NodeUtils12.LongKeyPtrToSpan(longKeys[i]));
+                    }
+
+                    keyPusher.AddKey(key);
+                    for (var i = idx; i < MaxChildren; i++)
+                    {
+                        keyPusher.AddKey(prefixBytes, NodeUtils12.LongKeyPtrToSpan(longKeys[i]));
+                    }
+                }
+                else
+                {
+                    var keyOfs = NodeUtils12.GetKeySpans(top, out var keyData);
+                    for (var i = MaxChildren / 2; i < idx; i++)
+                    {
+                        keyPusher.AddKey(prefixBytes, GetShortKey(keyOfs, keyData, i));
+                    }
+
+                    keyPusher.AddKey(key);
+                    for (var i = idx; i < MaxChildren; i++)
+                    {
+                        keyPusher.AddKey(prefixBytes, GetShortKey(keyOfs, keyData, i));
+                    }
+                }
+
+                keyPusher.Finish();
+                newValues = NodeUtils12.GetLeafValues(newNode2);
+                oldValues.Slice(0, 12 * (idx - MaxChildren / 2)).CopyTo(newValues);
+                newValues = newValues.Slice(12 * (idx - MaxChildren / 2));
+                content.CopyTo(newValues);
+                newValues = newValues.Slice(12);
+                oldValues.Slice(12 * (idx - MaxChildren / 2)).CopyTo(newValues);
+                stack.AddRef().Set(newNode2, (byte)(idx - MaxChildren / 2));
+                var splitInserter = new SplitInserter(this, rootNode, newNode, newNode2);
+                splitInserter.Run(ref stack, true);
+            }
+
+            return true;
         }
     }
 

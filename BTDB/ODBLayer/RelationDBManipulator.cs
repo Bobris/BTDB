@@ -116,6 +116,7 @@ public class RelationDBManipulator<T> : IRelation<T>, IRelationDbManipulator whe
         var keyBytes = KeyBytes(obj, ref writer, out var lenOfPkWoInKeyValues);
         using var cursor = _kvtr.CreateCursor();
 
+        var position = FindResult.NotFound;
         if (lenOfPkWoInKeyValues > 0)
         {
             if (cursor.FindFirstKey(keyBytes[..lenOfPkWoInKeyValues]))
@@ -123,13 +124,20 @@ public class RelationDBManipulator<T> : IRelation<T>, IRelationDbManipulator whe
         }
         else
         {
-            if (cursor.FindExactKey(keyBytes))
+            position = cursor.Find(keyBytes, 0);
+            if (position == FindResult.Exact)
                 return false;
         }
 
         var valueBytes = ValueBytes(obj, ref writer);
-
-        cursor.CreateOrUpdateKeyValue(keyBytes, valueBytes);
+        if (lenOfPkWoInKeyValues == 0 && cursor is BTreeKeyValueDBCursor tree)
+        {
+            if (!tree.TryInsertAfterFind(keyBytes, valueBytes, position)) return false;
+        }
+        else
+        {
+            cursor.CreateOrUpdateKeyValue(keyBytes, valueBytes);
+        }
 
         if (_hasSecondaryIndexes)
         {

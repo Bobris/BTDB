@@ -540,10 +540,26 @@ public class BTreeKeyValueDBCursor : IKeyValueDBCursorInternal
         return (long)(lastKeyIndex - firstKeyIndex + 1);
     }
 
-    [SkipLocalsInit]
     public bool CreateOrUpdateKeyValue(in ReadOnlySpan<byte> key, in ReadOnlySpan<byte> value)
     {
         ObjectDisposedException.ThrowIf(Disposed, this);
+        return WriteKeyValue(key, value, FindResult.NotFound);
+    }
+
+    // Only for the key just probed by Find(key, 0) on this cursor.
+    internal bool TryInsertAfterFind(in ReadOnlySpan<byte> key, in ReadOnlySpan<byte> value, FindResult position)
+    {
+        ObjectDisposedException.ThrowIf(Disposed, this);
+        // Serializing the value may have written other keys and invalidated the path. Check for a
+        // new duplicate before making the transaction writable or appending a log command.
+        if (!_cursor!.IsValid()) position = Find(key, 0);
+        if (position == FindResult.Exact) return false;
+        return WriteKeyValue(key, value, position);
+    }
+
+    [SkipLocalsInit]
+    bool WriteKeyValue(in ReadOnlySpan<byte> key, in ReadOnlySpan<byte> value, FindResult position)
+    {
         var cursor = (IKeyValueDBCursorInternal)_transaction!.FirstCursor;
         while (cursor != null)
         {
@@ -558,7 +574,9 @@ public class BTreeKeyValueDBCursor : IKeyValueDBCursorInternal
         _transaction.MakeWritable();
         Span<byte> trueValue = stackalloc byte[12];
         _transaction.KeyValueDB.WriteCreateOrUpdateCommand(key, default, value, trueValue);
-        var result = _cursor!.Upsert(key, trueValue);
+        var result = position is FindResult.Previous or FindResult.Next && _cursor is Cursor12 tree
+            ? tree.InsertAfterFind(position, key, trueValue)
+            : _cursor!.Upsert(key, trueValue);
         _keyIndex = -1;
         _modifiedFromLastFind = false;
         _removedCurrent = false;
