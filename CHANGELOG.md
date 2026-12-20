@@ -2,6 +2,8 @@
 
 ## [unreleased]
 
+## 36.17.1
+
 ### Fixed
 
 - `BTreeKeyValueDB`: starting a transaction on a database that is closing no longer loops forever at full CPU. `Dispose` released the last tree root before it refused new transactions, so a reader that came in between never found a root to hold. When `Dispose` threw because a transaction still ran, every later `StartReadOnlyTransaction` looped like that. They now throw `ObjectDisposedException`, and `Dispose` may be called again once the transaction ended.
