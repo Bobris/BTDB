@@ -1,7 +1,7 @@
 # Catching up before a read — implementation plan
 
-Status: planned on 2026-12-20; phase 1 chosen (no owner read lease for now). C1 (EventLog) is implemented; C2–C4
-are next. Section 10 records the decisions.
+Status: planned on 2026-12-20. Decided on 2026-12-20, "Without lease first": phase 1 ships without the owner read
+lease. C1 (EventLog) is implemented; C2–C4 are next. Section 10 records the decisions.
 
 A node of a `BTDB.Replication.Node` cluster serves reads from its own database. `PublishAndWaitAsync` returns once the
 node that published has consumed the event, so a read that reaches another node a moment later can miss it: a CI
@@ -353,8 +353,9 @@ request counters; an EventLog meter is out of scope.
 
 ## 10. Decisions
 
-1. **The owner read lease** (section 6): decided on 2026-12-20: phase 1 only; phase 2 only if the measurement of
-   section 12 shows the catch-up in request latency.
+1. **The owner read lease** (section 6): decided on 2026-12-20, in the person's words "Without lease first". Phase 1
+   ships without the lease; the lease (phase 2) is added only if the measurements on AKS (section 12) show the
+   catch-up in real git request times.
 2. **The name and place**: `CatchUpAsync` on `IEventPublisher` (alternatives: `WaitForLatestAsync`, `SyncAsync`),
    accepting that custom `IEventPublisher` implementations must add it. Open until C2.
 3. **When a catch-up fails**: decided on 2026-12-20: `CatchUpAsync` throws; the HTTP helper waits at most 20 seconds
