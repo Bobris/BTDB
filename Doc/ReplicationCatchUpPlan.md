@@ -1,7 +1,8 @@
 # Catching up before a read — implementation plan
 
 Status: planned on 2026-12-20. Decided on 2026-12-20, "Without lease first": phase 1 ships without the owner read
-lease. C1 (EventLog) and C2 (event sourcing) are implemented; C3 and C4 are next. Section 10 records the decisions.
+lease. C1 (EventLog), C2 (event sourcing) and C3 (node and HTTP helper) are implemented; C4 (benchmarks) is next.
+Section 10 records the decisions.
 
 A node of a `BTDB.Replication.Node` cluster serves reads from its own database. `PublishAndWaitAsync` returns once the
 node that published has consumed the event, so a read that reaches another node a moment later can miss it: a CI
@@ -188,10 +189,10 @@ once and the catch-up costs only obtaining `T`.
 A single node (`BTDBNode.IsCluster` false) returns `LastAppliedEventId` at once and only refreshes the query scope. One
 process owns the storage through its `.lock` file, every publication on it returns only after it was consumed locally,
 and startup replays everything accepted before. So every publication that returned before the call is already
-visible. `EventPublisher.CatchUpAsync` used directly, without the node, does not know it is alone and validates
-locally (a file properties read). So does `Ambient.CatchUpAsync`, which goes to the scope's publisher: C3 decides
-whether the node tells its publisher that it is alone, so that the ambient call and the HTTP helper skip that read
-too.
+visible. The node tells its publisher so with `EventPublisherOptions.SoleWriter`, so `Ambient.CatchUpAsync`, which
+goes to the scope's publisher, and the HTTP helper skip the request too; the publisher still waits for its startup
+replay. An `EventPublisher` used without the node, and without that option, does not know it is alone and validates
+locally (a file properties read).
 
 ### 4.6 Cost
 
@@ -307,15 +308,17 @@ costs no request at all (a session token, as in section 9). `CatchUpAsync` is fo
 
 ### ASP.NET Core
 
-- `.WithBTDBCatchUp()` on an endpoint or route group: a query scope as with `.WithBTDBQuery()`, plus `CatchUpAsync`
-  with `HttpContext.RequestAborted` before the handler runs.
+- `.WithBTDBCatchUp(TimeSpan? timeout = null)` on an endpoint or route group: a query scope as with
+  `.WithBTDBQuery()`, plus `CatchUpAsync` with `HttpContext.RequestAborted` before the handler runs. The middleware
+  catches up once per request; the endpoint filter does it only when the middleware did not.
 - `[BTDBQuery(CatchUp = true)]` for MVC controllers and actions, Razor Pages and gRPC services, handled by the
   `UseBTDBNode` middleware.
-- The helper waits for the catch-up at most 20 seconds by default (an argument of `.WithBTDBCatchUp(...)` and a
-  property of `[BTDBQuery]`). When the catch-up fails (the node is detached or stopping, or neither the owner nor
-  storage answered) or takes longer, the handler still runs and reads what the node has, and the node logs a warning
-  naming the request path, the reason and how long it waited. Such a read may miss recent events; the request is not
-  failed. An aborted request ends without running the handler.
+- The helper waits for the catch-up at most 20 seconds by default (`BTDBNodeHosting.DefaultCatchUpTimeout`; the
+  argument of `.WithBTDBCatchUp(...)` and `BTDBQueryAttribute.CatchUpTimeoutSeconds`), on the host's `TimeProvider`.
+  When the catch-up fails (the node is detached or stopping, or neither the owner nor storage answered) or takes
+  longer, the handler still runs and reads what the node has, and the node logs a warning naming the request path,
+  the reason and how long it waited. Such a read may miss recent events; the request is not failed. An aborted
+  request ends without running the handler.
 - An application that prefers an error to a possibly stale read calls `CatchUpAsync` itself and decides on failure.
 
 ### Metrics
@@ -324,9 +327,13 @@ On the `BTDB.Replication.Node` meter, with the node's usual tags:
 
 | Instrument | Meaning |
 | --- | --- |
-| `btdb.node.catch_up.duration` (histogram, s) | Whole catch-ups, including the local wait. |
-| `btdb.node.catch_up.lag` (histogram, events) | `T` minus `LastAppliedEventId` when `T` arrived: how far behind the node was. |
+| `btdb.node.catch_up.duration` (histogram, s) | Whole catch-ups that succeeded, including the local wait. |
+| `btdb.node.catch_up.lag` (histogram, events) | `T` minus `LastAppliedEventId` when `T` arrived: how far behind the node was. Recorded also when the wait later failed or was cancelled. |
 | `btdb.node.catch_up.failures` (counter) | Catch-ups that threw or that the helper stopped waiting for, so the request read possibly stale data; cancellation excluded. Tag `reason`: `timeout` or `error`. |
+
+Every catch-up, also `Ambient.CatchUpAsync` that goes to the publisher directly, reaches them through
+`EventPublisherOptions.OnCatchUp`, which the node sets. The helper's timeout reaches the publisher as a cancellation,
+so the helper counts it itself.
 
 How many `bounds` requests and tail checks were shared is visible in the tests through the transport and storage
 request counters; an EventLog meter is out of scope.
@@ -399,21 +406,26 @@ one topic, the second one's consumption held: `CatchUpWaitsForAnEventPublishedEl
 `ACatchUpWaitingForTheTopicsEndEndsOnCancellationOrDisposal`, `CatchUpOnADetachedPublisherFailsAtOnce` (no bounds
 request) and `CatchUpAfterDisposalFails`.
 
-Node (`BTDB.Replication.Node.Test`, shared directory and the Azurite fixture):
+Event sourcing, C3: `ASoleWriterCatchesUpWithoutAskingTheTopic` and `EveryCatchUpIsReported` (success with its lag,
+cancellation, failure; an exception from the report is ignored).
+
+Node (`BTDB.Replication.Node.Test`, `CatchUpTest`, nodes over a shared directory, each on a loopback port):
 
 - `CatchUpSeesAnEventPublishedOnAnotherNode`: three nodes; node C's consumption held by a gated handler; publish on A;
-  C's catch-up does not complete before the gate opens and sees the row after it.
-- `ManyConcurrentCatchUpsMakeOneRequest`: 1,000 catch-ups on a follower; count `bounds` requests with a handler set
-  through `ConfigurePeerHttpHandler`: at most two.
-- `CatchUpOnTheTopicOwnerMakesNoPeerRequest`.
-- `CatchUpWhileTheTopicOwnerStops` and `CatchUpWhileTheTopicOwnerIsKilled`: 50 catch-ups in flight on another node
-  while the owner stops cleanly or is disposed without leaving; all complete and see every event published before
-  they started.
-- `CatchUpDuringAReplicationLeaderChange`: a handoff to an upgraded node while catch-ups run; none waits for the new
-  leader.
-- `CatchUpOnASingleNodeReadsNothing`, and the HTTP helper: the handler's read sees a write made on another node just
-  before; on a detached node, and when the catch-up exceeds a short limit (consumption held by a gated handler), the
-  handler still runs, reads the node's data and a warning is logged.
+  C's catch-up does not complete before the gate opens and sees the row after it; B reads it at once after
+  `Ambient.CatchUpAsync`.
+- `ConcurrentCatchUpsShareOneRequestToTheTopicOwner`: 1,000 catch-ups on a follower while the owner holds the first
+  `bounds` request (counted by a middleware on each node) make exactly two; 1,000 on the owner make none.
+- `CatchUpOnASingleNodeReadsNothing`: the node sets `SoleWriter`, and the catch-up sees its write.
+- `CatchUpsGoOnWhileTheTopicOwnerStops`: 50 catch-ups spread over the owner's clean stop all complete and see the
+  event published before.
+- `TheCatchUpHelperWaitsForAWriteMadeOnAnotherNode`: with the reader's consumption held, `.WithBTDBCatchUp()` and
+  `[BTDBQuery(CatchUp = true)]` hold their handlers until it opens; a 300 ms limit serves the node's data, logs a
+  warning naming the path and counts `reason=timeout`; an aborted request runs no handler and counts no failure.
+
+Not written: an owner killed without leaving (the EventLog test `ABoundsRequestToAHungOwnerEndsAndFallsBackToStorage`
+covers the hung owner), a replication leader change during catch-ups (a catch-up involves neither the leader nor a
+write), and the helper on a detached node (it takes the same path as any failure: a warning and the node's data).
 
 ## 12. Benchmark
 
@@ -432,7 +444,7 @@ Node (`BTDB.Replication.Node.Test`, shared directory and the Azurite fixture):
 | --- | --- |
 | C1 | Done: EventLog shared tail checks, shared `bounds` requests with bounded attempts, `First` per cache generation; the EventLog tests and shared checks in `Bounds.lean`. |
 | C2 | Done: `CatchUpAsync` on `IEventPublisher`, `EventPublisher` and `Ambient`, and `BTDBNode`'s `Ready` wait; its tests. |
-| C3 | Node: the single-node shortcut, `.WithBTDBCatchUp()`, `[BTDBQuery(CatchUp = true)]`, metrics; the cluster and HTTP tests. |
+| C3 | Done: the single-node shortcut (`SoleWriter`), `.WithBTDBCatchUp()`, `[BTDBQuery(CatchUp = true)]`, metrics (`OnCatchUp`); the cluster and HTTP tests. |
 | C4 | Both benchmarks and their results. |
 | C5 | Only if decided: the owner read lease, with a deterministic test of a frozen owner and the takeover wait. |
 

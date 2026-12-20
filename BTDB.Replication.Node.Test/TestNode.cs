@@ -32,7 +32,10 @@ sealed class TestNode : IAsyncDisposable
 
     public Task<EventPublisher> ReadyAsync() => Node.Ready.WaitAsync(Timeout);
 
-    public static async Task<TestNode> StartAsync(string contentRoot, BTDBNodeOptions options)
+    /// <param name="configureBuilder">Adjusts a cluster node's web application builder, such as its logging.</param>
+    /// <param name="configureApp">Maps endpoints or adds middleware to a cluster node after <c>UseBTDBNode</c>.</param>
+    public static async Task<TestNode> StartAsync(string contentRoot, BTDBNodeOptions options,
+        Action<WebApplicationBuilder>? configureBuilder = null, Action<WebApplication>? configureApp = null)
     {
         Directory.CreateDirectory(contentRoot);
         IHost host;
@@ -43,8 +46,10 @@ sealed class TestNode : IAsyncDisposable
             builder.Logging.ClearProviders();
             builder.WebHost.UseUrls(cluster.PeerUrl);
             builder.AddBTDBNode(options);
+            configureBuilder?.Invoke(builder);
             var app = builder.Build();
             app.UseBTDBNode();
+            configureApp?.Invoke(app);
             host = app;
             address = new(cluster.PeerUrl);
         }

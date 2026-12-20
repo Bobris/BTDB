@@ -16,7 +16,8 @@ public class CatchUpTest
         internal EventPublisher First = null!;
         internal EventPublisher Second = null!;
 
-        internal static async Task<Nodes> StartAsync(Handler? secondHandler = null)
+        internal static async Task<Nodes> StartAsync(Handler? secondHandler = null,
+            Func<EventPublisherOptions, EventPublisherOptions>? secondOptions = null)
         {
             var nodes = new Nodes();
             nodes._firstDatabase = await TestDatabase.OpenAsync();
@@ -24,7 +25,10 @@ public class CatchUpTest
             var metadata = new InMemoryVersionedBlob();
             nodes.SecondInput = new(nodes.Data);
             nodes.First = nodes._firstDatabase.Publisher(nodes.Data, metadata, new Handler());
-            nodes.Second = nodes.SecondDatabase.Publisher(nodes.SecondInput, metadata, secondHandler ?? new Handler());
+            var options = new EventPublisherOptions { TimeProvider = new FixedTime() };
+            nodes.Second = new(nodes.SecondDatabase.Objects, nodes.SecondInput, metadata,
+                (secondHandler ?? new Handler()).Dispatcher(), secondOptions?.Invoke(options) ?? options,
+                nodes.SecondDatabase.Capture);
             await Task.WhenAll(nodes.First.StartAsync(), nodes.Second.StartAsync()).WaitAsync(Wait);
             return nodes;
         }
@@ -122,6 +126,53 @@ public class CatchUpTest
 
         await nodes.Second.DisposeAsync();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => disposed).WaitAsync(Wait);
+    }
+
+    [Fact]
+    public async Task ASoleWriterCatchesUpWithoutAskingTheTopic()
+    {
+        await using var nodes = await Nodes.StartAsync(secondOptions: options => options with { SoleWriter = true });
+        nodes.SecondInput.Release.SetResult();
+        await nodes.Second.PublishAndWaitAsync(new Add { Amount = 1 });
+        var requests = nodes.Data.BoundsRequests;
+        Assert.Equal(1ul, await nodes.Second.CatchUpAsync().AsTask().WaitAsync(Wait));
+        using (nodes.Second.StartQuery())
+            Assert.Equal(1ul, await Ambient.CatchUpAsync().AsTask().WaitAsync(Wait));
+        Assert.Equal(requests, nodes.Data.BoundsRequests);
+    }
+
+    [Fact]
+    public async Task EveryCatchUpIsReported()
+    {
+        var reports = new System.Collections.Concurrent.ConcurrentQueue<EventCatchUpReport>();
+        await using var nodes = await Nodes.StartAsync(secondOptions: options => options with
+        {
+            OnCatchUp = report =>
+            {
+                reports.Enqueue(report);
+                throw new InvalidOperationException("Ignored: only a report.");
+            }
+        });
+        await nodes.First.PublishAndWaitAsync(new Add { Amount = 1 });
+        var caughtUp = nodes.Second.CatchUpAsync().AsTask();
+        await nodes.SecondInput.Waiting.Task.WaitAsync(Wait);
+        nodes.SecondInput.Release.SetResult();
+        Assert.Equal(1ul, await caughtUp.WaitAsync(Wait));
+        var report = Assert.Single(reports);
+        Assert.Equal((1ul, 1ul, null, false), (report.EventId, report.Lag, report.Error, report.Cancelled));
+
+        var answer = new TaskCompletionSource();
+        nodes.Data.BeforeBounds = () => answer.Task;
+        using var cancel = new CancellationTokenSource();
+        var cancelled = nodes.Second.CatchUpAsync(cancel.Token).AsTask();
+        cancel.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled).WaitAsync(Wait);
+        Assert.Equal(2, reports.Count);
+        Assert.True(reports.Last() is { Cancelled: true, EventId: null, Error: OperationCanceledException });
+
+        await nodes.Second.DisposeAsync();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => nodes.Second.CatchUpAsync().AsTask());
+        Assert.True(reports.Last() is { Cancelled: false, EventId: null, Error: ObjectDisposedException });
     }
 
     [Fact]

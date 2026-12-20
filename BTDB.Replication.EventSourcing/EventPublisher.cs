@@ -47,6 +47,15 @@ public sealed record EventPublisherOptions
     /// <summary>Stops consumption gracefully on a detached node meeting an event it cannot read.</summary>
     public EventDetachmentOptions? Detachment { get; init; }
 
+    /// <summary>True when this publisher is the data topic's only writer, as on a single node that holds its
+    /// storage's lock. <see cref="EventPublisher.CatchUpAsync"/> then asks the topic nothing: every publication returns
+    /// only after it was consumed here, and startup replays the earlier ones.</summary>
+    public bool SoleWriter { get; init; }
+
+    /// <summary>Called when a <see cref="EventPublisher.CatchUpAsync"/> ends, for metrics. Exceptions from it are
+    /// ignored.</summary>
+    public Action<EventCatchUpReport>? OnCatchUp { get; init; }
+
     public static bool DefaultIsFatalConsumeException(Exception error) => error switch
     {
         OutOfMemoryException or InsufficientExecutionStackException or OperationCanceledException or IOException
@@ -55,6 +64,15 @@ public sealed record EventPublisherOptions
         _ => error.InnerException is { } inner && DefaultIsFatalConsumeException(inner)
     };
 }
+
+/// <summary>How a <see cref="EventPublisher.CatchUpAsync"/> ended.</summary>
+/// <param name="Duration">From the call to its end, on <see cref="EventPublisherOptions.TimeProvider"/>.</param>
+/// <param name="EventId">The event ID it waited for; null when it ended before it learned one.</param>
+/// <param name="Lag">How many events this node had not applied yet when it learned <paramref name="EventId"/>.</param>
+/// <param name="Error">Null when it succeeded.</param>
+/// <param name="Cancelled">It ended because its caller cancelled it.</param>
+public readonly record struct EventCatchUpReport(TimeSpan Duration, ulong? EventId, ulong Lag, Exception? Error,
+    bool Cancelled);
 
 /// <summary>An event whose serialized form exceeds <see cref="EventPublisherOptions.MaximumEventSize"/>; nothing of it was
 /// published to the data topic.</summary>
@@ -158,29 +176,68 @@ public sealed class EventPublisher : IEventPublisher, IAsyncDisposable
     /// started, refreshes the caller's query scope and returns that event ID (0 while the topic is empty). Every
     /// publication that returned on any node before the call is then visible here.</summary>
     /// <remarks>The event ID is the topic's <see cref="EventLogBounds.Next"/>, which covers every receipt completed
-    /// before the call; the EventLog shares that request among concurrent calls. A publisher that stopped, or a node
-    /// that stopped consuming, fails at once as <see cref="WaitForAppliedAsync"/> does, without asking for it.
-    /// Disposal ends a call that is still waiting for it.</remarks>
+    /// before the call; the EventLog shares that request among concurrent calls. With
+    /// <see cref="EventPublisherOptions.SoleWriter"/> it is <see cref="LastAppliedEventId"/> once startup replay
+    /// finished, without a request. A publisher that stopped, or a node that stopped consuming, fails at once as
+    /// <see cref="WaitForAppliedAsync"/> does, without asking for it. Disposal ends a call that is still waiting for
+    /// it. Every call ends with <see cref="EventPublisherOptions.OnCatchUp"/>.</remarks>
     public async ValueTask<ulong> CatchUpAsync(CancellationToken cancellation = default)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        if (NotApplying() is { } error) throw error;
-        ulong eventId;
-        using (var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation, _lifetime))
+        var started = _options.TimeProvider.GetTimestamp();
+        ulong? eventId = null;
+        ulong lag = 0;
+        try
         {
-            try
-            {
-                eventId = (await _topic.GetBoundsAsync(linked.Token).ConfigureAwait(false)).Next;
-            }
-            catch (OperationCanceledException) when (_lifetime.IsCancellationRequested &&
-                                                     !cancellation.IsCancellationRequested)
-            {
-                throw Volatile.Read(ref _fault) ?? new OperationCanceledException("Event publisher stopped.");
-            }
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            if (NotApplying() is { } error) throw error;
+            var target = _options.SoleWriter
+                ? await ReplayedAsync(cancellation).ConfigureAwait(false)
+                : await TopicEndAsync(cancellation).ConfigureAwait(false);
+            eventId = target;
+            var applied = LastAppliedEventId;
+            lag = target > applied ? target - applied : 0;
+            await WaitForAppliedAsync(target, cancellation).ConfigureAwait(false);
+            Ambient.RefreshQueryIfActive(this);
+            ReportCatchUp(started, eventId, lag, null, cancellation);
+            return target;
         }
-        await WaitForAppliedAsync(eventId, cancellation).ConfigureAwait(false);
-        Ambient.RefreshQueryIfActive(this);
-        return eventId;
+        catch (Exception error)
+        {
+            ReportCatchUp(started, eventId, lag, error, cancellation);
+            throw;
+        }
+    }
+
+    async ValueTask<ulong> TopicEndAsync(CancellationToken cancellation)
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation, _lifetime);
+        try
+        {
+            return (await _topic.GetBoundsAsync(linked.Token).ConfigureAwait(false)).Next;
+        }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested &&
+                                                 !cancellation.IsCancellationRequested)
+        {
+            throw Volatile.Read(ref _fault) ?? new OperationCanceledException("Event publisher stopped.");
+        }
+    }
+
+    // The only writer: what returned before the call is applied, once startup replayed what returned before the start.
+    async ValueTask<ulong> ReplayedAsync(CancellationToken cancellation)
+    {
+        await _ready.Task.WaitAsync(cancellation).ConfigureAwait(false);
+        return LastAppliedEventId;
+    }
+
+    void ReportCatchUp(long started, ulong? eventId, ulong lag, Exception? error, CancellationToken cancellation)
+    {
+        if (_options.OnCatchUp is not { } report) return;
+        try
+        {
+            report(new(_options.TimeProvider.GetElapsedTime(started), eventId, lag, error,
+                error is OperationCanceledException && cancellation.IsCancellationRequested));
+        }
+        catch (Exception) { } // only a report
     }
 
     // Why waits for events not yet applied cannot succeed; null while this node applies events.

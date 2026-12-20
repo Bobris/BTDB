@@ -89,11 +89,17 @@ Add `.WithBTDBQuery()` to an endpoint or route group, or decorate an MVC Control
 gRPC service with `[BTDBQuery]`, to open a BTDB query scope automatically (and answer 503 when not ready), then use
 `Ambient.Relation<T>()` for reads, `Ambient.PublishAndWaitEventAsync` (or injected `IEventPublisher`) for writes and
 `BackendActions.EnqueueAsync` for actions directly inside the handler. Both `Ambient.Publish*` and `IEventPublisher`
-refresh an active query scope's read snapshot after an event is consumed. Call `Ambient.CatchUpAsync()` before a read
-that must see a write made through another node, such as a fetch after a push that the load balancer sent elsewhere:
-it waits until this node has every event the cluster had accepted (`ReplicationEventSourcing.md`). Call
-`Ambient.TemporaryCloseTransaction()` before slow external I/O or streaming blob reads so a read snapshot is not held
-open across long waits. Add `.WithBTDBExceptionMapping()` to map `ArgumentException` to `400 Bad Request`,
+refresh an active query scope's read snapshot after an event is consumed. For a read that must see a write made
+through another node, such as a fetch after a push that the load balancer sent elsewhere, use `.WithBTDBCatchUp()`
+instead of `.WithBTDBQuery()`, or `[BTDBQuery(CatchUp = true)]`: before the handler runs, the node waits until it
+has every event the cluster had accepted (`Ambient.CatchUpAsync`, `ReplicationEventSourcing.md`). It waits at most
+20 seconds by default (`.WithBTDBCatchUp(timeout)`, `CatchUpTimeoutSeconds`); when the catch-up fails or takes
+longer, the handler still runs on the node's data, which may miss recent events, and the node logs a warning naming
+the path and counts it in `btdb.node.catch_up.failures`. An aborted request ends without running the handler. A
+handler that prefers an error to a possibly stale read calls `Ambient.CatchUpAsync()` itself. On a single node a
+catch-up costs nothing; in a cluster at most one request to the data topic's owner, shared by concurrent requests.
+Call `Ambient.TemporaryCloseTransaction()` before slow external I/O or streaming blob reads so a read snapshot is not
+held open across long waits. Add `.WithBTDBExceptionMapping()` to map `ArgumentException` to `400 Bad Request`,
 `EventTooLargeException` to `413 Payload Too Large`, and detached `TimeoutException` (wrapping
 `EventConsumptionStoppedException`) to `503 Service Unavailable`.
 
@@ -135,7 +141,7 @@ node.
 | The node | `BTDBNode` as `IReplicationNodeHost`, `IEventPublisher` and as a hosted service, registered after replication so it stops first. Deterministic consume failures, unreadable events, skipped events, role transitions and startup discovery summaries are logged automatically; `ConfigureEventPublisher`, `TypeNameMapper`, `ConfigureObjectDB` and `EnablePoisonEventSkipping` customize publisher and database behavior. |
 | Peer HTTP | `BTDBPeerHttp`: a shared `HttpClient` carrying `Bearer <PeerKey>` in cluster mode (HTTP/2 with HTTP/1.1 fallback, no redirects or cookies, 3 s connect timeout, infinite request timeout, customizable via `ConfigurePeerHttpHandler`), `IsAuthorized(HttpContext)`, `BuildUri`, `TryBuildPeerUri(nodeId, pathAndQuery, out uri)` and `BuildPeerUri`. `ReplicationLeaderChannel` is also available in DI for lease-fenced follower-to-leader RPCs. |
 | Backend actions | `BackendActions` (with `DefaultPublisher` bound and `OnFinishedFailed` / `OnScheduledStartFailed` logged by default) and a hosted `NodeActionsService` / `BackendActionsHost`: a 10 s worker timeout, a 15 s lease, a 3 s poll, `ActionWorkerCpu` (default: 100 CPU units per core, at least 1000) and `ActionRunWorker` (default: true); `ConfigureActions` adjusts them. |
-| Readiness & metrics | The health check `btdb-node` (tagged `ready`, reporting phase reason and node data) and node metrics on meter `BTDB.Replication.Node` (`BTDBNodeHosting.MeterName`: `btdb.node.leader`, `btdb.node.ready`, `btdb.node.role`, `btdb.node.live_peers`, `btdb.node.events.applied` gauge, `btdb.node.restore.duration`, `btdb.node.restore.attempts`, `btdb.node.restore.failures`, `btdb.node.leader.sessions`, `btdb.node.leader.lost_sessions`, `btdb.node.replication.failed_steps`, tagged with `btdb.node.instance` and `btdb.node.id`). Backend actions metrics use `BackendActionsHost.MeterName` (`"BTDB.BackendActions"`) via `IMeterFactory` with the same `btdb.node.instance` and `btdb.node.id` tags. `BTDBNodeHosting.MeterNames` lists all three meters (`BTDB.Replication.Node`, `BTDB.Replication`, `BTDB.BackendActions`). |
+| Readiness & metrics | The health check `btdb-node` (tagged `ready`, reporting phase reason and node data) and node metrics on meter `BTDB.Replication.Node` (`BTDBNodeHosting.MeterName`: `btdb.node.leader`, `btdb.node.ready`, `btdb.node.role`, `btdb.node.live_peers`, `btdb.node.events.applied` gauge, `btdb.node.restore.duration`, `btdb.node.restore.attempts`, `btdb.node.restore.failures`, `btdb.node.leader.sessions`, `btdb.node.leader.lost_sessions`, `btdb.node.replication.failed_steps`, the catch-up histograms `btdb.node.catch_up.duration` (s, successful ones) and `btdb.node.catch_up.lag` (events not applied yet when a catch-up learned its target) and the counter `btdb.node.catch_up.failures` (tag `reason`: `error`, or `timeout` when the HTTP helper stopped waiting), tagged with `btdb.node.instance` and `btdb.node.id`). Backend actions metrics use `BackendActionsHost.MeterName` (`"BTDB.BackendActions"`) via `IMeterFactory` with the same `btdb.node.instance` and `btdb.node.id` tags. `BTDBNodeHosting.MeterNames` lists all three meters (`BTDB.Replication.Node`, `BTDB.Replication`, `BTDB.BackendActions`). |
 | Storage & blobs | `NodeStorage`, `INodeBlobStore` (content-addressed SHA-256 blobs under `blobs/`, spooling uploads in `<DataDirectory>/tmp` or `BlobSpoolDirectory`), `NodeStorageReport` and `BTDBNodeJsonContext` (`StorageReportDto`, `StorageBlobsDto`, `StorageLeaderDto`, `StorageVersionsDto`, `NodeClusterStatusDto`, `ActionsOverview`, inserted into ASP.NET Core HTTP JSON options). |
 | Data Protection | Application name `ClusterId` and the key ring in the shared storage, so a cookie one node made is readable on every node; `DataProtection = false` leaves it to the application. |
 | Time | `TimeProvider.System`, unless the application registered another. |

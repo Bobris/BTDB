@@ -253,6 +253,38 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
         return await publisher.CatchUpAsync(cancellation).ConfigureAwait(false);
     }
 
+    /// <summary>The HTTP helper's catch-up before a request's handler. When it fails or takes longer than
+    /// <paramref name="timeout"/>, the handler still runs on this node's data, which may miss recent events, and a
+    /// warning says so. Returns false only when <paramref name="aborted"/> ended it: the handler must not
+    /// run.</summary>
+    internal async Task<bool> CatchUpBeforeRequestAsync(string? path, TimeSpan timeout, CancellationToken aborted)
+    {
+        var started = _time.GetTimestamp();
+        using var limit = new CancellationTokenSource(timeout, _time);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(aborted, limit.Token);
+        try
+        {
+            await CatchUpAsync(linked.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (aborted.IsCancellationRequested)
+        {
+            return false;
+        }
+        catch (OperationCanceledException) when (limit.IsCancellationRequested)
+        {
+            _services.GetRequiredService<NodeMetrics>().CatchUpTimedOut();
+            _logger.LogWarning("Catching up before {Path} did not finish within {Timeout}; serving this node's data, " +
+                "which may miss events published through other nodes", path, timeout);
+        }
+        catch (Exception error)
+        {
+            _logger.LogWarning(error, "Catching up before {Path} failed after {Elapsed}; serving this node's data, " +
+                "which may miss events published through other nodes: {Reason}", path, _time.GetElapsedTime(started),
+                error.Message);
+        }
+        return true;
+    }
+
     /// <summary>Waits until this node is ready, then runs <paramref name="action"/> once per activated local leader
     /// session until <paramref name="cancellation"/> is cancelled or the node stops. Cancels the callback's token on
     /// fencing, lease expiry, handoff or shutdown. Normal callback completion waits for the next leader session;
@@ -579,7 +611,10 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
                 // Logged at once: a follower's native history then diverges and replication may restart the node
                 // before the publisher's own error surfaces.
                 OnUnreadableEvent = (eventId, error) => _logger.LogWarning(error,
-                    "Event {EventId} cannot be read by this build; consumption stops before it: {Reason}", eventId, error.Message)
+                    "Event {EventId} cannot be read by this build; consumption stops before it: {Reason}", eventId, error.Message),
+                // One process owns a single node's storage, so catch-ups need not ask its event log.
+                SoleWriter = !_settings.IsCluster,
+                OnCatchUp = _services.GetRequiredService<NodeMetrics>().RecordCatchUp
             };
             if (_settings.ConfigureEventPublisher is { } configurePublisher)
                 publisherOptions = configurePublisher(publisherOptions)

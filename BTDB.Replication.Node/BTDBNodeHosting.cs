@@ -23,7 +23,19 @@ namespace BTDB.Replication.Node;
 /// <summary>Marks an ASP.NET Core endpoint, controller, action, Razor Page, SignalR hub or gRPC service to run inside
 /// a BTDB ambient query scope (returning <c>503 Service Unavailable</c> while <see cref="BTDBNode.IsReady"/> is false).</summary>
 [AttributeUsage(AttributeTargets.Class | AttributeTargets.Method)]
-public sealed class BTDBQueryAttribute : Attribute;
+public sealed class BTDBQueryAttribute : Attribute
+{
+    /// <summary>Catches up before the handler runs, as <see cref="BTDBNodeHosting.WithBTDBCatchUp{TBuilder}"/> does,
+    /// so the handler sees every write that returned on any node before the request.</summary>
+    public bool CatchUp { get; set; }
+
+    /// <summary>How long <see cref="CatchUp"/> waits before the handler runs anyway on this node's data; positive.</summary>
+    public double CatchUpTimeoutSeconds
+    {
+        get;
+        set => field = value > 0 ? value : throw new ArgumentOutOfRangeException(nameof(CatchUpTimeoutSeconds));
+    } = BTDBNodeHosting.DefaultCatchUpTimeout.TotalSeconds;
+}
 
 /// <summary>Registers a <see cref="BTDBNode"/> with everything it runs on.</summary>
 public static class BTDBNodeHosting
@@ -45,6 +57,18 @@ public static class BTDBNodeHosting
     sealed class AllowWhenNotReadyMetadata;
 
     sealed class BTDBQueryMetadata;
+
+    sealed class BTDBCatchUpMetadata(TimeSpan timeout)
+    {
+        public TimeSpan Timeout { get; } = timeout;
+    }
+
+    // Set once a request caught up, so the endpoint filter does not repeat what the middleware did.
+    static readonly object CaughtUpKey = new();
+
+    /// <summary>How long <see cref="WithBTDBCatchUp{TBuilder}"/> and <see cref="BTDBQueryAttribute.CatchUp"/> wait for
+    /// the catch-up before the handler runs anyway.</summary>
+    public static readonly TimeSpan DefaultCatchUpTimeout = TimeSpan.FromSeconds(20);
 
     sealed class NodeHttpState
     {
@@ -434,7 +458,8 @@ public static class BTDBNodeHosting
     /// <see cref="AllowWhenNotReady{TBuilder}"/> stay reachable.</item>
     /// <item>Opens an ambient BTDB query scope automatically for any endpoint marked with
     /// <see cref="WithBTDBQuery{TBuilder}"/> or <see cref="BTDBQueryAttribute"/> (working for Minimal APIs, MVC
-    /// Controllers, Razor Pages, SignalR hubs and gRPC services).</item>
+    /// Controllers, Razor Pages, SignalR hubs and gRPC services), and catches up first for endpoints marked with
+    /// <see cref="WithBTDBCatchUp{TBuilder}"/> or <see cref="BTDBQueryAttribute.CatchUp"/>.</item>
     /// </list>
     /// </summary>
     public static WebApplication UseBTDBNode(this WebApplication app, params ReadOnlySpan<string> peerOnlyPrefixes)
@@ -546,7 +571,24 @@ public static class BTDBNodeHosting
             return;
         }
         using (scope)
-            await next(http);
+            if (await CatchUpIfMarkedAsync(http, node))
+                await next(http);
+    }
+
+    // False when the request was aborted while catching up: its handler must not run.
+    static async ValueTask<bool> CatchUpIfMarkedAsync(HttpContext http, BTDBNode node)
+    {
+        if (CatchUpTimeout(http) is not { } timeout || !http.Items.TryAdd(CaughtUpKey, null)) return true;
+        return await node.CatchUpBeforeRequestAsync(http.Request.Path.Value, timeout, http.RequestAborted);
+    }
+
+    static TimeSpan? CatchUpTimeout(HttpContext http)
+    {
+        var metadata = http.GetEndpoint()?.Metadata;
+        if (metadata?.GetMetadata<BTDBCatchUpMetadata>() is { } marked) return marked.Timeout;
+        return metadata?.GetMetadata<BTDBQueryAttribute>() is { CatchUp: true } attribute
+            ? TimeSpan.FromSeconds(attribute.CatchUpTimeoutSeconds)
+            : null;
     }
 
     /// <summary>Registers a startup initializer that runs after event replay and replication readiness, before
@@ -677,6 +719,40 @@ public static class BTDBNodeHosting
         });
     }
 
+    /// <summary>
+    /// Opens a BTDB query scope for the endpoint's handler, as <see cref="WithBTDBQuery{TBuilder}"/> does, and first
+    /// catches up (<see cref="BTDBNode.CatchUpAsync"/>): the handler sees every write that returned on any node before
+    /// the request, such as a push that the load balancer sent to another node. The catch-up waits at most
+    /// <paramref name="timeout"/> (<see cref="DefaultCatchUpTimeout"/>, 20 s, when null). When it fails or takes
+    /// longer, the handler still runs and reads this node's data, which may miss recent events, and the node logs a
+    /// warning and counts it in <c>btdb.node.catch_up.failures</c>. A request aborted meanwhile ends without running
+    /// the handler. An application that prefers an error to a possibly stale read calls <c>Ambient.CatchUpAsync</c>
+    /// itself.
+    /// </summary>
+    public static TBuilder WithBTDBCatchUp<TBuilder>(this TBuilder builder, TimeSpan? timeout = null)
+        where TBuilder : IEndpointConventionBuilder
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        var limit = timeout ?? DefaultCatchUpTimeout;
+        if (limit <= TimeSpan.Zero && limit != System.Threading.Timeout.InfiniteTimeSpan)
+            throw new ArgumentOutOfRangeException(nameof(timeout));
+        builder.WithMetadata(new BTDBQueryMetadata(), new BTDBCatchUpMetadata(limit));
+        return builder.AddEndpointFilter(async (context, next) =>
+        {
+            var http = context.HttpContext;
+            var node = http.RequestServices.GetRequiredService<BTDBNode>();
+            if (Ambient.IsActive)
+                return await CatchUpIfMarkedAsync(http, node) ? await next(context) : Results.Empty;
+            if (!node.TryStartQuery(out var scope))
+            {
+                WriteNotReady(http);
+                return Results.Empty;
+            }
+            using (scope)
+                return await CatchUpIfMarkedAsync(http, node) ? await next(context) : Results.Empty;
+        });
+    }
+
     /// <summary>Maps common BTDB event-publishing exceptions on Minimal API endpoints or route groups to HTTP status
     /// codes: <see cref="ArgumentException"/> to <c>400 Bad Request</c>, <see cref="EventTooLargeException"/> to
     /// <c>413 Payload Too Large</c>, and detached <see cref="TimeoutException"/> (wrapping
@@ -723,7 +799,8 @@ public static class BTDBNodeHosting
     {
         var endpoint = http.GetEndpoint();
         return endpoint?.Metadata.GetMetadata<BTDBQueryMetadata>() != null ||
-               endpoint?.Metadata.GetMetadata<BTDBQueryAttribute>() != null;
+               endpoint?.Metadata.GetMetadata<BTDBQueryAttribute>() != null ||
+               endpoint?.Metadata.GetMetadata<BTDBCatchUpMetadata>() != null;
     }
 
     static bool MatchesAny(PathString path, PathString[] prefixes)

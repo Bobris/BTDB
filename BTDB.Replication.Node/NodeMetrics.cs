@@ -1,4 +1,5 @@
 using System.Diagnostics.Metrics;
+using BTDB.Replication.EventSourcing;
 
 namespace BTDB.Replication.Node;
 
@@ -6,6 +7,9 @@ namespace BTDB.Replication.Node;
 internal sealed class NodeMetrics : IDisposable
 {
     readonly Meter _meter;
+    readonly Histogram<double> _catchUpDuration;
+    readonly Histogram<long> _catchUpLag;
+    readonly Counter<long> _catchUpFailures;
     internal string InstanceId { get; } = Guid.NewGuid().ToString("N");
 
     public NodeMetrics(IMeterFactory factory, BTDBNode node, ReplicationStatus status)
@@ -56,7 +60,25 @@ internal sealed class NodeMetrics : IDisposable
         _meter.CreateObservableCounter("btdb.node.replication.failed_steps",
             () => status.FailedSteps,
             description: "Replication steps that failed with I/O or request timeout.");
+        _catchUpDuration = _meter.CreateHistogram<double>("btdb.node.catch_up.duration", "s",
+            "Catch-ups that succeeded, from the call until this node applied every event the data topic had accepted.");
+        _catchUpLag = _meter.CreateHistogram<long>("btdb.node.catch_up.lag", "{event}",
+            "Events this node had not applied yet when a catch-up learned what the data topic had accepted.");
+        _catchUpFailures = _meter.CreateCounter<long>("btdb.node.catch_up.failures", "{catch_up}",
+            "Catch-ups that failed (reason error) or that the HTTP helper stopped waiting for (reason timeout), so " +
+            "the request read possibly stale data; cancellation excluded.");
     }
+
+    /// <summary>Records a catch-up the publisher reported; a timeout of the HTTP helper reaches it as a
+    /// cancellation, which <see cref="CatchUpTimedOut"/> counts instead.</summary>
+    internal void RecordCatchUp(EventCatchUpReport report)
+    {
+        if (report.EventId != null) _catchUpLag.Record((long)Math.Min(report.Lag, long.MaxValue));
+        if (report.Error == null) _catchUpDuration.Record(report.Duration.TotalSeconds);
+        else if (!report.Cancelled) _catchUpFailures.Add(1, new KeyValuePair<string, object?>("reason", "error"));
+    }
+
+    internal void CatchUpTimedOut() => _catchUpFailures.Add(1, new KeyValuePair<string, object?>("reason", "timeout"));
 
     public void Dispose() => _meter.Dispose();
 }

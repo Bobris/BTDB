@@ -69,7 +69,11 @@ node serves them. On the topic's owner it costs a check that it still owns the t
 storage read on an idle topic. On another node it costs one request to the owner. Concurrent calls on a node share
 both. When the owner does not answer within `EventLogOptions.OwnerTimeout`, the topic's end is read from storage. The
 call fails when the publisher stopped, at once when this node stopped consuming (see detachment below), and with
-`ObjectDisposedException` after disposal. Disposal also ends a call still waiting for the topic's end.
+`ObjectDisposedException` after disposal. Disposal also ends a call still waiting for the topic's end. With
+`EventPublisherOptions.SoleWriter`, for a publisher that is its data topic's only writer (a single node sets it), the
+call asks the topic nothing: it waits for startup replay and returns `LastAppliedEventId`, because every publication
+returns only after it was consumed here. `EventPublisherOptions.OnCatchUp` reports how each call ended (duration,
+the event ID and how far behind the node was, the error, cancellation) for metrics.
 
 `PublishAsync(PureEvent)` and `PublishAndWaitAsync(EventWithResult<TResult>)` are deliberately non-async entry points:
 validation and its exceptions occur synchronously before they return. Returning a non-null result from validation
