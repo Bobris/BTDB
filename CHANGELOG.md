@@ -2,6 +2,8 @@
 
 ## [unreleased]
 
+## 36.18.0
+
 ### Added
 
 - `BTDB.Replication.EventSourcing`: `CatchUpAsync` on `IEventPublisher`, `EventPublisher`, `BTDBNode` and `Ambient` waits until this node has made visible every event the data topic had accepted when the call started, refreshes the caller's query scope and returns that event ID. Call it before a read that must not miss a write made through another node: every publication that returned on any node before the call is then visible. It costs one shared request to the data topic's owner, or on the owner a shared ownership check. A node that stopped consuming fails at once, as `WaitForAppliedAsync` does. **Breaking:** a custom `IEventPublisher` implementation must add the method.
