@@ -751,6 +751,8 @@ await foreach (var record in events.ReadAsync(end, null, stopping))    // then f
   request rate proportionally, but an idle deposed owner and its subscribers notice a takeover up to that much later,
   and `OwnerTimeout` (must exceed it; default 3 s) must grow with it, which delays failover of followers and
   publishers. `MergeInterval` affects only how soon an active topic is merged and cleaned up.
-- **Benchmarks.** `DBBenchmark eventlog-e2e` measures publish-to-all-nodes latency, and `DBBenchmark eventlog-storage`
-  measures the storage primitives on Azure. `EventLogBench` measures latency and throughput of 1–4 nodes on
-  Kubernetes, including event-sourcing consumption ([results](../BTDB.Replication/Measurements.md#event-log-on-aks)).
+- **Benchmarks.** `DBBenchmark eventlog-e2e` measures publish-to-all-nodes latency, `DBBenchmark catchup` the cost
+  of `GetBoundsAsync` used as a read barrier ([results](../BTDB.Replication/Measurements.md#catching-up-before-a-read)),
+  and `DBBenchmark eventlog-storage` the storage primitives on Azure. `EventLogBench` measures latency and
+  throughput of 1–4 nodes on Kubernetes, including event-sourcing consumption
+  ([results](../BTDB.Replication/Measurements.md#event-log-on-aks)).

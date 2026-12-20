@@ -248,6 +248,86 @@ Run on 2026-09-29, Apple M2 Max, Release:
 This is the library and loopback floor. Storage latency adds to every commit: about 9–27 ms p50–p99 per bounded Put
 Blob on GZRS. Multi-VM and live Azure end-to-end runs on the target workload are still open.
 
+## Catching up before a read
+
+`DBBenchmark catchup` measures `CatchUpAsync` at the event log (`Doc/ReplicationCatchUpPlan.md`, section 12). Three
+nodes run in one process over loopback HTTP and share one storage, and every node follows the topic. A catch-up learns
+the topic's end with `GetBoundsAsync` and waits until its node's reader delivered it, as `EventPublisher.CatchUpAsync`
+waits for its consumer. Closed-loop callers (1, 16 or 256) catch up on the topic's owner or on another node for 5 s,
+while 256-byte records are published open-loop at 0–5,000 per second round-robin over the nodes. Rows with no callers
+are the publications' baseline. "Bounds per catch-up" counts the requests the owner received, and "Tail reads/s" the
+owner's ownership checks (Get Blob Properties). Run on 2026-12-21, Apple M2 Max, Release, no errors.
+
+With a fixed 5 ms delay on every storage request (`--storage-ms 5`, `Task.Delay`), which stands in for remote storage:
+
+| Rate/s | Where | Callers | Catch-ups/s | p50 ms | p99 ms | p99.9 ms | Bounds per catch-up | Tail reads/s | Receipt p50 ms | Receipt p99 ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | owner | 1 | 176 | 5.708 | 5.840 | 11.463 | – | 177 | – | – |
+| 0 | owner | 16 | 1,436 | 11.431 | 11.602 | 20.337 | – | 177 | – | – |
+| 0 | owner | 256 | 22,831 | 11.381 | 13.858 | 15.418 | – | 178 | – | – |
+| 0 | other | 1 | 167 | 5.996 | 7.347 | 11.746 | 1.000 | 168 | – | – |
+| 0 | other | 16 | 1,359 | 11.938 | 16.932 | 17.831 | 0.123 | 168 | – | – |
+| 0 | other | 256 | 23,242 | 11.888 | 14.666 | 17.503 | 0.007 | 168 | – | – |
+| 100 | none | 0 | – | – | – | – | – | 0 | 6.03 | 7.47 |
+| 100 | owner | 1 | 129 | 8.953 | 11.417 | 12.743 | – | 129 | 5.64 | 7.62 |
+| 100 | owner | 16 | 1,627 | 9.983 | 11.734 | 15.977 | – | 128 | 6.03 | 7.68 |
+| 100 | owner | 256 | 25,630 | 9.980 | 12.722 | 15.824 | – | 148 | 5.98 | 7.59 |
+| 100 | other | 1 | 126 | 5.429 | 15.567 | 17.490 | 1.000 | 124 | 4.92 | 6.88 |
+| 100 | other | 16 | 1,057 | 15.014 | 25.290 | 26.597 | 0.124 | 128 | 4.93 | 6.48 |
+| 100 | other | 256 | 21,935 | 10.115 | 24.669 | 26.347 | 0.007 | 162 | 4.85 | 7.19 |
+| 1,000 | none | 0 | – | – | – | – | – | 0 | 8.56 | 11.55 |
+| 1,000 | owner | 1 | 105 | 11.255 | 11.833 | 16.716 | – | 0 | 8.59 | 11.59 |
+| 1,000 | owner | 16 | 1,471 | 11.357 | 11.845 | 13.974 | – | 0 | 8.55 | 11.51 |
+| 1,000 | owner | 256 | 22,445 | 11.436 | 13.045 | 14.302 | – | 0 | 8.74 | 12.43 |
+| 1,000 | other | 1 | 82 | 12.589 | 13.552 | 14.034 | 1.000 | 0 | 9.33 | 12.76 |
+| 1,000 | other | 16 | 658 | 24.492 | 25.762 | 27.148 | 0.125 | 0 | 9.29 | 12.72 |
+| 1,000 | other | 256 | 10,765 | 24.422 | 26.197 | 26.674 | 0.008 | 0 | 9.30 | 12.69 |
+| 5,000 | none | 0 | – | – | – | – | – | 0 | 9.50 | 13.18 |
+| 5,000 | owner | 1 | 107 | 10.380 | 13.469 | 14.548 | – | 0 | 9.54 | 13.16 |
+| 5,000 | owner | 16 | 1,458 | 12.588 | 14.572 | 16.066 | – | 0 | 9.51 | 13.51 |
+| 5,000 | owner | 256 | 20,889 | 12.650 | 15.225 | 15.506 | – | 0 | 9.57 | 14.23 |
+| 5,000 | other | 1 | 80 | 12.624 | 14.555 | 20.970 | 1.000 | 0 | 9.55 | 13.37 |
+| 5,000 | other | 16 | 646 | 25.191 | 27.765 | 33.217 | 0.125 | 0 | 9.53 | 13.89 |
+| 5,000 | other | 256 | 10,377 | 25.142 | 27.341 | 27.440 | 0.008 | 0 | 9.52 | 13.03 |
+
+With in-memory storage and no delay (idle and busiest rows):
+
+| Rate/s | Where | Callers | Catch-ups/s | p50 ms | p99 ms | p99.9 ms | Bounds per catch-up | Tail reads/s | Receipt p50 ms | Receipt p99 ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | owner | 1 | 280,123 | 0.003 | 0.008 | 0.017 | – | 280,124 | – | – |
+| 0 | owner | 16 | 382,061 | 0.035 | 0.139 | 1.020 | – | 168,644 | – | – |
+| 0 | owner | 256 | 379,014 | 0.579 | 2.018 | 2.315 | – | 164,837 | – | – |
+| 0 | other | 1 | 17,093 | 0.056 | 0.097 | 0.769 | 1.000 | 17,094 | – | – |
+| 0 | other | 16 | 138,636 | 0.112 | 0.182 | 1.005 | 0.125 | 17,293 | – | – |
+| 0 | other | 256 | 1,251,468 | 0.200 | 0.317 | 1.141 | 0.007 | 8,294 | – | – |
+| 5,000 | none | 0 | – | – | – | – | – | 0 | 0.08 | 0.97 |
+| 5,000 | owner | 1 | 185,037 | 0.003 | 0.026 | 0.212 | – | 182,707 | 0.10 | 1.30 |
+| 5,000 | owner | 16 | 125,455 | 0.040 | 0.541 | 1.650 | – | 43,912 | 0.32 | 1.64 |
+| 5,000 | owner | 256 | 320,718 | 0.679 | 2.491 | 3.695 | – | 20,357 | 0.72 | 2.45 |
+| 5,000 | other | 1 | 3,747 | 0.127 | 0.564 | 1.958 | 1.000 | 2,221 | 0.31 | 1.53 |
+| 5,000 | other | 16 | 31,486 | 0.553 | 1.446 | 2.537 | 0.121 | 2,358 | 0.31 | 1.39 |
+| 5,000 | other | 256 | 460,225 | 0.570 | 1.622 | 2.887 | 0.007 | 1,801 | 0.31 | 1.72 |
+
+What they show:
+
+- **On the owner, an idle topic costs one read per catch-up, and concurrent catch-ups share it.** Reads stay at about
+  one per read latency (177 per second with 5 ms reads) for 1 or 256 callers, and a call that arrives during a check
+  waits for the next one, so the median doubles to two reads (11.4 ms). With no delay the reads are almost free and
+  sharing still halves them.
+- **A busy topic costs no read.** With 5 ms writes, from 1,000 records per second a write is almost always in flight
+  and proves the owner's ownership: tail reads drop to 0, and a catch-up on the owner takes about two commit times
+  (10–13 ms). With instant storage a write is rarely in flight when a call arrives, so the owner checks instead.
+- **Other nodes share one request per round.** 16 callers make one request per 8 catch-ups and 256 one per about 140;
+  1 caller makes one each. Because a call made during a request waits for the next one, closed-loop callers on a busy
+  topic wait for two requests (24–25 ms against 12.6 ms for a single caller). This is the price of never answering
+  from before the call.
+- **Catch-ups barely slow publications.** With 5 ms storage, 256 callers moved the receipt median by at most 0.8 ms.
+  Without the delay, hundreds of thousands of catch-ups per second load the CPU and raise the receipt p99 from 0.2 to
+  about 2 ms.
+
+On Azure the tail read is a Get Blob Properties request, whose GZRS latency is not measured yet; the AKS run of the
+plan's section 12 is still open.
+
 ## Event log on AKS
 
 `EventLogBench` (see its [README](../EventLogBench/README.md)) ran on 2026-10-10 in Sweden Central: AKS 1.35 with five
@@ -403,3 +483,5 @@ once the queue fills the next batch. All runs, 65 million records, completed wit
 - Multi-database contention and comparison while follower execution lags. (Planned handoff took about 1.2 s across
   processes on live Azure with a 1 s confirmation duration; see the subprocess tests.)
 - Storage account throttling limits (not reached by eight databases on one VM).
+- Catch-ups against GZRS storage and a real network (section "Catching up before a read" uses loopback and a fixed
+  storage delay).

@@ -1,8 +1,9 @@
 # Catching up before a read — implementation plan
 
 Status: planned on 2026-12-20. Decided on 2026-12-20, "Without lease first": phase 1 ships without the owner read
-lease. C1 (EventLog), C2 (event sourcing) and C3 (node and HTTP helper) are implemented; C4 (benchmarks) is next.
-Section 10 records the decisions.
+lease. C1 (EventLog), C2 (event sourcing) and C3 (node and HTTP helper) are implemented, and C4's local benchmark
+ran (`BTDB.Replication/Measurements.md`, "Catching up before a read"); its AKS run is open. Section 10 records the
+decisions.
 
 A node of a `BTDB.Replication.Node` cluster serves reads from its own database. `PublishAndWaitAsync` returns once the
 node that published has consumed the event, so a read that reaches another node a moment later can miss it: a CI
@@ -429,11 +430,16 @@ write), and the helper on a detached node (it takes the same path as any failure
 
 ## 12. Benchmark
 
-- `DBBenchmark catchup`, beside `eventlog-e2e`: three nodes in one process over loopback HTTP, in-memory storage or an
-  Azure account. Catch-ups on the owner and on another node, alone and with 16 and 256 concurrent callers per node,
-  on an idle topic and under 100, 1,000 and 5,000 published events per second. Reports p50/p99/p99.9 latency, `bounds`
-  requests per catch-up, the owner's storage reads per second, and the publication latency with and without
-  catch-ups.
+- `DBBenchmark catchup` (done on 2026-12-21, results in `Measurements.md`), beside `eventlog-e2e`: three nodes in one
+  process over loopback HTTP, in-memory storage (optionally with a fixed delay per request) or an Azure account. It
+  measures at the event log: `GetBoundsAsync` and the wait for the node's reader, without a database. Catch-ups on
+  the owner and on another node, alone and with 16 and 256 concurrent callers per node, on an idle topic and under
+  100, 1,000 and 5,000 published events per second. Reports p50/p99/p99.9 latency, `bounds` requests per catch-up,
+  the owner's storage reads per second, and the publication latency with and without catch-ups. Locally, with 5 ms
+  storage requests: one read per catch-up on an idle owner (5.7 ms, 11.4 ms when calls overlap), no read under load
+  (10–13 ms on the owner), one request per 8 or 140 catch-ups on another node with 16 or 256 callers, and under 1 ms
+  more on publications. Closed-loop callers on another node wait for two requests on a busy topic (24–25 ms), as 4.6
+  expects.
 - An `EventLogBench` scenario on AKS (GZRS, zones 1–3) with the same matrix on real storage and network, where Get
   Blob Properties latency and the cost of waiting for the next write are measured. Results go to
   `BTDB.Replication/Measurements.md`; they decide section 10.1.
@@ -445,7 +451,7 @@ write), and the helper on a detached node (it takes the same path as any failure
 | C1 | Done: EventLog shared tail checks, shared `bounds` requests with bounded attempts, `First` per cache generation; the EventLog tests and shared checks in `Bounds.lean`. |
 | C2 | Done: `CatchUpAsync` on `IEventPublisher`, `EventPublisher` and `Ambient`, and `BTDBNode`'s `Ready` wait; its tests. |
 | C3 | Done: the single-node shortcut (`SoleWriter`), `.WithBTDBCatchUp()`, `[BTDBQuery(CatchUp = true)]`, metrics (`OnCatchUp`); the cluster and HTTP tests. |
-| C4 | Both benchmarks and their results. |
+| C4 | Local benchmark done (`DBBenchmark catchup`); the `EventLogBench` scenario and its AKS run are open. |
 | C5 | Only if decided: the owner read lease, with a deterministic test of a frozen owner and the takeover wait. |
 
 When implementing, update `Doc/ReplicationNode.md` (serving requests), `Doc/ReplicationEventSourcing.md` (waiting for

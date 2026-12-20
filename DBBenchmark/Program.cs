@@ -104,6 +104,12 @@ class Program
             return;
         }
 
+        if (args.Length > 0 && string.Equals(args[0], "catchup", StringComparison.OrdinalIgnoreCase))
+        {
+            EventLog.CatchUpBenchmark.RunAsync(args[1..]).GetAwaiter().GetResult();
+            return;
+        }
+
         if (args.Length > 0 && string.Equals(args[0], "replication", StringComparison.OrdinalIgnoreCase))
         {
             Replication.ReplicationMeasurements.RunAsync(args[1..]).GetAwaiter().GetResult();
