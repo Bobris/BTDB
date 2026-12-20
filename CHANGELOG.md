@@ -2,6 +2,14 @@
 
 ## [unreleased]
 
+### Changed
+
+- `BTDB.Replication` event log: concurrent `GetBoundsAsync` calls share their work, so a burst of them costs about one request to the topic's owner and one storage read instead of one each. On the owner, calls share tail checks: one runs at a time and answers every call that started before it, and under publication load the owner's writes answer them without any read. On other nodes, calls share requests to the owner: one is in flight per topic, and a call made meanwhile waits for the next one, so no answer is older than its call. Concurrent answers after a merge pass also share one listing of the first offset.
+
+### Fixed
+
+- `BTDB.Replication` event log: `GetBoundsAsync` no longer waits forever for an owner that accepted the request and never answers. Every attempt to get the owner's answer ends after `EventLogOptions.OwnerTimeout`, and the call then reads the topic's end from storage. A storage read for a tail check or the first offset that takes longer is abandoned too.
+
 ## 36.17.1
 
 ### Fixed

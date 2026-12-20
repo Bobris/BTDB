@@ -11,11 +11,12 @@ namespace BTDB.Replication.Test.EventLog;
 internal sealed class PeerUnavailableException(string endpoint) : Exception($"Peer {endpoint} is unreachable.");
 
 /// <summary>Routes peer calls to in-process handlers. A partitioned endpoint is unreachable in both directions, and its
-/// open subscriptions fail.</summary>
+/// open subscriptions fail; a cut separates two endpoints only from each other.</summary>
 internal sealed class InProcessEventLogTransport
 {
     readonly ConcurrentDictionary<string, IEventLogPeerHandler> _handlers = new();
     readonly ConcurrentDictionary<string, bool> _partitioned = new();
+    readonly ConcurrentDictionary<(string, string), bool> _cuts = new();
 
     public void Register(string endpoint, IEventLogPeerHandler handler) => _handlers[endpoint] = handler;
     /// <summary>The endpoint accepts no new call, as a server that stops; its open ones and its own calls go on.</summary>
@@ -23,17 +24,23 @@ internal sealed class InProcessEventLogTransport
     public void Partition(string endpoint) => _partitioned[endpoint] = true;
     public void Heal(string endpoint) => _partitioned.TryRemove(endpoint, out _);
 
+    public void Cut(string first, string second)
+    {
+        _cuts[(first, second)] = true;
+        _cuts[(second, first)] = true;
+    }
+
     public IEventLogPeerTransport From(string caller) => new Client(this, caller);
 
     IEventLogPeerHandler Route(string caller, string endpoint)
     {
-        if (_partitioned.ContainsKey(caller) || _partitioned.ContainsKey(endpoint) ||
-            !_handlers.TryGetValue(endpoint, out var handler)) throw new PeerUnavailableException(endpoint);
+        if (!Reachable(caller, endpoint) || !_handlers.TryGetValue(endpoint, out var handler))
+            throw new PeerUnavailableException(endpoint);
         return handler;
     }
 
     bool Reachable(string caller, string endpoint) =>
-        !_partitioned.ContainsKey(caller) && !_partitioned.ContainsKey(endpoint);
+        !_partitioned.ContainsKey(caller) && !_partitioned.ContainsKey(endpoint) && !_cuts.ContainsKey((caller, endpoint));
 
     sealed class Client(InProcessEventLogTransport transport, string caller) : IEventLogPeerTransport
     {

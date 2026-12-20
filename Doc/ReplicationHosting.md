@@ -705,6 +705,10 @@ await foreach (var record in events.ReadAsync(end, null, stopping))    // then f
   exists once.
 - **Offsets and replay.** Offsets start at 0 and are contiguous per topic; the application maps them to its event
   IDs. The application persists its applied offset with its own transaction, as with Kafka.
+- **Bounds.** `GetBoundsAsync` on any node covers every receipt completed before the call, so it can serve as a read
+  barrier. Concurrent calls share the work: on the owner a write or one tail check (a properties read) answers them
+  all, and other nodes send one request to the owner at a time, which a call made meanwhile waits for. A call gives
+  the owner's answer `OwnerTimeout` and then reads the topic's end from storage.
 - **Storage.** Splits are at most `SplitCap` (256 KiB) and are sealed once less than `SealFreeSpace` remains. A record
   larger than a split gets its own sealed split, up to `MaxRecordSize` (default 51 MiB, admitting 50 MiB payloads).
   Use the same `MaxRecordSize` on all nodes: a publication round sent to a remote owner carries at most that many

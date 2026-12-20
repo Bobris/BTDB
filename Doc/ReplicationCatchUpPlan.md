@@ -1,7 +1,7 @@
 # Catching up before a read — implementation plan
 
-Status: planned on 2026-12-20, nothing implemented. Section 10 lists what needs a decision; the main one is whether
-the data topic's owner may answer from memory under a lease (section 6).
+Status: planned on 2026-12-20; phase 1 chosen (no owner read lease for now). C1 (EventLog) is implemented; C2–C4
+are next. Section 10 records the decisions.
 
 A node of a `BTDB.Replication.Node` cluster serves reads from its own database. `PublishAndWaitAsync` returns once the
 node that published has consumed the event, so a read that reaches another node a moment later can miss it: a CI
@@ -136,17 +136,21 @@ upgrade works with mixed versions, because an older owner answers `bounds` corre
   and one that arrives while a check is in flight waits for the next check, which starts when that one ends. The
   heartbeat validation uses the same checks. An idle topic then costs at most one tail check in flight, however many
   callers and followers ask.
-- **A bound.** A caller waits for a proof at most `OwnerTimeout` (3 s) and then fails with `IOException`; a tail check
-  that takes that long is abandoned so the next one can start. Today a validation waits as long as a write in flight
-  retries, which with storage down is until storage answers.
+- **A bound.** A tail check that takes longer than `OwnerTimeout` (3 s) is cancelled and proves nothing, so the next
+  one can start: a stuck storage read must not hold every later validation. Callers are bounded where they wait: a
+  local `GetBoundsAsync` gives the owner's answer `OwnerTimeout`, like the attempts of 4.3, and then reads the storage
+  tail, which is correct on any node. Before, a validation waited as long as a write in flight retried, which with
+  storage down is until storage answers.
 
 `First` is computed once per cache generation: concurrent callers join a listing that started in the current
 generation (only the owner's own merge and retention passes move `First`, and they bump the generation).
 
 Local callers on the owner call this directly, without the follower-side request of 4.3.
 
-`Bounds.lean` gets one more theorem: a check shared by every call that started before its dispatch answers each of
-them at least the canonical next offset at its start (the canonical next offset never decreases).
+`Bounds.lean` models shared checks: numbered with writes, dispatched while no write is in flight and read later, a
+check that finds the lane's version current is the lane's latest successful proof. `fixed_bounds_fresh` covers
+them: such a check answers every call that started before its dispatch at least the canonical next offset at its
+start, because the lane then holds the canonical next offset, which never decreases.
 
 ### 4.3 On other nodes: one shared request
 
@@ -159,7 +163,7 @@ them at least the canonical next offset at its start (the canonical next offset 
   storage tail.
 - **Each attempt is bounded.** It ends when the topic gives that owner up (the token that already ends submissions in
   flight to it) or after `OwnerTimeout` (3 s). A timed-out attempt is a peer failure, so the request falls back to
-  storage and the next request can start.
+  storage and the next request can start. A local attempt on the owner is bounded the same way.
 - **Requests run detached from callers**: without their `ExecutionContext` (no ambient query scope leaks into them) and
   without their cancellation; EventLog disposal ends them. A caller that cancels stops waiting; the request goes on
   for the others.
@@ -218,8 +222,8 @@ per second if a read takes 5–10 ms); ordinary git traffic is far below that.
 | The owner stops cleanly | It ends its peers' subscriptions with `NotOwner` naming itself, and they take the topic over at once. A request in flight is answered by the leaving owner while its lane validates, otherwise gets `NotOwner` and is retried. |
 | The owner crashed or hangs | The attempt fails or times out after `OwnerTimeout`; the request reads the tail from storage, which covers every completed receipt. Catch-ups keep working during the takeover. Their local wait can last until the node's reader notices the owner is gone (`OwnerTimeout`) and reads the missing records from storage. |
 | Replication leader change, lease expiry, the write pause of a failover | Irrelevant: a catch-up involves neither the replication leader nor any write. Only when the same node also owned the data topic does the row above apply. |
-| Storage unreachable | The owner can prove nothing: its tail check fails, and a write in flight retries until storage answers. The call fails with `IOException` within `OwnerTimeout` on the owner, and on another node once the storage fallback fails too. Catch-ups need storage, as publications do. |
-| Detached node (older build during a rolling upgrade) | Fails at once with the `TimeoutException` wrapping `EventConsumptionStoppedException` that `WaitForAppliedAsync` throws, checked before the request. `UseBTDBNode` already answers 503 to such a node's requests. |
+| Storage unreachable | The owner can prove nothing: its tail check fails, and a write in flight retries until storage answers. After `OwnerTimeout` the call reads the storage tail itself, which fails too, so the call fails with the storage error. Catch-ups need storage, as publications do. |
+| Detached node (older build during a rolling upgrade) | Fails at once with the `TimeoutException` wrapping `EventConsumptionStoppedException` that `WaitForAppliedAsync` throws, checked before the request. The HTTP helper then serves the node's data and logs a warning (section 7). |
 | Node not ready (restoring, replaying, running initializers) | HTTP requests already get 503 from `UseBTDBNode`. The method awaits `Ready` first, like `WaitForAppliedAsync`; inside an `IBTDBNodeInitializer` it runs at once. While activating as leader the publisher runs, and so do catch-ups. |
 | Waiting for a poison-event decision | The local wait lasts as long as consumption is held; the caller's cancellation bounds it. |
 | Host stopping, node stopped | Works until the publisher stops (the EventLog keeps serving local callers until disposal). Afterwards the call fails like `WaitForAppliedAsync`; a disposed EventLog fails shared requests with `ObjectDisposedException`. |
@@ -298,10 +302,12 @@ costs no request at all (a session token, as in section 9). `CatchUpAsync` is fo
   with `HttpContext.RequestAborted` before the handler runs.
 - `[BTDBQuery(CatchUp = true)]` for MVC controllers and actions, Razor Pages and gRPC services, handled by the
   `UseBTDBNode` middleware.
-- A catch-up that fails because the node is detached or stopping, or because neither the owner nor storage answered
-  (`IOException`), answers `503` with `Cache-Control: no-store` and `Retry-After: 1`, like the readiness gate, so a
-  proxy retries another node. An aborted request writes nothing.
-- An application that prefers a stale read to a 503 calls `CatchUpAsync` itself and decides on failure.
+- The helper waits for the catch-up at most 20 seconds by default (an argument of `.WithBTDBCatchUp(...)` and a
+  property of `[BTDBQuery]`). When the catch-up fails (the node is detached or stopping, or neither the owner nor
+  storage answered) or takes longer, the handler still runs and reads what the node has, and the node logs a warning
+  naming the request path, the reason and how long it waited. Such a read may miss recent events; the request is not
+  failed. An aborted request ends without running the handler.
+- An application that prefers an error to a possibly stale read calls `CatchUpAsync` itself and decides on failure.
 
 ### Metrics
 
@@ -311,7 +317,7 @@ On the `BTDB.Replication.Node` meter, with the node's usual tags:
 | --- | --- |
 | `btdb.node.catch_up.duration` (histogram, s) | Whole catch-ups, including the local wait. |
 | `btdb.node.catch_up.lag` (histogram, events) | `T` minus `LastAppliedEventId` when `T` arrived: how far behind the node was. |
-| `btdb.node.catch_up.failures` (counter) | Catch-ups that threw, cancellation excluded. |
+| `btdb.node.catch_up.failures` (counter) | Catch-ups that threw or that the helper stopped waiting for, so the request read possibly stale data; cancellation excluded. Tag `reason`: `timeout` or `error`. |
 
 How many `bounds` requests and tail checks were shared is visible in the tests through the transport and storage
 request counters; an EventLog meter is out of scope.
@@ -347,13 +353,14 @@ request counters; an EventLog meter is out of scope.
 
 ## 10. Decisions
 
-1. **The owner read lease** (section 6): phase 1 only, with phase 2 after measurement (recommended), or both now
-   because the answering node must spend nothing. Phase 2 costs failover time and adds a clock assumption to reads.
+1. **The owner read lease** (section 6): decided on 2026-12-20: phase 1 only; phase 2 only if the measurement of
+   section 12 shows the catch-up in request latency.
 2. **The name and place**: `CatchUpAsync` on `IEventPublisher` (alternatives: `WaitForLatestAsync`, `SyncAsync`),
-   accepting that custom `IEventPublisher` implementations must add it.
-3. **For the application**: whether a request whose catch-up fails answers 503 or reads what the node has. BTDB throws
-   and the helper answers 503. Note that the position comes from the data topic's owner, which is often not the
-   replication leader, and that in phase 1 it costs that node one storage read when the topic is idle.
+   accepting that custom `IEventPublisher` implementations must add it. Open until C2.
+3. **When a catch-up fails**: decided on 2026-12-20: `CatchUpAsync` throws; the HTTP helper waits at most 20 seconds
+   by default, then serves what the node has and logs a warning (section 7). The position comes from the data topic's
+   owner, which is often not the replication leader, and in phase 1 it costs that node one storage read when the topic
+   is idle.
 
 ## 11. Tests
 
@@ -363,11 +370,12 @@ EventLog (`BTDB.Replication.Test/EventLog`, in-process cluster with the test tra
   and each answer covers every receipt completed before its call.
 - `BoundsArrivingDuringARequestJoinTheNextOne`: hold the owner's answer, complete a publication, call again: the new
   call's answer includes it, not the held one's.
-- `ConcurrentValidationsOnAnIdleOwnerShareOneTailCheck` and `ValidationsOnABusyOwnerReadNothing`.
+- `ConcurrentValidationsOnAnIdleOwnerShareOneTailCheck`, `ValidationsOnABusyOwnerReadNothing` and
+  `AStuckTailCheckIsAbandonedAfterTheOwnerTimeout` (owner lane), and `ConcurrentBoundsAfterAMergePassShareOneListing`.
 - `ABoundsRequestToAHungOwnerEndsAndFallsBackToStorage`: the owner accepts and never answers; the request ends after
   `OwnerTimeout`, the callers get the storage tail, and later calls are not blocked.
 - `ADeposedOwnerReachableByTheCallerNeverAnswersFromMemory`: the transport partitions A from B only; B takes over and
-  commits; C, still following A, gets an answer covering B's commit. Needs a one-way partition in
+  commits; C, still following A, gets an answer covering B's commit. Uses a cut between two endpoints in
   `InProcessEventLogTransport`.
 - `CancellingOneCallerLeavesTheSharedRequestToTheOthers`.
 - The chaos and random-fault tests check, for every `GetBoundsAsync`, that the answer covers every receipt completed
@@ -390,8 +398,9 @@ Node (`BTDB.Replication.Node.Test`, shared directory and the Azurite fixture):
   they started.
 - `CatchUpDuringAReplicationLeaderChange`: a handoff to an upgraded node while catch-ups run; none waits for the new
   leader.
-- `CatchUpOnASingleNodeReadsNothing`, and the HTTP helper: 503 on a detached or stopped node, the handler's read sees a
-  write made on another node just before.
+- `CatchUpOnASingleNodeReadsNothing`, and the HTTP helper: the handler's read sees a write made on another node just
+  before; on a detached node, and when the catch-up exceeds a short limit (consumption held by a gated handler), the
+  handler still runs, reads the node's data and a warning is logged.
 
 ## 12. Benchmark
 
@@ -408,7 +417,7 @@ Node (`BTDB.Replication.Node.Test`, shared directory and the Azurite fixture):
 
 | ID | Scope |
 | --- | --- |
-| C1 | EventLog: shared tail checks, shared `bounds` requests with bounded attempts, `First` per cache generation; the EventLog tests and the Lean theorem. |
+| C1 | Done: EventLog shared tail checks, shared `bounds` requests with bounded attempts, `First` per cache generation; the EventLog tests and shared checks in `Bounds.lean`. |
 | C2 | Event sourcing: `IEventPublisher.CatchUpAsync` and `EventPublisher`; its tests. |
 | C3 | Node: `BTDBNode.CatchUpAsync`, `.WithBTDBCatchUp()`, `[BTDBQuery(CatchUp = true)]`, metrics; the cluster and HTTP tests. |
 | C4 | Both benchmarks and their results. |

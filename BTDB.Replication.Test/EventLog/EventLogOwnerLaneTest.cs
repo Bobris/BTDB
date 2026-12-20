@@ -477,6 +477,80 @@ public class EventLogOwnerLaneTest
         await AssertHistory(storage, 2);
     }
 
+    // No commit window: a manual scheduler would never end one.
+    static EventLogOptions Validating => Small(4096) with { AdaptiveCommitLingerMax = TimeSpan.Zero };
+
+    /// <summary>Calls made while a tail check runs wait for the next one, which they all share: before, every call read
+    /// the tail itself, so a burst of bounds requests from peers made one storage read each.</summary>
+    [Fact]
+    public async Task ConcurrentValidationsOnAnIdleOwnerShareOneTailCheck()
+    {
+        var storage = new FaultyEventLogStorage();
+        var a = await Lane(storage, A, Validating, new TestScheduler(manual: true));
+        await Submit(a, 1, 1, Bytes(0));
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var checking = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        storage.BeforeProperties = (_, _) =>
+        {
+            checking.TrySetResult();
+            return new(gate.Task);
+        };
+        var reads = storage.PropertiesReads;
+        var first = a.ValidateAsync(default).AsTask();
+        await checking.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var later = Enumerable.Range(0, 50).Select(_ => a.ValidateAsync(default).AsTask()).ToArray();
+        gate.SetResult();
+        Assert.Equal(1ul, await first.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.All(await Task.WhenAll(later).WaitAsync(TimeSpan.FromSeconds(10)), next => Assert.Equal(1ul, next));
+        Assert.Equal(2, storage.PropertiesReads - reads);
+    }
+
+    [Fact]
+    public async Task ValidationsOnABusyOwnerReadNothing()
+    {
+        var storage = new FaultyEventLogStorage();
+        var a = await Lane(storage, A, Validating, new TestScheduler(manual: true));
+        await Submit(a, 1, 1, Bytes(0));
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var writing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        storage.BeforeMutation = _ =>
+        {
+            writing.TrySetResult();
+            return new(gate.Task);
+        };
+        var inFlight = Submit(a, 1, 2, Bytes(1)).AsTask();
+        await writing.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var validations = Enumerable.Range(0, 20).Select(_ => a.ValidateAsync(default).AsTask()).ToArray();
+        var next = Submit(a, 1, 3, Bytes(2)).AsTask(); // queued behind the write in flight
+        gate.SetResult();
+        Assert.Equal([1ul, 2], await Task.WhenAll(inFlight, next).WaitAsync(TimeSpan.FromSeconds(10)));
+        // The write in flight was dispatched before the calls; the next one proves ownership for them.
+        Assert.All(await Task.WhenAll(validations).WaitAsync(TimeSpan.FromSeconds(10)), n => Assert.Equal(3ul, n));
+        Assert.Equal(0, storage.PropertiesReads);
+    }
+
+    /// <summary>One shared check serves every later call, so a storage read that never ends must not hold them all: it
+    /// is cancelled after the owner timeout and the next check starts.</summary>
+    [Fact]
+    public async Task AStuckTailCheckIsAbandonedAfterTheOwnerTimeout()
+    {
+        var storage = new FaultyEventLogStorage();
+        var scheduler = new TestScheduler(manual: true);
+        var a = await Lane(storage, A, Validating, scheduler);
+        await Submit(a, 1, 1, Bytes(0));
+        var stuck = true;
+        storage.BeforeProperties = (_, cancellation) =>
+            Volatile.Read(ref stuck) ? new(Task.Delay(System.Threading.Timeout.Infinite, cancellation)) : default;
+        var validation = a.ValidateAsync(default).AsTask();
+        await scheduler.WaitForScheduledAsync("event log tail check timeout");
+        Volatile.Write(ref stuck, false);
+        Assert.False(validation.IsCompleted);
+        scheduler.Advance(Validating.OwnerTimeout);
+        Assert.Equal(1ul, await validation.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(2, storage.PropertiesReads);
+        Assert.False(a.IsStopped);
+    }
+
     [Fact]
     public async Task StopDuringAFailingWriteStillFailsItsBatch()
     {

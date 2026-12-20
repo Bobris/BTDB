@@ -128,11 +128,17 @@ public class EventLogServiceTest
         Assert.Equal(offsets.OrderBy(o => o), offsets);
     }
 
-    /// <summary>Owner-side view of submissions: counts them and can lose a request or its response.</summary>
-    sealed class SubmitInterceptor(IEventLogPeerHandler inner) : IEventLogPeerHandler
+    /// <summary>Owner-side view of peer requests: counts submissions and bounds requests, can lose a submission or its
+    /// response, and can hold a bounds answer after the owner computed it.</summary>
+    sealed class PeerInterceptor(IEventLogPeerHandler inner) : IEventLogPeerHandler
     {
         int _submits;
+        int _boundsRequests;
         public int Submits => Volatile.Read(ref _submits);
+        public int BoundsRequests => Volatile.Read(ref _boundsRequests);
+        /// <summary>Awaited with the request's cancellation after the owner computed the answer of a bounds request
+        /// (numbered from 1), before it is returned.</summary>
+        public Func<int, CancellationToken, Task>? HoldBoundsAnswer;
         public Func<int, SubmitLoss>? Loss;
         public bool IgnoreCancellation;
         public readonly ConcurrentQueue<EventLogSubmitRequest> Requests = new();
@@ -150,8 +156,13 @@ public class EventLogServiceTest
             return response;
         }
 
-        public ValueTask<EventLogBoundsResponse> GetBoundsAsync(string topic, CancellationToken cancellation) =>
-            inner.GetBoundsAsync(topic, cancellation);
+        public async ValueTask<EventLogBoundsResponse> GetBoundsAsync(string topic, CancellationToken cancellation)
+        {
+            var index = Interlocked.Increment(ref _boundsRequests);
+            var response = await inner.GetBoundsAsync(topic, cancellation);
+            if (HoldBoundsAnswer is { } hold) await hold(index, cancellation);
+            return response;
+        }
 
         public IAsyncEnumerable<EventLogLiveMessage> SubscribeAsync(string topic, ulong from,
             CancellationToken cancellation) => inner.SubscribeAsync(topic, from, cancellation);
@@ -160,13 +171,13 @@ public class EventLogServiceTest
     /// <summary>Connecting neither succeeds nor fails before the caller gives up.</summary>
     public enum SubmitLoss { None, Request, Response, Connecting }
 
-    static (EventLogService Owner, EventLogService Follower, SubmitInterceptor Interceptor) StartPair(
+    static (EventLogService Owner, EventLogService Follower, PeerInterceptor Interceptor) StartPair(
         IEventLogStorage storage, EventLogOptions options)
     {
         var transport = new InProcessEventLogTransport();
         var scheduler = new SystemReplicationScheduler();
         var owner = new EventLogService(storage, transport.From("a"), "a", scheduler, options);
-        var interceptor = new SubmitInterceptor(owner);
+        var interceptor = new PeerInterceptor(owner);
         transport.Register("a", interceptor);
         var follower = new EventLogService(storage, transport.From("b"), "b", scheduler, options);
         transport.Register("b", follower);
@@ -350,7 +361,7 @@ public class EventLogServiceTest
         var scheduler = new SystemReplicationScheduler();
         await using var a = new EventLogService(storage, transport.From("a"), "a", scheduler, LeavingOptions);
         await using var b = new EventLogService(storage, transport.From("b"), "b", scheduler, LeavingOptions);
-        var submits = new SubmitInterceptor(a);
+        var submits = new PeerInterceptor(a);
         transport.Register("a", submits);
         transport.Register("b", b);
         await Publish(a, 0);
@@ -553,6 +564,161 @@ public class EventLogServiceTest
         }
         cluster.Transport.Partition("a");
         Assert.Equal(7ul, (await b.GetTopic(Topic).GetBoundsAsync()).Next); // storage fallback
+    }
+
+    /// <summary>Holds the owner's answer to the first bounds request until the returned gate opens.</summary>
+    static (TaskCompletionSource Held, TaskCompletionSource Gate) HoldFirstBoundsAnswer(PeerInterceptor interceptor)
+    {
+        var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        interceptor.HoldBoundsAnswer = (index, _) =>
+        {
+            if (index != 1) return Task.CompletedTask;
+            held.SetResult();
+            return gate.Task;
+        };
+        return (held, gate);
+    }
+
+    /// <summary>Before, every call on a node that does not own the topic made its own request to the owner.</summary>
+    [Fact]
+    public async Task ConcurrentBoundsOnAFollowerShareOneRequest()
+    {
+        var (a, b, interceptor) = StartPair(new InMemoryEventLogStorage(), LeavingOptions);
+        await using var _ = a;
+        await using var __ = b;
+        await Publish(a, 0);
+        var (held, gate) = HoldFirstBoundsAnswer(interceptor);
+        var topic = b.GetTopic(Topic);
+        var first = topic.GetBoundsAsync().AsTask();
+        await held.Task.WaitAsync(Timeout);
+        var later = Enumerable.Range(0, 200).Select(_ => topic.GetBoundsAsync().AsTask()).ToArray();
+        gate.SetResult();
+        Assert.Equal(new EventLogBounds(0, 1), await first.WaitAsync(Timeout));
+        Assert.All(await Task.WhenAll(later).WaitAsync(Timeout), bounds => Assert.Equal(new EventLogBounds(0, 1), bounds));
+        Assert.Equal(2, interceptor.BoundsRequests);
+    }
+
+    /// <summary>A call made while a request is in flight must not take its answer, which the owner may have computed
+    /// before the call started.</summary>
+    [Fact]
+    public async Task BoundsArrivingDuringARequestJoinTheNextOne()
+    {
+        var (a, b, interceptor) = StartPair(new InMemoryEventLogStorage(), LeavingOptions);
+        await using var _ = a;
+        await using var __ = b;
+        await Publish(a, 0);
+        var (held, gate) = HoldFirstBoundsAnswer(interceptor);
+        var topic = b.GetTopic(Topic);
+        var first = topic.GetBoundsAsync().AsTask();
+        await held.Task.WaitAsync(Timeout);
+        Assert.Equal(1ul, await Publish(a, 1));
+        var second = topic.GetBoundsAsync().AsTask();
+        gate.SetResult();
+        Assert.Equal(1ul, (await first.WaitAsync(Timeout)).Next);
+        Assert.Equal(2ul, (await second.WaitAsync(Timeout)).Next);
+        Assert.Equal(2, interceptor.BoundsRequests);
+    }
+
+    [Fact]
+    public async Task CancellingOneCallerLeavesTheSharedRequestToTheOthers()
+    {
+        var (a, b, interceptor) = StartPair(new InMemoryEventLogStorage(), LeavingOptions);
+        await using var _ = a;
+        await using var __ = b;
+        await Publish(a, 0);
+        var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool? cancelledAtRelease = null;
+        interceptor.HoldBoundsAnswer = async (index, cancellation) =>
+        {
+            if (index != 1) return;
+            held.SetResult();
+            await gate.Task;
+            cancelledAtRelease = cancellation.IsCancellationRequested;
+        };
+        var topic = b.GetTopic(Topic);
+        using var cancel = new CancellationTokenSource();
+        var cancelled = topic.GetBoundsAsync(cancel.Token).AsTask();
+        await held.Task.WaitAsync(Timeout);
+        var others = Enumerable.Range(0, 3).Select(_ => topic.GetBoundsAsync().AsTask()).ToArray();
+        await cancel.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled.WaitAsync(Timeout));
+        gate.SetResult();
+        Assert.All(await Task.WhenAll(others).WaitAsync(Timeout), bounds => Assert.Equal(new EventLogBounds(0, 1), bounds));
+        Assert.False(cancelledAtRelease);
+        Assert.Equal(2, interceptor.BoundsRequests);
+    }
+
+    /// <summary>An owner that accepts a bounds request and never answers held the caller until it gave up; with shared
+    /// requests it would hold every later call on the node.</summary>
+    [Fact]
+    public async Task ABoundsRequestToAHungOwnerEndsAndFallsBackToStorage()
+    {
+        var (a, b, interceptor) = StartPair(new InMemoryEventLogStorage(), EventLogCluster.FastOptions);
+        await using var _ = a;
+        await using var __ = b;
+        await Publish(a, 0);
+        interceptor.HoldBoundsAnswer = (_, cancellation) => Task.Delay(System.Threading.Timeout.Infinite, cancellation);
+        var topic = b.GetTopic(Topic);
+        var first = topic.GetBoundsAsync().AsTask();
+        await Until(() => interceptor.BoundsRequests == 1, Timeout, "the request to the owner");
+        var second = topic.GetBoundsAsync().AsTask();
+        Assert.Equal(new EventLogBounds(0, 1), await first.WaitAsync(AtOnce));
+        Assert.Equal(new EventLogBounds(0, 1), await second.WaitAsync(AtOnce));
+        Assert.Equal(new EventLogBounds(0, 1), await topic.GetBoundsAsync().AsTask().WaitAsync(AtOnce));
+    }
+
+    /// <summary>B takes the topic over from A while only they cannot reach each other. C still follows A, which must
+    /// prove its ownership before it answers: its memory misses what B committed.</summary>
+    [Fact]
+    public async Task ADeposedOwnerReachableByTheCallerNeverAnswersFromMemory()
+    {
+        await using var cluster = new EventLogCluster();
+        // A has no heartbeat in time to notice the takeover, and waits long for its peers.
+        var a = cluster.Start("a", EventLogCluster.FastOptions with
+        {
+            HeartbeatInterval = TimeSpan.FromSeconds(10), OwnerTimeout = TimeSpan.FromSeconds(30)
+        });
+        var b = cluster.Start("b");
+        var c = cluster.Start("c");
+        await Publish(a, 0);
+        Assert.Equal(1ul, (await c.GetTopic(Topic).GetBoundsAsync()).Next);
+        cluster.Transport.Cut("a", "b");
+        Assert.Equal(1ul, await Publish(b, 1));
+        Assert.True(b.IsOwner(Topic));
+        Assert.True(a.IsOwner(Topic)); // not noticed yet
+        Assert.Equal(2ul, (await c.GetTopic(Topic).GetBoundsAsync().AsTask().WaitAsync(Timeout)).Next);
+        Assert.False(a.IsOwner(Topic));
+    }
+
+    /// <summary>After a pass that may move the first offset, the next answers list storage again. Before, every
+    /// concurrent answer listed it itself.</summary>
+    [Fact]
+    public async Task ConcurrentBoundsAfterAMergePassShareOneListing()
+    {
+        var storage = new FaultyEventLogStorage();
+        await using var cluster = new EventLogCluster(storage);
+        var a = cluster.Start("a", LeavingOptions);
+        await Publish(a, 0);
+        Assert.NotNull(await ((EventLogTopic)a.GetTopic(Topic)).MergeNowAsync());
+        var lists = cluster.Nodes["a"].Storage.Lists;
+        var listing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        storage.BetweenListingPages = async () =>
+        {
+            listing.TrySetResult();
+            await gate.Task;
+        };
+        var handler = (IEventLogPeerHandler)a;
+        var first = handler.GetBoundsAsync(Topic, default).AsTask();
+        await listing.Task.WaitAsync(Timeout);
+        var later = Enumerable.Range(0, 50).Select(_ => handler.GetBoundsAsync(Topic, default).AsTask()).ToArray();
+        await Task.Delay(100); // they validate and wait for the listing
+        gate.SetResult();
+        Assert.Equal(new EventLogBounds(0, 1), (await first.WaitAsync(Timeout)).Bounds);
+        Assert.All(await Task.WhenAll(later).WaitAsync(Timeout), r => Assert.Equal(new EventLogBounds(0, 1), r.Bounds));
+        Assert.Equal(1, cluster.Nodes["a"].Storage.Lists - lists);
     }
 
     [Fact]

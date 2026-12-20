@@ -59,6 +59,17 @@ internal sealed class EventLogOwnerLane
         public readonly bool Committed = committed;
     }
 
+    /// <summary>A tail check in flight: numbered with the writes when dispatched, against the tail the lane held
+    /// then.</summary>
+    sealed class TailCheck(ulong dispatch, string version, ulong splitId, bool sealedTail)
+    {
+        public readonly ulong Dispatch = dispatch;
+        public readonly string Version = version;
+        public readonly ulong SplitId = splitId;
+        public readonly bool Sealed = sealedTail;
+        public readonly TaskCompletionSource Done = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
     const int RecentOffsets = 4096;
 
     readonly IEventLogStorage _storage;
@@ -84,10 +95,11 @@ internal sealed class EventLogOwnerLane
     bool _installed;
     bool _running;
     bool _installRequested;
-    // Conditional writes are numbered when dispatched; a successful one dispatched after a validation started proves
-    // ownership at that time.
-    ulong _writesDispatched;
-    ulong _lastWriteDispatch;
+    // Proofs of ownership, conditional writes and tail checks, are numbered when dispatched; a successful one
+    // dispatched after a validation started proves ownership at that time.
+    ulong _proofsDispatched;
+    ulong _lastProof;
+    TailCheck? _check;
     Exception? _stopReason;
 
     EventLogOwnerLane(IEventLogStorage storage, EventLogStorageReader reader, string topic, EventLogOptions options,
@@ -540,7 +552,7 @@ internal sealed class EventLogOwnerLane
             .ConfigureAwait(false);
         lock (_lock)
         {
-            _lastWriteDispatch = dispatch;
+            _lastProof = dispatch;
             _content = content;
             _version = version;
             _next = next;
@@ -591,7 +603,7 @@ internal sealed class EventLogOwnerLane
             throw new FencedException(false);
         lock (_lock)
         {
-            _lastWriteDispatch = dispatch;
+            _lastProof = dispatch;
             _splitId = id;
             _version = version;
             _content = content;
@@ -620,7 +632,7 @@ internal sealed class EventLogOwnerLane
     {
         var key = EventLogFormat.SplitKey(_topic, _splitId);
         ulong dispatch;
-        lock (_lock) dispatch = ++_writesDispatched;
+        lock (_lock) dispatch = ++_proofsDispatched;
         var ambiguous = false;
         while (true)
         {
@@ -629,7 +641,7 @@ internal sealed class EventLogOwnerLane
             {
                 lock (_lock)
                 {
-                    _lastWriteDispatch = dispatch;
+                    _lastProof = dispatch;
                     _version = result.Version!;
                     _installed = true;
                 }
@@ -644,7 +656,7 @@ internal sealed class EventLogOwnerLane
                     {
                         lock (_lock)
                         {
-                            _lastWriteDispatch = dispatch;
+                            _lastProof = dispatch;
                             _version = blob.Version;
                             _installed = true;
                         }
@@ -665,7 +677,7 @@ internal sealed class EventLogOwnerLane
     async Task<(string Version, ulong Dispatch)> WriteAsync(string key, string? expectedVersion, byte[] content)
     {
         ulong dispatch;
-        lock (_lock) dispatch = ++_writesDispatched;
+        lock (_lock) dispatch = ++_proofsDispatched;
         var ambiguous = false;
         while (true)
         {
@@ -713,10 +725,14 @@ internal sealed class EventLogOwnerLane
 
     /// <summary>
     /// Validate that this lane still owns the tail: a successful write dispatched after the call started, or a tail
-    /// check finding the tail version unchanged and no successor created by anybody else. A write dispatched earlier
-    /// proves nothing: it may have landed before another owner took over and committed. Returns the durable next
-    /// offset, covering every receipt completed before the call (Proofs/EventLogProofs/Bounds.lean); a fenced lane
-    /// stops and throws.
+    /// check dispatched after it that found the tail version unchanged and no successor created by anybody else. A
+    /// proof dispatched earlier proves nothing: a write may have landed before another owner took over and committed.
+    /// Returns the durable next offset, covering every receipt completed before the call
+    /// (Proofs/EventLogProofs/Bounds.lean); a fenced lane stops and throws.
+    /// <para>Concurrent calls share proofs. Under publication load every call waits for a write and reads nothing. On
+    /// an idle lane one tail check runs at a time: it answers every call that started before it was dispatched, and
+    /// calls that start while it runs share the next one. Without that, a burst of validations from peers asking for
+    /// bounds made one storage read each.</para>
     /// </summary>
     public async ValueTask<ulong> ValidateAsync(CancellationToken cancellation)
     {
@@ -724,58 +740,107 @@ internal sealed class EventLogOwnerLane
         lock (_lock)
         {
             ThrowIfStopped();
-            started = _writesDispatched;
+            started = _proofsDispatched;
         }
         while (true)
         {
-            TaskCompletionSource? waiter = null;
-            string version;
-            ulong splitId;
-            bool sealedTail;
+            Task wait;
+            TailCheck? check = null;
+            var start = false;
             lock (_lock)
             {
                 ThrowIfStopped();
-                if (_lastWriteDispatch > started) return _next;
+                if (_lastProof > started) return _next;
                 if (_running)
                 {
-                    waiter = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                    // A tail check cannot conclude while this lane's own write may change the version.
+                    var waiter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                     _commitWaiters.Add(waiter);
+                    wait = waiter.Task;
                 }
-                version = _version;
-                splitId = _splitId;
-                sealedTail = _sealed;
+                else
+                {
+                    if (_check == null)
+                    {
+                        _check = new(++_proofsDispatched, _version, _splitId, _sealed);
+                        start = true;
+                    }
+                    check = _check;
+                    wait = check.Done.Task;
+                }
             }
-            if (waiter != null)
+            if (start)
+                ThreadPool.UnsafeQueueUserWorkItem(static state => _ = state.Lane.CheckTailAsync(state.Check),
+                    (Lane: this, Check: check!), preferLocal: false);
+            try
             {
-                await waiter.Task.WaitAsync(cancellation).ConfigureAwait(false);
-                continue;
+                await wait.WaitAsync(cancellation).ConfigureAwait(false);
             }
-            bool fenced;
-            if (sealedTail)
+            catch (Exception) when (check != null && check.Dispatch <= started && !cancellation.IsCancellationRequested)
             {
-                // A sealed split never changes again, but cleanup marks and deletes it, which changes or removes its
-                // version. Only a successor that is not this session's header-only one shows a takeover; a helper's
-                // still carries this session, and the next commit appends to it (Proofs/EventLogProofs/Chain.lean).
-                var successor = await _storage.GetPropertiesAsync(EventLogFormat.SplitKey(_topic, splitId + 1), cancellation)
-                    .ConfigureAwait(false);
-                fenced = successor != null && (successor.Owner != Self || successor.Length != _headerLength);
+                // A check dispatched before this call failed; the next one is this call's proof.
             }
-            else
+        }
+    }
+
+    /// <summary>One shared tail check, run without any caller's execution context or cancellation. A check that takes
+    /// longer than <see cref="EventLogOptions.OwnerTimeout"/> is cancelled and, like one that this lane's own write
+    /// overtook, proves nothing, so waiting calls start the next one: a stuck storage request must not hold up every
+    /// later validation. A storage failure fails the calls whose proof it was, as their own check did before.</summary>
+    async Task CheckTailAsync(TailCheck check)
+    {
+        Exception? failure = null;
+        var fenced = false;
+        try
+        {
+            using var timeout = new CancellationTokenSource();
+            using (_scheduler.Schedule(_options.OwnerTimeout, () => ReplicationTimeouts.Cancel(timeout),
+                       "event log tail check timeout"))
             {
-                var properties = await _storage.GetPropertiesAsync(EventLogFormat.SplitKey(_topic, splitId), cancellation)
-                    .ConfigureAwait(false);
-                fenced = properties == null || properties.Version != version;
+                if (check.Sealed)
+                {
+                    // A sealed split never changes again, but cleanup marks and deletes it, which changes or removes
+                    // its version. Only a successor that is not this session's header-only one shows a takeover; a
+                    // helper's still carries this session, and the next commit appends to it
+                    // (Proofs/EventLogProofs/Chain.lean).
+                    var successorKey = EventLogFormat.SplitKey(_topic, check.SplitId + 1);
+                    var successor = await _storage.GetPropertiesAsync(successorKey, timeout.Token).ConfigureAwait(false);
+                    fenced = successor != null && (successor.Owner != Self || successor.Length != _headerLength);
+                }
+                else
+                {
+                    var properties = await _storage.GetPropertiesAsync(EventLogFormat.SplitKey(_topic, check.SplitId),
+                        timeout.Token).ConfigureAwait(false);
+                    fenced = properties == null || properties.Version != check.Version;
+                }
             }
             lock (_lock)
             {
-                ThrowIfStopped();
-                if (_lastWriteDispatch > started) return _next;
-                // This lane wrote meanwhile; check its new version.
-                if (_version != version || _splitId != splitId || _running) continue;
-                if (!fenced) return _next;
+                // Conclusive only while the lane still holds the tail it checked: a write of its own dispatched
+                // meanwhile is a later proof, or changed the version that the check compared.
+                if (_stopReason != null || _version != check.Version || _splitId != check.SplitId || _running)
+                    fenced = false;
+                else if (!fenced) _lastProof = Math.Max(_lastProof, check.Dispatch);
             }
-            Stop(new EventLogOwnerLostException($"Topic '{_topic}' was taken over."), null, null);
-            throw new EventLogOwnerLostException($"Topic '{_topic}' was taken over.");
+        }
+        catch (OperationCanceledException)
+        {
+            // Took longer than the owner timeout: inconclusive.
+        }
+        catch (Exception exception)
+        {
+            failure = exception;
+        }
+        try
+        {
+            if (fenced) Stop(new EventLogOwnerLostException($"Topic '{_topic}' was taken over."), null, null);
+        }
+        finally
+        {
+            lock (_lock)
+                if (_check == check) _check = null;
+            if (failure != null) check.Done.TrySetException(failure);
+            else check.Done.TrySetResult();
         }
     }
 

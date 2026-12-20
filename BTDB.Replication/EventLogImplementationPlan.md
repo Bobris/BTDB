@@ -308,6 +308,13 @@ A peer of a version without this rule takes the message for an ordinary redirect
 
 `GetBoundsAsync` on a follower asks the owner over HTTP. The owner answers only after a successful conditional write or tail check that started after the request arrived, which gives the freshness required in section 3. A write dispatched earlier does not count, even when its response arrives later: it may have landed before another owner took over and committed (`Proofs/EventLogProofs/Bounds.lean`). A follower falls back to reading the tail from Blob only when the owner is unreachable.
 
+Concurrent calls share this work, so a burst of bounds requests (a read barrier before every request, see `Doc/ReplicationCatchUpPlan.md`) costs about one request to the owner and one storage read:
+
+* On the owner, writes and tail checks are numbered when dispatched. Under publication load every call waits for a write dispatched after it started and reads nothing. On an idle topic one tail check runs at a time; it answers every call that started before its dispatch, and calls made while it runs share the next one. A check that takes longer than `OwnerTimeout` is cancelled and proves nothing, so a stuck storage request cannot hold every later validation (`AStuckTailCheckIsAbandonedAfterTheOwnerTimeout`). `Bounds.lean` covers shared checks.
+* On other nodes one bounds request per topic is in flight; a call made meanwhile waits for the next one, which serves every call made during the current one, so no answer predates its call (etcd batches ReadIndex rounds the same way). Requests run without the callers' execution context and cancellation.
+* Every attempt to get the owner's answer, local or remote, ends after `OwnerTimeout`, and one to a remote owner also when this node gives that owner up; the storage tail answers instead. Before, the HTTP transport had no timeout, so an owner that accepted a request and never answered held the caller until it gave up (`ABoundsRequestToAHungOwnerEndsAndFallsBackToStorage`).
+* The owner lists the first retained offset once per cache generation; concurrent answers join a listing in flight, which also ends after `OwnerTimeout`.
+
 Measure the heartbeat interval as part of takeover latency. A best-effort takeover notification from the new owner to the previous owner's endpoint may shorten it, but correctness must not depend on it.
 
 For bounded replay, capture durable end H once, replay [next, H) and then continue at H. Merged-object names and header indexes (section 6) and any local sparse indexes are derived from Blob frames and can be rebuilt from them. They accelerate exact record lookup and startup but cannot define canonical history. Physical Blob offsets never escape as record offsets.

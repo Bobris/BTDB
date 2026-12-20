@@ -166,6 +166,11 @@ internal sealed class EventLogTopic : IEventTopic, IAsyncDisposable
     DateTimeOffset? _mergeDeadline;
     ulong? _first; // the owner's first retained offset; only its own passes move it
     long _firstGeneration; // invalidations of _first, so a value listed before one is not kept
+    TaskCompletionSource<ulong>? _firstListing; // listing of the first offset in flight, shared within its generation
+    long _firstListingGeneration;
+    // The bounds request in flight to the owner, and the next one, which calls made meanwhile wait for.
+    TaskCompletionSource<EventLogBounds>? _boundsRequest;
+    TaskCompletionSource<EventLogBounds>? _nextBoundsRequest;
     readonly EventLogMerger _merger;
 
     public EventLogTopic(EventLogService service, string name)
@@ -822,18 +827,66 @@ internal sealed class EventLogTopic : IEventTopic, IAsyncDisposable
         }
     }
 
+    /// <summary>The first retained offset, cached per generation. Concurrent calls join a listing that started in the
+    /// current generation: only this owner's own passes move the first offset, and they start a new generation, so such
+    /// a listing is as good as the cached value. Without that, every call after a pass that marked or deleted objects
+    /// listed storage itself.</summary>
     async ValueTask<ulong> FirstAsync(EventLogOwnerLane lane, CancellationToken cancellation)
     {
+        TaskCompletionSource<ulong> listing;
         long generation;
+        var start = false;
         lock (_lock)
         {
             if (_lane == lane && _first is { } known) return known;
             generation = _firstGeneration;
+            if (_firstListing != null && _firstListingGeneration == generation) listing = _firstListing;
+            else
+            {
+                _firstListing = listing = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                _firstListingGeneration = generation;
+                start = true;
+            }
         }
-        var first = await _reader.FirstOffsetAsync(cancellation).ConfigureAwait(false);
-        lock (_lock)
-            if (_lane == lane && _firstGeneration == generation) _first = first;
-        return first;
+        if (start)
+            ThreadPool.UnsafeQueueUserWorkItem(
+                static state => _ = state.Topic.ListFirstAsync(state.Listing, state.Lane, state.Generation),
+                (Topic: this, Listing: listing, Lane: lane, Generation: generation), preferLocal: false);
+        return await listing.Task.WaitAsync(cancellation).ConfigureAwait(false);
+    }
+
+    /// <summary>A shared listing, run without any caller's execution context or cancellation. One that takes longer
+    /// than <see cref="EventLogOptions.OwnerTimeout"/> fails, so a stuck storage request does not hold up every later
+    /// call.</summary>
+    async Task ListFirstAsync(TaskCompletionSource<ulong> listing, EventLogOwnerLane lane, long generation)
+    {
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_service.Disposal);
+            using var timer = _service.Scheduler.Schedule(_options.OwnerTimeout,
+                () => ReplicationTimeouts.Cancel(timeout), "event log first offset timeout");
+            ulong first;
+            try
+            {
+                first = await _reader.FirstOffsetAsync(timeout.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!_service.Disposal.IsCancellationRequested)
+            {
+                throw new TimeoutException($"Listing topic '{Name}' took longer than the owner timeout.");
+            }
+            lock (_lock)
+            {
+                if (_lane == lane && _firstGeneration == generation) _first = first;
+                if (_firstListing == listing) _firstListing = null;
+            }
+            listing.TrySetResult(first);
+        }
+        catch (Exception exception)
+        {
+            lock (_lock)
+                if (_firstListing == listing) _firstListing = null;
+            listing.TrySetException(exception);
+        }
     }
 
     internal async IAsyncEnumerable<EventLogLiveMessage> ServeSubscribeAsync(ulong from, bool isPeer,
@@ -887,34 +940,111 @@ internal sealed class EventLogTopic : IEventTopic, IAsyncDisposable
 
     // ----- Reading -----
 
-    public async ValueTask<EventLogBounds> GetBoundsAsync(CancellationToken cancellation = default)
+    /// <summary>
+    /// On the owner the lane shares its proofs among concurrent calls (<see cref="EventLogOwnerLane.ValidateAsync"/>).
+    /// Other nodes share requests to the owner: one is in flight per topic, and a call made while it is waits for the
+    /// next one, which starts when it ends and serves every call made meanwhile, so no answer predates its call. A
+    /// caller that cancels stops waiting; the request goes on for the others. Without sharing, a burst of calls made
+    /// one peer request each, and on an idle owner one storage read each.
+    /// </summary>
+    public ValueTask<EventLogBounds> GetBoundsAsync(CancellationToken cancellation = default)
+    {
+        TaskCompletionSource<EventLogBounds>? request = null;
+        var start = false;
+        lock (_lock)
+        {
+            ObjectDisposedException.ThrowIf(_service.Disposal.IsCancellationRequested, this);
+            if (_lane is not { IsStopped: false })
+            {
+                if (_boundsRequest != null)
+                    request = _nextBoundsRequest ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
+                else
+                {
+                    _boundsRequest = request = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                    start = true;
+                }
+            }
+        }
+        if (request == null) return new(RequestBoundsAsync(cancellation));
+        // Requests run without the caller's execution context, which they would otherwise carry to every other caller.
+        if (start)
+            ThreadPool.UnsafeQueueUserWorkItem(static state => _ = state.Topic.RunBoundsRequestsAsync(state.Request),
+                (Topic: this, Request: request), preferLocal: false);
+        return new(request.Task.WaitAsync(cancellation));
+    }
+
+    async Task RunBoundsRequestsAsync(TaskCompletionSource<EventLogBounds> request)
+    {
+        var disposal = _service.Disposal;
+        while (true)
+        {
+            try
+            {
+                request.TrySetResult(await RequestBoundsAsync(disposal).ConfigureAwait(false));
+            }
+            catch (OperationCanceledException) when (disposal.IsCancellationRequested)
+            {
+                request.TrySetException(new ObjectDisposedException(nameof(EventLogService)));
+            }
+            catch (Exception exception)
+            {
+                request.TrySetException(exception);
+            }
+            lock (_lock)
+            {
+                _boundsRequest = _nextBoundsRequest;
+                _nextBoundsRequest = null;
+                if (_boundsRequest == null) return;
+                request = _boundsRequest;
+            }
+        }
+    }
+
+    /// <summary>Asks the owner, following its hints up to three times, and reads the storage tail when no owner
+    /// answers. Each attempt ends after <see cref="EventLogOptions.OwnerTimeout"/>, and one to a remote owner also when
+    /// this node gives that owner up: an owner that accepts the request and never answers would otherwise hold every
+    /// call waiting for the shared request. A failed or timed-out attempt reads the storage tail, which covers every
+    /// completed receipt too.</summary>
+    async Task<EventLogBounds> RequestBoundsAsync(CancellationToken cancellation)
     {
         for (var attempt = 0; attempt < 3; attempt++)
         {
             var (lane, endpoint) = await ResolveOwnerAsync(false, cancellation).ConfigureAwait(false);
-            if (lane != null)
-            {
-                var response = await ServeBoundsAsync(cancellation).ConfigureAwait(false);
-                if (response.IsOwner) return response.Bounds;
-                continue;
-            }
-            if (endpoint == null) break;
+            if (lane == null && endpoint == null) break;
+            var givenUp = CancellationToken.None;
+            if (lane == null)
+                lock (_lock)
+                {
+                    if (_ownerEndpoint != endpoint) continue; // given up since it was resolved
+                    givenUp = _remoteRounds.Token;
+                }
+            using var bounded = CancellationTokenSource.CreateLinkedTokenSource(cancellation, givenUp);
+            using var timer = _service.Scheduler.Schedule(_options.OwnerTimeout,
+                () => ReplicationTimeouts.Cancel(bounded), "event log bounds timeout");
+            EventLogBoundsResponse response;
             try
             {
-                var response = await _service.Transport.GetBoundsAsync(endpoint, Name, cancellation).ConfigureAwait(false);
-                PeerAnswered(endpoint, response.Bounds.Next);
-                if (response.IsOwner) return response.Bounds;
-                lock (_lock)
-                    if (_ownerEndpoint == endpoint)
-                        _ownerEndpoint = response.OwnerEndpoint == _service.Endpoint ? null : response.OwnerEndpoint;
+                response = lane != null
+                    ? await ServeBoundsAsync(bounded.Token).ConfigureAwait(false)
+                    : await _service.Transport.GetBoundsAsync(endpoint!, Name, bounded.Token).ConfigureAwait(false);
             }
             catch (Exception) when (!cancellation.IsCancellationRequested)
             {
-                PeerFailed(endpoint);
+                if (endpoint != null && !givenUp.IsCancellationRequested) PeerFailed(endpoint);
                 break;
             }
+            if (endpoint == null)
+            {
+                if (response.IsOwner) return response.Bounds;
+                continue;
+            }
+            PeerAnswered(endpoint, response.Bounds.Next);
+            if (response.IsOwner) return response.Bounds;
+            lock (_lock)
+                if (_ownerEndpoint == endpoint)
+                    _ownerEndpoint = response.OwnerEndpoint == _service.Endpoint ? null : response.OwnerEndpoint;
         }
-        // No reachable owner: the storage tail covers every completed receipt.
+        // No owner answered: the storage tail covers every completed receipt.
         var tail = await _reader.FindTailAsync(cancellation).ConfigureAwait(false);
         return tail == null ? default : new(await _reader.FirstOffsetAsync(cancellation).ConfigureAwait(false), tail.NextOffset);
     }

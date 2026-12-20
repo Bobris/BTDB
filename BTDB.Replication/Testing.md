@@ -332,6 +332,8 @@ has its own suites under `EventLog/` in `BTDB.Replication.Test`, plus Azure and 
   - pipelined sequences commit in order, and an unfilled gap fails;
   - idle-owner validation detects a takeover, does not trust a write dispatched before it, and is not fooled by
     cleanup marking its sealed tail;
+  - concurrent validations share one tail check on an idle owner (two for calls made while one runs) and read
+    nothing on a busy one, and a tail check that never ends is abandoned after `OwnerTimeout`;
   - takeover of a sealed idle tail through a header-only successor, including when a helper created it first;
   - oversized records are rejected.
 - `EventLogServiceTest`, with several in-process nodes, an in-process transport with partitions and the real
@@ -344,6 +346,12 @@ has its own suites under `EventLog/` in `BTDB.Replication.Test`, plus Azure and 
     first takeover loses to its last write, and no new subscription or takeover for a peer there;
   - the retry of a record that the old owner did not commit, while the new owner holds later ones for it;
   - fresh bounds from a follower, with a storage fallback;
+  - concurrent bounds on a follower share one request to the owner, a call made during a request waits for the next
+    one, a caller that cancels leaves the request to the others, and a request to an owner that never answers ends
+    after `OwnerTimeout` and reads storage;
+  - a deposed owner that the caller still reaches proves its ownership before answering, so the answer covers what
+    its successor committed;
+  - concurrent answers after a merge pass share one listing of the first offset;
   - takeover of a restarted node's own session;
   - an out-of-range read failing;
   - gap-free storage replay followed by live records.
@@ -379,8 +387,9 @@ has its own suites under `EventLog/` in `BTDB.Replication.Test`, plus Azure and 
     at a new owner (a counterexample);
   - the implemented rule, which derives an unknown session's state from history, commits each transfer once, keeps
     per-session call order and returns exact receipts;
-  - owner validation for bounds trusts only a write dispatched after the call or a tail check, so bounds never end
-    below a completed receipt; the rule before the 2026-10-28 fix did not;
+  - owner validation for bounds trusts only a write or tail check dispatched after the call, also when one check
+    answers every call that started before it, so bounds never end below a completed receipt; the rule before the
+    2026-10-28 fix did not;
   - background merging keeps every split readable from an existing object under concurrent, stale mergers, and never
     deletes the latest split.
 

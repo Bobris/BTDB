@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
@@ -22,7 +23,8 @@ public class EventLogClusterChaosTest
     /// <summary>Storage mutations also randomly time out without effect or lose their response. Every publication
     /// that returned an offset is stored there; a publication cut short by its node's
     /// restart is stored at most once; the records of each publisher session commit in call order; and every live
-    /// reader sees a gap-free prefix of the stored history.</summary>
+    /// reader sees a gap-free prefix of the stored history. Bounds asked on any node, several at a time, cover every
+    /// receipt completed before the call.</summary>
     [Theory]
     [MemberData(nameof(Seeds))]
     public async Task PublicationsCommitOnceInCallOrderUnderPartitionsAndRestarts(int seed)
@@ -63,6 +65,13 @@ public class EventLogClusterChaosTest
         var restarts = random.Next(2) == 0;
         // node, generation, i → offset, or null when the outcome is unknown
         var outcomes = new List<(int Node, int Generation, int I, ulong? Offset)>[Names.Length];
+        long receiptEnd = 0; // one past the highest offset any publication returned so far
+        void Received(ulong offset)
+        {
+            for (var seen = Interlocked.Read(ref receiptEnd); seen < (long)offset + 1;
+                 seen = Interlocked.Read(ref receiptEnd))
+                if (Interlocked.CompareExchange(ref receiptEnd, (long)offset + 1, seen) == seen) break;
+        }
         var publishers = Names.Select((_, node) => Task.Run(async () =>
         {
             var mine = outcomes[node] = [];
@@ -87,7 +96,9 @@ public class EventLogClusterChaosTest
                 {
                     try
                     {
-                        mine.Add((node, generation, index, await offset));
+                        var known = await offset;
+                        Received(known);
+                        mine.Add((node, generation, index, known));
                     }
                     catch (ObjectDisposedException)
                     {
@@ -118,6 +129,26 @@ public class EventLogClusterChaosTest
                 }
             }
             return seen;
+        })).ToArray();
+        var staleBounds = new ConcurrentQueue<string>();
+        var boundsCheckers = Names.Select((_, node) => Task.Run(async () =>
+        {
+            while (!readStop.IsCancellationRequested)
+            {
+                var floor = (ulong)Interlocked.Read(ref receiptEnd);
+                try
+                {
+                    var topic = Volatile.Read(ref services[node]).GetTopic(Topic);
+                    var calls = Enumerable.Range(0, 4).Select(_ => topic.GetBoundsAsync(readStop.Token).AsTask()).ToArray();
+                    foreach (var bounds in await Task.WhenAll(calls))
+                        if (bounds.Next < floor) staleBounds.Enqueue($"node {node}: next {bounds.Next} below {floor}");
+                }
+                catch (Exception)
+                {
+                    // Storage or peers unreachable, a restart, or the end of the test.
+                }
+                await Task.Delay(2);
+            }
         })).ToArray();
         var chaos = Task.Run(async () =>
         {
@@ -177,6 +208,8 @@ public class EventLogClusterChaosTest
         await readStop.CancelAsync();
         var seens = new List<List<EventLogRecord>>();
         foreach (var reader in readers) seens.Add(await reader.WaitAsync(TimeSpan.FromSeconds(30)));
+        await Task.WhenAll(boundsCheckers).WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.True(staleBounds.IsEmpty, $"Seed {seed}: {string.Join("; ", staleBounds.Take(5))}");
         // A publication cut short by a restart has an unknown outcome and may still land after the history above was
         // read, so readers are compared with the history read after they stopped.
         var latest = await new EventLogStorageReader(cluster.Storage, Topic, options.MergeLevels).ReadAllAsync();

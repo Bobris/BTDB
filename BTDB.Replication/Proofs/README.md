@@ -18,7 +18,7 @@ is no `sorry`.
 | File | Models | Code |
 | --- | --- | --- |
 | `Chain.lean` | Level-0 split chain: conditional appends to the writable tail (combined takeover, seal-only writes, owner change), successor creation after the lane's own seal, adopting a helper's header-only successor, header-only successors created by anybody after a seal, candidates reading the tail, cleanup marks on sealed splits | `EventLogOwnerLane.AppendAsync`, `CreateSuccessorAsync`, `SetOwnerAsync`, `CreateCandidateAsync`, `ValidateAsync`, `EventLogStorageReader.FindTailAsync`, `EventLogMerger` |
-| `Bounds.lean` | One versioned topic history; lanes whose conditional writes are dispatched, applied and answered separately; `ValidateAsync` calls answering from a write or a tail check | `EventLogOwnerLane.ValidateAsync`, `WriteAsync`, `SetOwnerAsync` |
+| `Bounds.lean` | One versioned topic history; lanes whose conditional writes are dispatched, applied and answered separately; tail checks numbered with the writes, dispatched one at a time while no write is in flight and read later; `ValidateAsync` calls answering from the lane's latest successful write or check | `EventLogOwnerLane.ValidateAsync`, `CheckTailAsync`, `WriteAsync`, `SetOwnerAsync` |
 | `Merge.lean` | Splits and any number of merged levels (`MergeLevels`) with fan-out `F`; merges once a later split exists; deletions justified by a covering object that existed at some point, as concurrent and deposed mergers with stale listings and verification caches decide; listings whose pages return the levels at later states | `EventLogMerger.RunPassAsync`, `IsGarbageAsync`, `EventLogStorageReader.TryLocateAsync` |
 | `ReplicationProofs/Lease.lean` | Monotone node clocks within the drift bound; the lease deadline from request dispatch, confirmation grants and the handoff drain bound, with the code's integer rounding | `LeaseAuthority.UsableDuration`, `BoundPeerWindow`, `CanGrant`; `ConfirmationGrants`; the poll evidence window in `ReplicationNodeCoordinator` |
 | `ReplicationProofs/Lineage.lean` | The walk back over native TRL headers (`PreviousFileId`) from an advertised end to the current file | `TrlLineage.SuccessorsAsync` |
@@ -73,7 +73,7 @@ exactly after the history its writer holds (`append_exact`, `createSucc_exact`).
 | `Linger.answering_publishers_fill_bins` | A second record after a commit, as publishers answering commits send, is binned, which is what lets a window pay off for them. |
 | `Attempts.crash_skipped` | An event that crashes every run reaching it is skipped by the `Attempts + 1`-th such run at the latest, whatever offsets below it the runs restart from, and no earlier offset is skipped on the way. |
 | `Attempts.skip_needs_attempts` | A skip at an offset needs at least `Attempts` earlier starts of it. |
-| `Bounds.fixed_bounds_fresh` | With the implemented rule, which trusts only a write dispatched after the call started or a tail check, every answer covers every receipt completed before the call. |
+| `Bounds.fixed_bounds_fresh` | With the implemented rule, which trusts only a write or tail check dispatched after the call started, every answer covers every receipt completed before the call, also when one check answers every call that started before its dispatch. |
 
 ## Finding: a delayed first dispatch was committed again (fixed 2026-10-27)
 

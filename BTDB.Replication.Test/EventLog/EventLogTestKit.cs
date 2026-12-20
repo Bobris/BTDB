@@ -138,8 +138,18 @@ internal sealed class FaultyEventLogStorage(TimeProvider? time = null) : IEventL
         return await Inner.ReadAsync(key, cancellation);
     }
 
-    public ValueTask<EventLogBlobProperties?> GetPropertiesAsync(string key, CancellationToken cancellation) =>
-        Inner.GetPropertiesAsync(key, cancellation);
+    /// <summary>Runs before a properties read, e.g. to hold a tail check there; gets the read's cancellation.</summary>
+    public Func<string, CancellationToken, ValueTask>? BeforeProperties { get; set; }
+
+    int _propertiesReads;
+    public int PropertiesReads => Volatile.Read(ref _propertiesReads);
+
+    public async ValueTask<EventLogBlobProperties?> GetPropertiesAsync(string key, CancellationToken cancellation)
+    {
+        Interlocked.Increment(ref _propertiesReads);
+        if (BeforeProperties is { } before) await before(key, cancellation);
+        return await Inner.GetPropertiesAsync(key, cancellation);
+    }
 
     public ValueTask ReadRangeAsync(string key, string version, long offset, Memory<byte> destination,
         CancellationToken cancellation) => Inner.ReadRangeAsync(key, version, offset, destination, cancellation);

@@ -9,15 +9,20 @@ canonical next offset `h`, so the answer must be at least `h` at the call's star
 
 The topic is one versioned history: only its length `h` and version `v` matter (`Chain.lean` justifies this). A
 lane's conditional write is dispatched, applies only on the current version, and its response arrives later. Lanes
-take over at any time. A call answers from a successful write of its lane or from a tail check that finds the lane's
-version current.
+take over at any time.
 
-`Rule.current` trusts a successful write whose response arrived after the call started. `Rule.fixed` trusts only a
-write dispatched after the call started.
+Tail checks are shared by concurrent calls: a lane dispatches one at a time, while no write of its own is in flight,
+numbered with its writes; it reads the storage version later and, when that is the lane's version, counts as the
+lane's latest successful proof, as a successful write does. It may also end without a result (timed out, or
+overtaken by the lane's own write). A call answers from its lane's latest successful proof when the rule trusts it.
+
+`Rule.current` trusts a proof whose result arrived after the call started. `Rule.fixed` trusts only a proof
+dispatched after the call started, which lets one check answer every call that started before its dispatch.
 
 * `current_bounds_stale`: lane 0's write applies, lane 1 takes over and commits, a call on lane 0 starts, and lane
   0's late response makes it answer an end below a completed receipt.
-* `fixed_bounds_fresh`: every answer is at least the canonical next offset at the call's start.
+* `fixed_bounds_fresh`: every answer is at least the canonical next offset at the call's start, including answers
+  from a check shared by many calls.
 -/
 
 namespace EventLog.Bounds
@@ -30,17 +35,18 @@ structure Pending where
   n : Nat
   applied : Option (Nat × Nat)
 
-/-- A lane: the version and next offset it holds, the writes dispatched so far, the dispatch number of its last
-successful write, and its write in flight. -/
+/-- A lane: the version and next offset it holds, the proofs (writes and tail checks) dispatched so far, the dispatch
+number of its last successful proof, its write in flight and the dispatch number of its tail check in flight. -/
 structure Lane where
   ver : Nat
   next : Nat
   dispatched : Nat
   okId : Nat
   pending : Option Pending
+  check : Option Nat
 
 /-- A `ValidateAsync` call: its lane, the canonical next offset when it started, and the lane's dispatch count and
-last successful write then. -/
+last successful proof then. -/
 structure Call where
   lane : Nat
   start : Nat
@@ -61,14 +67,14 @@ inductive Rule where
   | fixed
 deriving DecidableEq
 
-/-- When a call may answer from its lane's last successful write. -/
+/-- When a call may answer from its lane's last successful proof. -/
 def Trusted : Rule → Call → Lane → Prop
   | .current, c, L => c.ok0 < L.okId
   | .fixed, c, L => c.d0 < L.okId
 
 inductive Step (r : Rule) : State → State → Prop
   | newLane (σ : State) (i : Nat) (hi : σ.lanes i = none) :
-      Step r σ { σ with lanes := upd σ.lanes i (some ⟨σ.v, σ.h, 0, 0, none⟩) }
+      Step r σ { σ with lanes := upd σ.lanes i (some ⟨σ.v, σ.h, 0, 0, none, none⟩) }
   | dispatch (σ : State) (i n : Nat) (L : Lane) (hL : σ.lanes i = some L) (hp : L.pending = none) :
       Step r σ { σ with
         lanes := upd σ.lanes i (some
@@ -85,11 +91,17 @@ inductive Step (r : Rule) : State → State → Prop
         lanes := upd σ.lanes i (some { L with ver := ver, next := next, okId := p.id, pending := none }) }
   | begin (σ : State) (i : Nat) (L : Lane) (hL : σ.lanes i = some L) :
       Step r σ { σ with calls := σ.calls ++ [⟨i, σ.h, L.dispatched, L.okId⟩] }
-  | answerWrite (σ : State) (c : Call) (L : Lane) (hc : c ∈ σ.calls) (hL : σ.lanes c.lane = some L)
-      (ht : Trusted r c L) :
-      Step r σ { σ with answers := σ.answers ++ [(c, L.next)] }
-  | answerCheck (σ : State) (c : Call) (L : Lane) (hc : c ∈ σ.calls) (hL : σ.lanes c.lane = some L)
+  | checkDispatch (σ : State) (i : Nat) (L : Lane) (hL : σ.lanes i = some L) (hp : L.pending = none)
+      (hc : L.check = none) :
+      Step r σ { σ with
+        lanes := upd σ.lanes i (some { L with dispatched := L.dispatched + 1, check := some (L.dispatched + 1) }) }
+  | checkRead (σ : State) (i k : Nat) (L : Lane) (hL : σ.lanes i = some L) (hc : L.check = some k)
       (hv : L.ver = σ.v) :
+      Step r σ { σ with lanes := upd σ.lanes i (some { L with okId := max L.okId k, check := none }) }
+  | checkEnd (σ : State) (i : Nat) (L : Lane) (hL : σ.lanes i = some L) :
+      Step r σ { σ with lanes := upd σ.lanes i (some { L with check := none }) }
+  | answerProof (σ : State) (c : Call) (L : Lane) (hc : c ∈ σ.calls) (hL : σ.lanes c.lane = some L)
+      (ht : Trusted r c L) :
       Step r σ { σ with answers := σ.answers ++ [(c, L.next)] }
 
 inductive Reach (r : Rule) : State → Prop
@@ -106,7 +118,7 @@ theorem current_bounds_stale : ∃ σ, Reach .current σ ∧ ∃ a ∈ σ.answer
   have r7 := Reach.step r6 (Step.respond _ 1 _ _ 2 2 rfl rfl rfl)
   have r8 := Reach.step r7 (Step.begin _ 0 _ rfl)
   have r9 := Reach.step r8 (Step.respond _ 0 _ _ 1 1 rfl rfl rfl)
-  have r10 := Reach.step r9 (Step.answerWrite _ ⟨0, 2, 1, 0⟩ _ (by simp [init]) rfl (by simp [Trusted]))
+  have r10 := Reach.step r9 (Step.answerProof _ ⟨0, 2, 1, 0⟩ _ (by simp [init]) rfl (by simp [Trusted]))
   exact ⟨_, r10, (⟨0, 2, 1, 0⟩, 1), by simp, by decide⟩
 
 /-! ## The fixed rule -/
@@ -119,6 +131,7 @@ structure LaneOk (h v : Nat) (L : Lane) : Prop where
   applied : ∀ p ver next, L.pending = some p → p.applied = some (ver, next) →
     ver ≤ v ∧ (ver = v → next = h) ∧ next ≤ h
   next_le : L.next ≤ h
+  check_le : ∀ k, L.check = some k → k ≤ L.dispatched
 
 /-- A call's lane exists, and every write the lane dispatched after the call started lands at or above its start. -/
 structure CallOk (h : Nat) (lanes : Nat → Option Lane) (c : Call) : Prop where
@@ -142,11 +155,11 @@ theorem inv_init : Inv init where
   answers _ h := by simp [init] at h
 
 theorem inv_newLane {σ : State} (hI : Inv σ) (i : Nat) (hi : σ.lanes i = none) :
-    Inv { σ with lanes := upd σ.lanes i (some ⟨σ.v, σ.h, 0, 0, none⟩) } where
+    Inv { σ with lanes := upd σ.lanes i (some ⟨σ.v, σ.h, 0, 0, none, none⟩) } where
   lanes j L hL := by
     rcases upd_some hL with ⟨_, rfl⟩ | ⟨_, hL⟩
     · exact ⟨Nat.le_refl _, fun _ => rfl, Nat.le_refl _, fun p hp => by simp at hp,
-        fun p _ _ hp => by simp at hp, Nat.le_refl _⟩
+        fun p _ _ hp => by simp at hp, Nat.le_refl _, fun k hk => by simp at hk⟩
     · exact hI.lanes j L hL
   calls c hc := by
     have hk := hI.calls c hc
@@ -164,7 +177,8 @@ theorem inv_dispatch {σ : State} (hI : Inv σ) (i n : Nat) (L : Lane) (hL : σ.
     lanes := fun j L' hL' => by
       rcases upd_some hL' with ⟨_, rfl⟩ | ⟨_, hL'⟩
       · refine ⟨hok.ver_le, hok.current, by have := hok.ok_le; dsimp only; omega,
-          fun q hq => by simp at hq; rw [← hq], fun q _ _ hq ha => ?_, hok.next_le⟩
+          fun q hq => by simp at hq; rw [← hq], fun q _ _ hq ha => ?_, hok.next_le,
+          fun k hk => by have := hok.check_le k hk; arith⟩
         simp at hq; rw [← hq] at ha; simp at ha
       · exact hI.lanes j L' hL'
     calls := fun c hc => by
@@ -189,12 +203,13 @@ theorem inv_apply {σ : State} (hI : Inv σ) (i : Nat) (L : Lane) (p : Pending) 
       rcases upd_some hL' with ⟨_, rfl⟩ | ⟨_, hL'⟩
       · refine ⟨by have := hok.ver_le; dsimp only; omega, fun h => by have := hok.ver_le; dsimp only at h; omega,
           hok.ok_le, fun q hq => by simp at hq; rw [← hq]; exact hok.pending_id p hp,
-          fun q ver next hq ha => ?_, by have := hok.next_le; dsimp only; omega⟩
+          fun q ver next hq ha => ?_, by have := hok.next_le; dsimp only; omega, hok.check_le⟩
         simp at hq; rw [← hq] at ha; simp at ha; obtain ⟨rfl, rfl⟩ := ha
         exact ⟨Nat.le_refl _, fun _ => rfl, Nat.le_refl _⟩
       · have h2 := hI.lanes j L' hL'
         refine ⟨by have := h2.ver_le; dsimp only; omega, fun h => by have := h2.ver_le; dsimp only at h; omega,
-          h2.ok_le, h2.pending_id, fun q ver next hq ha => ?_, by have := h2.next_le; dsimp only; omega⟩
+          h2.ok_le, h2.pending_id, fun q ver next hq ha => ?_, by have := h2.next_le; dsimp only; omega,
+          h2.check_le⟩
         obtain ⟨a1, _, a3⟩ := h2.applied q ver next hq ha
         exact ⟨by dsimp only; omega, fun h => by dsimp only at h; omega, by dsimp only; omega⟩
     calls := fun c hc => by
@@ -218,7 +233,7 @@ theorem inv_respond {σ : State} (hI : Inv σ) (i : Nat) (L : Lane) (p : Pending
     lanes := fun j L' hL' => by
       rcases upd_some hL' with ⟨_, rfl⟩ | ⟨_, hL'⟩
       · exact ⟨a1, a2, Nat.le_of_eq (hok.pending_id p hp), fun q hq => by simp at hq,
-          fun q _ _ hq => by simp at hq, a3⟩
+          fun q _ _ hq => by simp at hq, a3, hok.check_le⟩
       · exact hI.lanes j L' hL'
     calls := fun c hc => by
       have hk := hI.calls c hc
@@ -244,6 +259,67 @@ theorem inv_begin {σ : State} (hI : Inv σ) (i : Nat) (L : Lane) (hL : σ.lanes
         rw [hok.pending_id q hq] at hlt; arith
     answers := hI.answers }
 
+theorem inv_checkDispatch {σ : State} (hI : Inv σ) (i : Nat) (L : Lane) (hL : σ.lanes i = some L)
+    (hp : L.pending = none) :
+    Inv { σ with
+      lanes := upd σ.lanes i (some { L with dispatched := L.dispatched + 1, check := some (L.dispatched + 1) }) } := by
+  have hok := hI.lanes i L hL
+  exact {
+    lanes := fun j L' hL' => by
+      rcases upd_some hL' with ⟨_, rfl⟩ | ⟨_, hL'⟩
+      · refine ⟨hok.ver_le, hok.current, by have := hok.ok_le; arith, fun q hq => by simp [hp] at hq,
+          fun q _ _ hq => by simp [hp] at hq, hok.next_le, fun k hk => ?_⟩
+        simp at hk; arith
+      · exact hI.lanes j L' hL'
+    calls := fun c hc => by
+      have hk := hI.calls c hc
+      refine ⟨upd_present hk.present, hk.start_le, fun L' hL' => ?_⟩
+      rcases upd_some hL' with ⟨he, rfl⟩ | ⟨_, hL'⟩
+      · obtain ⟨h1, h2, _⟩ := hk.lane L (by rw [he]; exact hL)
+        exact ⟨by arith, h2, fun q _ _ hq => by simp [hp] at hq⟩
+      · exact hk.lane L' hL'
+    answers := hI.answers }
+
+/-- A check that finds its lane's version current proves every call on the lane: the lane then holds the canonical
+next offset, which is at least the start of every call made so far. -/
+theorem inv_checkRead {σ : State} (hI : Inv σ) (i k : Nat) (L : Lane) (hL : σ.lanes i = some L)
+    (hc : L.check = some k) (hv : L.ver = σ.v) :
+    Inv { σ with lanes := upd σ.lanes i (some { L with okId := max L.okId k, check := none }) } := by
+  have hok := hI.lanes i L hL
+  have hkd := hok.check_le k hc
+  exact {
+    lanes := fun j L' hL' => by
+      rcases upd_some hL' with ⟨_, rfl⟩ | ⟨_, hL'⟩
+      · exact ⟨hok.ver_le, hok.current, Nat.max_le.mpr ⟨hok.ok_le, hkd⟩, hok.pending_id, hok.applied, hok.next_le,
+          fun _ hk => by simp at hk⟩
+      · exact hI.lanes j L' hL'
+    calls := fun c hcs => by
+      have hk := hI.calls c hcs
+      refine ⟨upd_present hk.present, hk.start_le, fun L' hL' => ?_⟩
+      rcases upd_some hL' with ⟨he, rfl⟩ | ⟨_, hL'⟩
+      · obtain ⟨h1, _, h3⟩ := hk.lane L (by rw [he]; exact hL)
+        refine ⟨h1, fun _ => ?_, h3⟩
+        dsimp only; rw [hok.current hv]; exact hk.start_le
+      · exact hk.lane L' hL'
+    answers := hI.answers }
+
+theorem inv_checkEnd {σ : State} (hI : Inv σ) (i : Nat) (L : Lane) (hL : σ.lanes i = some L) :
+    Inv { σ with lanes := upd σ.lanes i (some { L with check := none }) } := by
+  have hok := hI.lanes i L hL
+  exact {
+    lanes := fun j L' hL' => by
+      rcases upd_some hL' with ⟨_, rfl⟩ | ⟨_, hL'⟩
+      · exact ⟨hok.ver_le, hok.current, hok.ok_le, hok.pending_id, hok.applied, hok.next_le,
+          fun _ hk => by simp at hk⟩
+      · exact hI.lanes j L' hL'
+    calls := fun c hc => by
+      have hk := hI.calls c hc
+      refine ⟨upd_present hk.present, hk.start_le, fun L' hL' => ?_⟩
+      rcases upd_some hL' with ⟨he, rfl⟩ | ⟨_, hL'⟩
+      · exact hk.lane L (by rw [he]; exact hL)
+      · exact hk.lane L' hL'
+    answers := hI.answers }
+
 theorem inv_step {σ τ : State} (hI : Inv σ) (h : Step .fixed σ τ) : Inv τ := by
   cases h with
   | newLane i hi => exact inv_newLane hI i hi
@@ -251,7 +327,10 @@ theorem inv_step {σ τ : State} (hI : Inv σ) (h : Step .fixed σ τ) : Inv τ 
   | apply i L p hL hp _ _ => exact inv_apply hI i L p hL hp
   | respond i L p ver next hL hp ha => exact inv_respond hI i L p ver next hL hp ha
   | begin i L hL => exact inv_begin hI i L hL
-  | answerWrite c L hc hL ht =>
+  | checkDispatch i L hL hp _ => exact inv_checkDispatch hI i L hL hp
+  | checkRead i k L hL hc hv => exact inv_checkRead hI i k L hL hc hv
+  | checkEnd i L hL => exact inv_checkEnd hI i L hL
+  | answerProof c L hc hL ht =>
     exact {
       lanes := hI.lanes
       calls := hI.calls
@@ -259,15 +338,6 @@ theorem inv_step {σ τ : State} (hI : Inv σ) (h : Step .fixed σ τ) : Inv τ 
         rcases List.mem_append.1 ha with ha | ha
         · exact hI.answers a ha
         · simp at ha; subst ha; exact ((hI.calls c hc).lane L hL).2.1 ht }
-  | answerCheck c L hc hL hv =>
-    exact {
-      lanes := hI.lanes
-      calls := hI.calls
-      answers := fun a ha => by
-        rcases List.mem_append.1 ha with ha | ha
-        · exact hI.answers a ha
-        · simp at ha; subst ha
-          rw [(hI.lanes c.lane L hL).current hv]; exact (hI.calls c hc).start_le }
 
 theorem fixed_inv {σ : State} (h : Reach .fixed σ) : Inv σ := by
   induction h with
