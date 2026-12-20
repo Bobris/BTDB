@@ -175,4 +175,5 @@ class RootNode12 : IRootNode
     }
 
     public bool ShouldBeDisposed => _referenceCount == 0;
+    public bool IsShared => Volatile.Read(ref _referenceCount) > 1;
 }

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
@@ -107,7 +108,9 @@ public class BTreeKeyValueDB : IHaveSubDB, IKeyValueDBInternal
     readonly TransactionLogCapture? _transactionLogCapture;
     // Replication only: a capture exists only for replicated collections, which always use ReplicationCompactor.
     internal uint OldestRequiredTransactionLogFileId => _transactionLogCapture?.OldestRequiredFileId ?? 0;
-    bool _disposed = false;
+    // No transaction starts any more; set when Dispose or DrainTransactionsAsync begins, so a reader cannot slip in.
+    volatile bool _disposed;
+    bool _rootReleased, _logClosed;
     uint? _missingSomeTrlFiles;
 
     public BTreeKeyValueDB(IFileCollection fileCollection)
@@ -1473,6 +1476,36 @@ public class BTreeKeyValueDB : IHaveSubDB, IKeyValueDBInternal
         return nextId;
     }
 
+    /// <summary>Lets readers that are still finishing end before <see cref="Dispose"/>, which throws while a transaction
+    /// runs. From now on starting one throws <see cref="ObjectDisposedException"/>. Returns false when some still run
+    /// after <paramref name="timeout"/>. Only <see cref="Dispose"/> may follow.</summary>
+    public async Task<bool> DrainTransactionsAsync(TimeSpan timeout)
+    {
+        _compactorScheduler?.RemoveCompactAction(this);
+        _disposed = true;
+        var started = Stopwatch.GetTimestamp();
+        for (var delay = 1; IsRead() || Transactions().Any(); delay = Math.Min(delay * 2, 50))
+        {
+            if (Stopwatch.GetElapsedTime(started) >= timeout) return false;
+            await Task.Delay(delay).ConfigureAwait(false);
+        }
+        return true;
+
+        // A reader holds its root from before it is listed among the transactions, and is listed a little longer.
+        bool IsRead()
+        {
+            lock (_writeLock)
+            {
+                if (_writingTransaction != null) return true;
+                if (!_rootReleased) PublishBatchUnsafe();
+                for (var root = _listHead; root != null; root = root.Next)
+                    if (!_rootReleased && ReferenceEquals(root, _lastCommitted) ? root.IsShared : !root.ShouldBeDisposed)
+                        return true;
+                return false;
+            }
+        }
+    }
+
     public void Dispose()
     {
         _compactorScheduler?.RemoveCompactAction(this);
@@ -1485,12 +1518,18 @@ public class BTreeKeyValueDB : IHaveSubDB, IKeyValueDBInternal
                 _writeWaitingQueue.Dequeue().Completion.TrySetCanceled();
             }
 
-            PublishBatchUnsafe();
-            _lastCommitted.Dereference();
+            // Once only: this throws below while readers run, and may be called again when they ended.
+            if (!_rootReleased)
+            {
+                PublishBatchUnsafe();
+                _disposed = true;
+                _lastCommitted.Dereference();
+                _rootReleased = true;
+            }
             FreeWaitingToDisposeUnsafe();
         }
 
-        if (_writerWithTransactionLog.Controller != null)
+        if (_writerWithTransactionLog.Controller != null && !_logClosed)
         {
             // Replication reopens the exact committed end without a local shutdown marker.
             // After a failed write the log tail is left as it is, recovery on the next open decides about it.
@@ -1502,14 +1541,13 @@ public class BTreeKeyValueDB : IHaveSubDB, IKeyValueDBInternal
             }
             _writerWithTransactionLog.Flush();
             _fileWithTransactionLog!.HardFlushTruncateSwitchToDisposedMode();
+            _logClosed = true;
         }
 
         if (Transactions().Any())
         {
             throw new BTDBException("Cannot dispose KeyValueDB when transactions still running");
         }
-
-        _disposed = true;
     }
 
     public bool DurableTransactions { get; set; }
@@ -1525,6 +1563,8 @@ public class BTreeKeyValueDB : IHaveSubDB, IKeyValueDBInternal
             {
                 return node;
             }
+            // Released for good, not replaced by a newer one.
+            ObjectDisposedException.ThrowIf(_disposed, this);
         }
     }
 
@@ -1571,6 +1611,7 @@ public class BTreeKeyValueDB : IHaveSubDB, IKeyValueDBInternal
             {
                 return oldestRoot;
             }
+            ObjectDisposedException.ThrowIf(_disposed, this);
         }
     }
 
@@ -1579,14 +1620,27 @@ public class BTreeKeyValueDB : IHaveSubDB, IKeyValueDBInternal
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_requireExplicitTransactions)
             throw new InvalidOperationException("Use StartReadOnlyTransaction or StartWritingTransaction.");
+        return StartReader(false);
+    }
+
+    IKeyValueDBTransaction StartReader(bool readOnly)
+    {
         while (true)
         {
+            // In the loop: once the database released its root, no later one can be referenced.
+            ObjectDisposedException.ThrowIf(_disposed, this);
             var node = _lastCommitted;
             // Memory barrier inside next statement
             if (!node.Reference())
             {
-                var tr = new BTreeKeyValueDBTransaction(this, node, false, false);
+                var tr = new BTreeKeyValueDBTransaction(this, node, false, readOnly);
                 _transactions.TryAdd(tr, new());
+                // Who closes the database sets the flag and then looks at the list: one of the two sees the other.
+                if (_disposed)
+                {
+                    tr.Dispose();
+                    throw new ObjectDisposedException(GetType().FullName);
+                }
                 return tr;
             }
         }
@@ -1745,21 +1799,7 @@ public class BTreeKeyValueDB : IHaveSubDB, IKeyValueDBInternal
 
     readonly ConditionalWeakTable<IKeyValueDBTransaction, DisposedValue> _transactions = new();
 
-    public IKeyValueDBTransaction StartReadOnlyTransaction()
-    {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        while (true)
-        {
-            var node = _lastCommitted;
-            // Memory barrier inside next statement
-            if (!node.Reference())
-            {
-                var tr = new BTreeKeyValueDBTransaction(this, node, false, true);
-                _transactions.TryAdd(tr, new());
-                return tr;
-            }
-        }
-    }
+    public IKeyValueDBTransaction StartReadOnlyTransaction() => StartReader(true);
 
     public ValueTask<IKeyValueDBTransaction> StartWritingTransaction(bool inBatch = false) =>
         StartWritingTransaction(inBatch, default);
@@ -1770,9 +1810,9 @@ public class BTreeKeyValueDB : IHaveSubDB, IKeyValueDBInternal
     ValueTask<IKeyValueDBTransaction> StartWritingTransactionCore(bool inBatch,
         CancellationToken cancellationToken)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
         lock (_writeLock)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             cancellationToken.ThrowIfCancellationRequested();
             if (_writingTransaction == null)
             {

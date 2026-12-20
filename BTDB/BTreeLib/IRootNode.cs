@@ -14,6 +14,8 @@ public interface IRootNode : IRootNodeInternal, IDisposable
     bool Reference();
     bool Dereference();
     bool ShouldBeDisposed { get; }
+    /// <summary>Somebody else holds it besides its owner.</summary>
+    bool IsShared { get; }
 
     IRootNode? Next { get; set; }
 

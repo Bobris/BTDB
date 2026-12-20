@@ -38,6 +38,35 @@ public class SingleNodeTest
     }
 
     [Fact]
+    public async Task ANodeThatStopsLetsAReadFinish()
+    {
+        using var root = new TempDirectory();
+        var node = await TestNode.StartAsync(root.Path, TestDomain.Options());
+        var id = await node.AddNoteAsync("read while stopping");
+        var publisher = await node.ReadyAsync();
+        using var reading = new ManualResetEventSlim();
+        using var finish = new ManualResetEventSlim();
+        var read = Task.Run(() =>
+        {
+            using var scope = publisher.StartQuery();
+            var notes = Ambient.Relation<INoteTable>();
+            reading.Set();
+            Assert.True(finish.Wait(TestNode.Timeout));
+            return notes.FindByIdOrDefault(id)?.Text;
+        });
+        Assert.True(reading.Wait(TestNode.Timeout));
+        await node.Host.StopAsync();
+        var disposing = node.DisposeAsync().AsTask();
+        await Task.Delay(100);
+        Assert.False(disposing.IsCompleted);
+        finish.Set();
+        Assert.Equal("read while stopping", await read.WaitAsync(TestNode.Timeout));
+        await disposing.WaitAsync(TestNode.Timeout);
+        using (publisher.StartQuery())
+            Assert.Throws<ObjectDisposedException>(() => Ambient.Relation<INoteTable>());
+    }
+
+    [Fact]
     public async Task TheNodeIsReadyOnlyOnceItsApplicationRuns()
     {
         using var root = new TempDirectory();

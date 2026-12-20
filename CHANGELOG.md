@@ -4,8 +4,15 @@
 
 ### Fixed
 
+- `BTreeKeyValueDB`: starting a transaction on a database that is closing no longer loops forever at full CPU. `Dispose` released the last tree root before it refused new transactions, so a reader that came in between never found a root to hold. When `Dispose` threw because a transaction still ran, every later `StartReadOnlyTransaction` looped like that. They now throw `ObjectDisposedException`, and `Dispose` may be called again once the transaction ended.
+- `BTDB.Replication.Node`: a node that stops no longer fails with "Cannot dispose KeyValueDB when transactions still running" when a read is just finishing. It refuses new reads and gives the running ones up to 5 s. A transaction still open then was forgotten: the node logs it and fails as before.
 - `BTDB.Replication`: a leader that hands over to a node of a newer application generation no longer cancels its own lease transfer. It gives its authority up before it sends the transfer, and its next lease maintenance then cancelled the request when storage had not answered yet. Nobody could lead until the lease expired, 15 s by default, and then often a node of the old generation led first, so an upgrade could pause for half a minute or more. The slower the storage answered, the likelier it was.
 - `BTDB.Replication`: when the node that owns the event log stops, publications of other nodes no longer wait for requests still on their way to it. Connecting to a stopped node can take seconds to fail, about 2 s on Windows, and every later publication waited for them although another node owned the event log already. They now go to the new owner as soon as the old one says that it stops, or is given up after `EventLogOptions.OwnerTimeout`.
+
+### Added
+
+- `BTreeKeyValueDB.DrainTransactionsAsync(TimeSpan timeout)` refuses new transactions and waits for the running ones to end, so that `Dispose` does not throw on readers that are still finishing.
+- `IRootNode.IsShared`.
 
 ### Changed
 

@@ -29,6 +29,7 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
 {
     public const string Database = "main";
     public const string DataTopic = "data";
+    internal static readonly TimeSpan ReadersTimeout = TimeSpan.FromSeconds(5);
     internal static readonly TrlSuccessor Genesis = new("1.trl", 1);
     static readonly IReadOnlyDictionary<string, string> EmptyPeers =
         new Dictionary<string, string>(StringComparer.Ordinal).AsReadOnly();
@@ -375,10 +376,7 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
     {
         if (_settings.EnsureStorageReadyAsync is { } ensureStorage)
             await ensureStorage(cancellation);
-        _objects?.Dispose();
-        _objects = null;
-        _db?.Dispose();
-        _db = null;
+        await CloseDatabaseAsync();
         if (_files != null)
         {
             await _files.DisposeAsync();
@@ -776,13 +774,28 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
             if (handler is IAsyncDisposable asyncDisposable) await asyncDisposable.DisposeAsync();
             else if (handler is IDisposable disposable) disposable.Dispose();
         _lateHandlers.Clear();
-        _objects?.Dispose();
-        _db?.Dispose();
+        await CloseDatabaseAsync();
         if (_files != null) await _files.DisposeAsync();
         _cache.Dispose();
         if (Canonical is IDisposable canonical) canonical.Dispose();
         _schema.Dispose();
         _stopping.Dispose();
+    }
+
+    /// <summary>Requests and background work read without anybody joining them, so a read may still be finishing here:
+    /// new ones are refused, and the running ones get <see cref="ReadersTimeout"/> to end. A transaction that is still
+    /// open then was forgotten, and the database throws on it.</summary>
+    async Task CloseDatabaseAsync()
+    {
+        _objects?.Dispose();
+        if (_db is { } db)
+        {
+            if (!await db.DrainTransactionsAsync(ReadersTimeout))
+                _logger.LogError("Transactions still read the database {Timeout} after the node stopped", ReadersTimeout);
+            db.Dispose();
+        }
+        _objects = null;
+        _db = null;
     }
 
     async Task StopRuntimeAsync(bool cancelStopping)
