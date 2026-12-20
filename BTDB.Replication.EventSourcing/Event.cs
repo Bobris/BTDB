@@ -39,4 +39,9 @@ public interface IEventPublisher
         where TResult : class;
     /// <summary>Completes once this node's database made <paramref name="eventId"/> visible.</summary>
     Task WaitForAppliedAsync(ulong eventId, CancellationToken cancellation = default);
+    /// <summary>Completes once this node's database made visible every event the data topic had accepted when the call
+    /// started, refreshes the caller's query scope and returns that event ID (0 while the topic is empty). Every
+    /// publication that returned on any node before the call is then visible on this node. Call it before a read
+    /// that must not miss a write made through another node.</summary>
+    ValueTask<ulong> CatchUpAsync(CancellationToken cancellation = default);
 }

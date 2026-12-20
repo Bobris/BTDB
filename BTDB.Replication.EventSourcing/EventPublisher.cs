@@ -149,11 +149,45 @@ public sealed class EventPublisher : IEventPublisher, IAsyncDisposable
             // The signal before the cursor: a batch writes the cursor before it completes the signal it replaces.
             var signal = Volatile.Read(ref _applied);
             if (LastAppliedEventId >= eventId) return;
-            if (_stopped) throw _fault ?? new OperationCanceledException("Event publisher stopped.");
-            if (Volatile.Read(ref _consumptionStopped) is { } stopped) throw StoppedWait(stopped);
+            if (NotApplying() is { } error) throw error;
             await signal.Task.WaitAsync(cancellation).ConfigureAwait(false);
         }
     }
+
+    /// <summary>Completes once this node's database made visible every event the data topic had accepted when the call
+    /// started, refreshes the caller's query scope and returns that event ID (0 while the topic is empty). Every
+    /// publication that returned on any node before the call is then visible here.</summary>
+    /// <remarks>The event ID is the topic's <see cref="EventLogBounds.Next"/>, which covers every receipt completed
+    /// before the call; the EventLog shares that request among concurrent calls. A publisher that stopped, or a node
+    /// that stopped consuming, fails at once as <see cref="WaitForAppliedAsync"/> does, without asking for it.
+    /// Disposal ends a call that is still waiting for it.</remarks>
+    public async ValueTask<ulong> CatchUpAsync(CancellationToken cancellation = default)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (NotApplying() is { } error) throw error;
+        ulong eventId;
+        using (var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation, _lifetime))
+        {
+            try
+            {
+                eventId = (await _topic.GetBoundsAsync(linked.Token).ConfigureAwait(false)).Next;
+            }
+            catch (OperationCanceledException) when (_lifetime.IsCancellationRequested &&
+                                                     !cancellation.IsCancellationRequested)
+            {
+                throw Volatile.Read(ref _fault) ?? new OperationCanceledException("Event publisher stopped.");
+            }
+        }
+        await WaitForAppliedAsync(eventId, cancellation).ConfigureAwait(false);
+        Ambient.RefreshQueryIfActive(this);
+        return eventId;
+    }
+
+    // Why waits for events not yet applied cannot succeed; null while this node applies events.
+    Exception? NotApplying() =>
+        _stopped ? _fault ?? new OperationCanceledException("Event publisher stopped.")
+        : Volatile.Read(ref _consumptionStopped) is { } stopped ? StoppedWait(stopped)
+        : null;
 
     void Applied() => Interlocked.Exchange(ref _applied, new(TaskCreationOptions.RunContinuationsAsynchronously))
         .TrySetResult();

@@ -2,6 +2,10 @@
 
 ## [unreleased]
 
+### Added
+
+- `BTDB.Replication.EventSourcing`: `CatchUpAsync` on `IEventPublisher`, `EventPublisher`, `BTDBNode` and `Ambient` waits until this node has made visible every event the data topic had accepted when the call started, refreshes the caller's query scope and returns that event ID. Call it before a read that must not miss a write made through another node: every publication that returned on any node before the call is then visible. It costs one shared request to the data topic's owner, or on the owner a shared ownership check. A node that stopped consuming fails at once, as `WaitForAppliedAsync` does. **Breaking:** a custom `IEventPublisher` implementation must add the method.
+
 ### Changed
 
 - `BTDB.Replication` event log: concurrent `GetBoundsAsync` calls share their work, so a burst of them costs about one request to the topic's owner and one storage read instead of one each. On the owner, calls share tail checks: one runs at a time and answers every call that started before it, and under publication load the owner's writes answer them without any read. On other nodes, calls share requests to the owner: one is in flight per topic, and a call made meanwhile waits for the next one, so no answer is older than its call. Concurrent answers after a merge pass also share one listing of the first offset.

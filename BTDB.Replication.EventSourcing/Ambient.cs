@@ -122,18 +122,27 @@ public static class Ambient
     /// <summary>Publishes with the query scope's publisher and returns after this node consumed the event; later reads
     /// of the scope see it.</summary>
     public static ValueTask PublishEventAsync(PureEvent ev, CancellationToken cancellation = default) =>
-        QueryContext().Publisher.PublishAsync(ev, cancellation);
+        QueryContext(PublishingDuringConsumption).Publisher.PublishAsync(ev, cancellation);
 
     /// <summary>Publishes with the query scope's publisher and returns the consume's result; later reads of the scope
     /// see the event.</summary>
     public static Task<TResult> PublishAndWaitEventAsync<TResult>(EventWithResult<TResult> ev,
         CancellationToken cancellation = default) where TResult : class =>
-        QueryContext().Publisher.PublishAndWaitAsync(ev, cancellation);
+        QueryContext(PublishingDuringConsumption).Publisher.PublishAndWaitAsync(ev, cancellation);
 
-    static Context QueryContext()
+    /// <summary>Catches up with the query scope's publisher (<see cref="EventPublisher.CatchUpAsync"/>): later reads of
+    /// the scope see every event the data topic had accepted when the call started, and so every publication that
+    /// returned on any node before it. Returns that event ID.</summary>
+    public static ValueTask<ulong> CatchUpAsync(CancellationToken cancellation = default) =>
+        QueryContext("Catching up during consumption would wait for the event being consumed.").Publisher
+            .CatchUpAsync(cancellation);
+
+    const string PublishingDuringConsumption = "Publishing during consumption would duplicate events on every node.";
+
+    static Context QueryContext(string duringConsumption)
     {
         var context = GetContext();
-        if (!context.Query) throw new InvalidOperationException("Publishing during consumption would duplicate events on every node.");
+        if (!context.Query) throw new InvalidOperationException(duringConsumption);
         return context;
     }
 

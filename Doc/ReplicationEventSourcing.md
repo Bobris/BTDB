@@ -60,6 +60,17 @@ when they are not otherwise discovered by the generator.
 reached it), for example one whose ID another node announced. Waiters wake once per visible batch, without polling,
 and fail when the publisher stops first.
 
+`CatchUpAsync()` is for a reader that has no event ID to wait for, such as a git client that pushed through one node
+and fetches through another. It asks the data topic for the end of what it has accepted (`GetBoundsAsync().Next`,
+which covers every receipt completed before the call), waits until this node applied that far, refreshes the caller's
+query scope and returns that event ID (0 while the topic is empty). Every publication that returned on any node before
+the call is then visible here, so reads that catch up first never see an older state after a newer one, whichever
+node serves them. On the topic's owner it costs a check that it still owns the topic: none while it is writing, one
+storage read on an idle topic. On another node it costs one request to the owner. Concurrent calls on a node share
+both. When the owner does not answer within `EventLogOptions.OwnerTimeout`, the topic's end is read from storage. The
+call fails when the publisher stopped, at once when this node stopped consuming (see detachment below), and with
+`ObjectDisposedException` after disposal. Disposal also ends a call still waiting for the topic's end.
+
 `PublishAsync(PureEvent)` and `PublishAndWaitAsync(EventWithResult<TResult>)` are deliberately non-async entry points:
 validation and its exceptions occur synchronously before they return. Returning a non-null result from validation
 rejects publication and immediately returns that result; throwing rejects publication with that exception. Neither
@@ -153,7 +164,9 @@ cache or a process-local counter.
 lazily opens a read-only snapshot; nested query scopes for the same publisher reuse it. `TemporaryCloseTransaction`
 releases that snapshot so a later query in the same scope sees newly visible commits. `Ambient.PublishEventAsync`
 and `PublishAndWaitEventAsync` forward to that scope's publisher and, once this node consumed the event, release the
-scope's snapshot, so later reads in the scope see it. Different publishers and their databases remain
+scope's snapshot, so later reads in the scope see it. `Ambient.CatchUpAsync` catches up with that scope's publisher
+and releases the snapshot the same way; it throws during consumption, where it would wait for the event being
+consumed. Different publishers and their databases remain
 isolated even in one process.
 
 During consumption the wrapper installs the event's writer, `CurrentEvent`, `EventId`, `When`, `IsQuery = false` and
@@ -356,11 +369,11 @@ new EventPublisherOptions
 When an event cannot be deserialized and the database is detached, or detaches within `DrainTimeout`, the publisher
 consumes nothing more. Queries keep reading the local database, which is no longer canonical. Every wait for a local
 consume ends with a `TimeoutException` whose inner exception is `EventConsumptionStoppedException`: the pending ones,
-`WaitForAppliedAsync` and later publications, which still reach the data topic and are consumed by the leader, so
-their outcome is unknown here. Replication readiness already reports a detached node as not ready, so it receives no
-new requests. After `DrainTimeout`, `Completion` faults with `EventConsumptionStoppedException`; restart or replace the
-node then. An unreadable event on a database that does not detach in time still stops the publisher with its
-deserialization error.
+`WaitForAppliedAsync`, `CatchUpAsync` (at once, without asking for the topic's end) and later publications, which still
+reach the data topic and are consumed by the leader, so their outcome is unknown here. Replication readiness already
+reports a detached node as not ready, so it receives no new requests. After `DrainTimeout`, `Completion` faults with
+`EventConsumptionStoppedException`; restart or replace the node then. An unreadable event on a database that does not
+detach in time still stops the publisher with its deserialization error.
 
 A newer build's type in a field declared as `object` does not fail deserialization: it loads as a dynamic stand-in.
 A handler that reads such a field calls `UnreadableEventDataException.ThrowIfUnknownType(value, "...")` in `Consume`.

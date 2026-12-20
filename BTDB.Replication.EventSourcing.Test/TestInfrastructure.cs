@@ -16,6 +16,9 @@ internal sealed class MemoryTopic(string name) : IEventTopic
     internal Func<ulong, Task>? BeforeReceipt;
     internal Func<ulong, Task>? BeforeRead;
     internal Action<ulong>? AfterRead;
+    internal Func<Task>? BeforeBounds;
+    int _boundsRequests;
+    internal int BoundsRequests => Volatile.Read(ref _boundsRequests);
     internal ulong First;
     internal int Count { get { lock (_lock) return _records.Count; } }
     public string Name => name;
@@ -46,7 +49,15 @@ internal sealed class MemoryTopic(string name) : IEventTopic
     public ValueTask<EventLogBounds> GetBoundsAsync(CancellationToken cancellation = default)
     {
         cancellation.ThrowIfCancellationRequested();
+        Interlocked.Increment(ref _boundsRequests);
+        if (BeforeBounds is { } gate) return HeldBoundsAsync(gate, cancellation);
         lock (_lock) return ValueTask.FromResult(new EventLogBounds(First, (ulong)_records.Count));
+    }
+
+    async ValueTask<EventLogBounds> HeldBoundsAsync(Func<Task> gate, CancellationToken cancellation)
+    {
+        await gate().WaitAsync(cancellation);
+        lock (_lock) return new EventLogBounds(First, (ulong)_records.Count);
     }
 
     public async IAsyncEnumerable<EventLogRecord> ReadAsync(ulong start, ulong? end = null,

@@ -88,6 +88,30 @@ public class EventDetachmentTest
     }
 
     [Fact]
+    public async Task CatchUpOnADetachedPublisherFailsAtOnce()
+    {
+        using var newer = await TestDatabase.OpenAsync();
+        using var canonical = newer.CopyCanonicalBase();
+        using var older = await TestDatabase.OpenAsync(canonical);
+        var fixture = new Topics(new MemoryTopic("data"), new InMemoryVersionedBlob());
+        var detached = new TaskCompletionSource();
+        detached.SetResult();
+        await using var leader = newer.Publisher(fixture.Data, fixture.Metadata, new Handler());
+        var old = OlderBuild(older, fixture, detached.Task, TimeSpan.FromSeconds(1));
+        await Task.WhenAll(leader.StartAsync(), old.StartAsync());
+        await leader.PublishAsync(new AddPure { Amount = 1 }); // a type only the newer build knows
+        await Assert.ThrowsAsync<TimeoutException>(() => old.WaitForAppliedAsync(1)).WaitAsync(Wait);
+
+        // The node will never apply what it would wait for, so it does not ask for the topic's end.
+        var requests = fixture.Data.BoundsRequests;
+        var caught = await Assert.ThrowsAsync<TimeoutException>(() => old.CatchUpAsync().AsTask()).WaitAsync(Wait);
+        Assert.Equal(1ul, Assert.IsType<EventConsumptionStoppedException>(caught.InnerException).EventId);
+        Assert.Equal(requests, fixture.Data.BoundsRequests);
+        await Assert.ThrowsAsync<EventConsumptionStoppedException>(() => old.Completion).WaitAsync(Wait);
+        await DisposeFaulted(old);
+    }
+
+    [Fact]
     public async Task UnreadableEventWithoutDetachmentStopsThePublisherWithItsError()
     {
         using var newer = await TestDatabase.OpenAsync();

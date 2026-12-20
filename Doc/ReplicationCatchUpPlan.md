@@ -1,7 +1,7 @@
 # Catching up before a read — implementation plan
 
 Status: planned on 2026-12-20. Decided on 2026-12-20, "Without lease first": phase 1 ships without the owner read
-lease. C1 (EventLog) is implemented; C2–C4 are next. Section 10 records the decisions.
+lease. C1 (EventLog) and C2 (event sourcing) are implemented; C3 and C4 are next. Section 10 records the decisions.
 
 A node of a `BTDB.Replication.Node` cluster serves reads from its own database. `PublishAndWaitAsync` returns once the
 node that published has consumed the event, so a read that reaches another node a moment later can miss it: a CI
@@ -189,7 +189,9 @@ A single node (`BTDBNode.IsCluster` false) returns `LastAppliedEventId` at once 
 process owns the storage through its `.lock` file, every publication on it returns only after it was consumed locally,
 and startup replays everything accepted before. So every publication that returned before the call is already
 visible. `EventPublisher.CatchUpAsync` used directly, without the node, does not know it is alone and validates
-locally (a file properties read).
+locally (a file properties read). So does `Ambient.CatchUpAsync`, which goes to the scope's publisher: C3 decides
+whether the node tells its publisher that it is alone, so that the ambient call and the HTTP helper skip that read
+too.
 
 ### 4.6 Cost
 
@@ -287,11 +289,18 @@ public interface IEventPublisher
     /// publication that returned on any node before the call is then visible on this node.</summary>
     ValueTask<ulong> CatchUpAsync(CancellationToken cancellation = default);
 }
+
+public static class Ambient
+{
+    // Catches up with the query scope's publisher; throws during consumption.
+    public static ValueTask<ulong> CatchUpAsync(CancellationToken cancellation = default);
+}
 ```
 
 `EventPublisher.CatchUpAsync` is the general case (4.2–4.4). `BTDBNode.CatchUpAsync`, registered as
-`IEventPublisher` in DI, adds the single-node shortcut and the `Ready` wait like its other `IEventPublisher` methods.
-A new interface member breaks custom implementations of `IEventPublisher`; BTDB has two (section 10).
+`IEventPublisher` in DI, adds the `Ready` wait like its other `IEventPublisher` methods (C2) and the single-node
+shortcut (C3). `Ambient.CatchUpAsync`, beside `Ambient.PublishEventAsync`, serves handlers that already run in a query
+scope. A new interface member breaks custom implementations of `IEventPublisher`; BTDB has two (section 10).
 
 Clients that can carry an event ID need no catch-up: `WaitForAppliedAsync(eventId)` with the ID a write returned
 costs no request at all (a session token, as in section 9). `CatchUpAsync` is for clients that cannot, such as git.
@@ -357,7 +366,8 @@ request counters; an EventLog meter is out of scope.
    ships without the lease; the lease (phase 2) is added only if the measurements on AKS (section 12) show the
    catch-up in real git request times.
 2. **The name and place**: `CatchUpAsync` on `IEventPublisher` (alternatives: `WaitForLatestAsync`, `SyncAsync`),
-   accepting that custom `IEventPublisher` implementations must add it. Open until C2.
+   accepting that custom `IEventPublisher` implementations must add it. On 2026-12-20 C2 was started with this name
+   and place, and the person asked for it on `Ambient` too; it can still be renamed before a release.
 3. **When a catch-up fails**: decided on 2026-12-20: `CatchUpAsync` throws; the HTTP helper waits at most 20 seconds
    by default, then serves what the node has and logs a warning (section 7). The position comes from the data topic's
    owner, which is often not the replication leader, and in phase 1 it costs that node one storage read when the topic
@@ -383,9 +393,11 @@ EventLog (`BTDB.Replication.Test/EventLog`, in-process cluster with the test tra
   before the call.
 - Lean: the shared-check theorem of 4.2.
 
-Event sourcing (`BTDB.Replication.EventSourcing.Test`): two publishers on one topic, the second one's consumption held:
-`CatchUpWaitsForAnEventPublishedElsewhere`, `CatchUpRefreshesTheQueryScope`, `CatchUpOnADetachedPublisherFailsAtOnce`,
-`CatchUpAfterDisposalFails`.
+Event sourcing (`BTDB.Replication.EventSourcing.Test`, `CatchUpTest` and `EventDetachmentTest`): two publishers on
+one topic, the second one's consumption held: `CatchUpWaitsForAnEventPublishedElsewhere`,
+`CatchUpRefreshesTheQueryScope` (also through `Ambient.CatchUpAsync`), `AmbientCatchUpNeedsAQueryScope`,
+`ACatchUpWaitingForTheTopicsEndEndsOnCancellationOrDisposal`, `CatchUpOnADetachedPublisherFailsAtOnce` (no bounds
+request) and `CatchUpAfterDisposalFails`.
 
 Node (`BTDB.Replication.Node.Test`, shared directory and the Azurite fixture):
 
@@ -419,8 +431,8 @@ Node (`BTDB.Replication.Node.Test`, shared directory and the Azurite fixture):
 | ID | Scope |
 | --- | --- |
 | C1 | Done: EventLog shared tail checks, shared `bounds` requests with bounded attempts, `First` per cache generation; the EventLog tests and shared checks in `Bounds.lean`. |
-| C2 | Event sourcing: `IEventPublisher.CatchUpAsync` and `EventPublisher`; its tests. |
-| C3 | Node: `BTDBNode.CatchUpAsync`, `.WithBTDBCatchUp()`, `[BTDBQuery(CatchUp = true)]`, metrics; the cluster and HTTP tests. |
+| C2 | Done: `CatchUpAsync` on `IEventPublisher`, `EventPublisher` and `Ambient`, and `BTDBNode`'s `Ready` wait; its tests. |
+| C3 | Node: the single-node shortcut, `.WithBTDBCatchUp()`, `[BTDBQuery(CatchUp = true)]`, metrics; the cluster and HTTP tests. |
 | C4 | Both benchmarks and their results. |
 | C5 | Only if decided: the owner read lease, with a deterministic test of a frozen owner and the takeover wait. |
 

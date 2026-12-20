@@ -239,6 +239,20 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
         await publisher.WaitForAppliedAsync(eventId, cancellation).ConfigureAwait(false);
     }
 
+    /// <summary>Completes once this node's database made visible every event the data topic had accepted when the call
+    /// started (<see cref="EventPublisher.CatchUpAsync"/>), awaiting <see cref="Ready"/> first while the node is
+    /// starting.</summary>
+    public ValueTask<ulong> CatchUpAsync(CancellationToken cancellation = default) =>
+        ActivePublisherForCaller() is { } publisher
+            ? publisher.CatchUpAsync(cancellation)
+            : CatchUpWhenReadyAsync(cancellation);
+
+    async ValueTask<ulong> CatchUpWhenReadyAsync(CancellationToken cancellation)
+    {
+        var publisher = await Ready.WaitAsync(cancellation).ConfigureAwait(false);
+        return await publisher.CatchUpAsync(cancellation).ConfigureAwait(false);
+    }
+
     /// <summary>Waits until this node is ready, then runs <paramref name="action"/> once per activated local leader
     /// session until <paramref name="cancellation"/> is cancelled or the node stops. Cancels the callback's token on
     /// fencing, lease expiry, handoff or shutdown. Normal callback completion waits for the next leader session;

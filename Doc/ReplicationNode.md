@@ -89,11 +89,13 @@ Add `.WithBTDBQuery()` to an endpoint or route group, or decorate an MVC Control
 gRPC service with `[BTDBQuery]`, to open a BTDB query scope automatically (and answer 503 when not ready), then use
 `Ambient.Relation<T>()` for reads, `Ambient.PublishAndWaitEventAsync` (or injected `IEventPublisher`) for writes and
 `BackendActions.EnqueueAsync` for actions directly inside the handler. Both `Ambient.Publish*` and `IEventPublisher`
-refresh an active query scope's read snapshot after an event is consumed; call `Ambient.TemporaryCloseTransaction()`
-before slow external I/O or streaming blob reads so a read snapshot is not held open across long waits. Add
-`.WithBTDBExceptionMapping()` to map `ArgumentException` to `400 Bad Request`, `EventTooLargeException` to
-`413 Payload Too Large`, and detached `TimeoutException` (wrapping `EventConsumptionStoppedException`) to
-`503 Service Unavailable`.
+refresh an active query scope's read snapshot after an event is consumed. Call `Ambient.CatchUpAsync()` before a read
+that must see a write made through another node, such as a fetch after a push that the load balancer sent elsewhere:
+it waits until this node has every event the cluster had accepted (`ReplicationEventSourcing.md`). Call
+`Ambient.TemporaryCloseTransaction()` before slow external I/O or streaming blob reads so a read snapshot is not held
+open across long waits. Add `.WithBTDBExceptionMapping()` to map `ArgumentException` to `400 Bad Request`,
+`EventTooLargeException` to `413 Payload Too Large`, and detached `TimeoutException` (wrapping
+`EventConsumptionStoppedException`) to `503 Service Unavailable`.
 
 For background services or manual control:
 
@@ -103,12 +105,12 @@ For background services or manual control:
   `LastAppliedEventId` returns the current cursor (0 before startup).
 - `StartQueryAsync` opens a query scope (zero-allocation fast path once started, otherwise awaits `Ready` first);
   `TryStartQuery(out var scope)` opens a query scope only while `IsReady`.
-- `BTDBNode` itself implements `IEventPublisher` (`PublishAsync`, `PublishAndWaitAsync`, `WaitForAppliedAsync`, also
-  registered as `IEventPublisher` in DI), and binds `BackendActions.DefaultPublisher` so `BackendActions.EnqueueAsync` /
-  `CancelAsync` / `SuspendAsync` also work outside an ambient query scope. Inside an `IBTDBNodeInitializer`,
-  `StartQueryAsync` and `IEventPublisher` methods dispatch directly to the running publisher without deadlocking on
-  `Ready` (note that every node in a cluster runs initializers on startup, so published seed events should be
-  idempotent).
+- `BTDBNode` itself implements `IEventPublisher` (`PublishAsync`, `PublishAndWaitAsync`, `WaitForAppliedAsync`,
+  `CatchUpAsync`, also registered as `IEventPublisher` in DI), and binds `BackendActions.DefaultPublisher` so
+  `BackendActions.EnqueueAsync` / `CancelAsync` / `SuspendAsync` also work outside an ambient query scope. Inside an
+  `IBTDBNodeInitializer`, `StartQueryAsync` and `IEventPublisher` methods dispatch directly to the running publisher
+  without deadlocking on `Ready` (note that every node in a cluster runs initializers on startup, so published seed
+  events should be idempotent).
 - `RunWhileLeaderAsync` waits for readiness and runs a leader callback once per leader session, stopping cleanly on
   node shutdown as well as caller cancellation.
 - `WatchChangesAsync(heartbeatInterval, cancellation)` yields `NodeChangeNotification(EventId, IsHeartbeat)` items for
