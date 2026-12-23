@@ -2,6 +2,8 @@
 
 ## [unreleased]
 
+## 36.18.1
+
 ### Fixed
 
 - `BTreeKeyValueDB`: two interrupted compactions in a row no longer leave a database that cannot be opened. The first one marked transaction logs for removal, and the second one deleted them before a new key index existed. When it was interrupted as well, opening failed with "No valid Kvi and lowest Trl in chain is not first".
