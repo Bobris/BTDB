@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Threading;
@@ -25,6 +26,73 @@ public class DiskChunkCacheTest
     ByteBuffer CalcHash(byte[] bytes)
     {
         return ByteBuffer.NewAsync(_hashAlg.Value.ComputeHash(bytes));
+    }
+
+    /// Runs a hook after each read of compaction.
+    sealed class CompactionReadHookingCollection(IFileCollection inner) : IFileCollection
+    {
+        public volatile Action? AfterRead;
+
+        sealed class File(IFileCollectionFile file, CompactionReadHookingCollection owner) : IFileCollectionFile
+        {
+            public uint Index => file.Index;
+            public IMemReader GetExclusiveReader() => file.GetExclusiveReader();
+            public void AdvisePrefetch() => file.AdvisePrefetch();
+
+            public void RandomRead(Span<byte> data, ulong position, bool doNotCache)
+            {
+                file.RandomRead(data, position, doNotCache);
+                if (doNotCache) owner.AfterRead?.Invoke();
+            }
+
+            public IMemWriter GetAppenderWriter() => file.GetAppenderWriter();
+            public IMemWriter GetExclusiveAppenderWriter() => file.GetExclusiveAppenderWriter();
+            public void HardFlush() => file.HardFlush();
+            public void HardFlushTruncateSwitchToReadOnlyMode() => file.HardFlushTruncateSwitchToReadOnlyMode();
+            public void HardFlushTruncateSwitchToDisposedMode() => file.HardFlushTruncateSwitchToDisposedMode();
+            public ulong GetSize() => file.GetSize();
+            public void Remove() => file.Remove();
+        }
+
+        IFileCollectionFile? Wrap(IFileCollectionFile? file) => file == null ? null : new File(file, this);
+        public IFileCollectionFile AddFile(string? humanHint) => Wrap(inner.AddFile(humanHint))!;
+        public uint GetCount() => inner.GetCount();
+        public IFileCollectionFile? GetFile(uint index) => Wrap(inner.GetFile(index));
+        public IEnumerable<IFileCollectionFile> Enumerate() => inner.Enumerate().Select(f => Wrap(f)!);
+        public void ConcurrentTemporaryTruncate(uint index, uint offset) { }
+        public void Dispose() => inner.Dispose();
+    }
+
+    [Fact]
+    public void ContentReadWhileCompactionMovesItStaysCached()
+    {
+        using var files = new CompactionReadHookingCollection(new InMemoryFileCollection());
+        using var cache = new DiskChunkCache(files, 20, 200_000);
+        ByteBuffer HashOf(int i) => CalcHash(BitConverter.GetBytes(i));
+        var content = ByteBuffer.NewAsync(new byte[1000]);
+        var moves = 0;
+        files.AfterRead = () =>
+        {
+            Interlocked.Increment(ref moves);
+            cache.Get(HashOf(0));
+        };
+        cache.Put(HashOf(0), content);
+        for (var i = 0; i < 20; i++) cache.Get(HashOf(0));
+        for (var i = 1; i < 600; i++)
+        {
+            cache.Put(HashOf(i), content);
+            // The file with the first content must be the least used one, so it is the one whose content moves
+            if (i > 30)
+                for (var j = 0; j < 3; j++) cache.Get(HashOf(i));
+            if (i % 22 == 0) Thread.Sleep(20);
+        }
+
+        SpinWait.SpinUntil(() => Volatile.Read(ref moves) > 0, TimeSpan.FromSeconds(10));
+        Assert.NotEqual(0, moves);
+        Thread.Sleep(200);
+        files.AfterRead = null;
+        cache.Put(HashOf(0), content);
+        Assert.Equal(1000, cache.Get(HashOf(0)).Result.Length);
     }
 
     // Value files written before values had checksums are dropped: the cache starts empty instead of trusting them.

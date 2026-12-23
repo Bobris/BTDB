@@ -42,6 +42,10 @@ public interface IConstraint
     // Will be called only for Prefix and Exact MatchTypes, for Exact it have to write full part of key
     public void WritePrefix(ref MemWriter writer, in MemWriter buffer);
 
+    // return true only if Prefix MatchType matches every key starting with written prefix, so Match does not need to be
+    // called at all. Operations working only with key prefixes refuse constraints which return false.
+    public bool IsPrefixSufficient() => false;
+
     // return true if match was successful and in ALL CASES SKIP reader after this field
     // when MatchType is Exact this method does not need to be called at all if part of key matches written prefix
     public MatchResult Match(ref MemReader reader, in MemWriter buffer);
@@ -55,6 +59,7 @@ public abstract class Constraint<T> : IConstraint
 {
     public virtual bool IsAnyConstraint() => false;
     public abstract bool IsSimpleExact();
+    public virtual bool IsPrefixSufficient() => false;
 
     public abstract IConstraint.MatchType Prepare(ref MemWriter buffer);
     public abstract void WritePrefix(ref MemWriter writer, in MemWriter buffer);
@@ -1240,6 +1245,7 @@ public class ConstraintStringStartsWith : Constraint<string>
     readonly uint _highSurrogate;
 
     public override bool IsSimpleExact() => false;
+    public override bool IsPrefixSufficient() => _highSurrogate == 0;
 
     public ConstraintStringStartsWith(string value)
     {

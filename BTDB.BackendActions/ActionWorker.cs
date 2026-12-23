@@ -194,7 +194,8 @@ internal sealed class ActionWorker(BackendActions actions, EventPublisher publis
         void End(ActionCancellationReason reason)
         {
             Interlocked.CompareExchange(ref _reason, (int)reason, 0);
-            _cancel.Cancel();
+            // Callbacks registered by the handler can throw or block, which must not reach the worker or the timer.
+            _ = _cancel.CancelAsync();
         }
 
         // An acknowledged interruption publishes no outcome; a cancellation finishes as Cancelled.

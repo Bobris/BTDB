@@ -150,6 +150,9 @@ public class RelationDiagnosticsCoverageTests : GeneratorTestsBase
         ["RemoveWithSizesByIdValidatesConstraints"] =
             ("(ulong Count, ulong KeySizes, ulong ValueSizes) RemoveWithSizesById(Constraint<ulong> companyId);",
                 "BTDB0014"),
+        ["RemoveWithSizesByIdIsNotAllowedWithSecondaryIndexes"] =
+            ("(ulong Count, ulong KeySizes, ulong ValueSizes) RemoveWithSizesById(Constraint<ulong> tenantId);",
+                "BTDB0037"),
         ["ShallowUpsertWithSizesIsNotAllowedWithSecondaryIndexes"] =
             ("(bool Inserted, uint KeySize, uint OldValueSize, uint NewValueSize) ShallowUpsertWithSizes(Person person);",
                 "BTDB0037"),

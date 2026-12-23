@@ -566,13 +566,17 @@ public class RelationInfo
                         break;
                     }
 
-                    if (isPrimaryKeyField) continue;
+                    anyNeedsCtx |= srcFieldInfo.Handler!.NeedsCtx();
+                    if (isPrimaryKeyField)
+                    {
+                        // Older version of value still contains the field which was moved into the key since then
+                        loaders.Add((_, ref reader, ctx) => { srcFieldInfo.Handler!.Skip(ref reader, ctx); });
+                        continue;
+                    }
 
                     var field = metadata.Fields.FirstOrDefault(f => f.Name == srcFieldInfo.Name);
-                    anyNeedsCtx |= srcFieldInfo.Handler!.NeedsCtx();
                     if (field != null)
                     {
-                        loadedProps.Add(srcFieldInfo.Name);
                         var fieldType = field.Type;
 
                         FieldHandlerLoad handlerLoad;
@@ -587,6 +591,8 @@ public class RelationInfo
                             loaders.Add((_, ref reader, ctx) => { srcFieldInfo.Handler!.Skip(ref reader, ctx); });
                             continue;
                         }
+
+                        loadedProps.Add(srcFieldInfo.Name);
                         if (field.PropRefSetter == null)
                         {
                             var offset = field.ByteOffset!.Value;
@@ -1083,7 +1089,8 @@ public class RelationInfo
         {
             for (int i = pkFieldsUnique; i < pkFields.Length; i++)
             {
-                if (!ArePrimaryKeyFieldsCompatible(pkFields.Span[i].Handler!, prevPkFields.Span[i].Handler!))
+                if (!ArePrimaryKeyFieldsCompatible(pkFields.Span[i].Handler!, prevPkFields.Span[i].Handler!) ||
+                    IsMoved(i))
                     goto NeedRebuild;
             }
 
@@ -1092,10 +1099,18 @@ public class RelationInfo
 
         NeedRebuild:
 
+        // Content of fields moved from the key exists only there, so it must be stored into the value as well
+        var valueNeedsRewrite = false;
+        for (var i = prevPkFieldsUnique; i < prevPkFields.Length; i++)
+        {
+            valueNeedsRewrite |= HasStoredField(info.Fields, prevPkFields.Span[i].Name);
+        }
+
         ItemLoaderInfos.Add(new(this, _clientType, prevPkFields));
         var enumeratorType = typeof(RelationEnumerator<>).MakeGenericType(_clientType);
         using var cursor = tr.KeyValueDBTransaction.CreateCursor();
         var keyWriter = new MemWriter();
+        var valueWriter = new MemWriter();
 
         foreach (var obj in (IEnumerable)Activator.CreateInstance(enumeratorType, tr, this, Prefix,
                      (int)ItemLoaderInfos.Count - 1)!)
@@ -1103,12 +1118,39 @@ public class RelationInfo
             keyWriter.WriteBlock(Prefix);
             var lenOfPkWoInKeyValues = PrimaryKeysSaver(tr, ref keyWriter, obj);
             var keyBytes = keyWriter.GetSpan();
-            cursor.UpdateKeySuffix(keyBytes, (uint)lenOfPkWoInKeyValues);
+            // Without any InKeyValue field the whole new key is the unique part of the old one
+            if (lenOfPkWoInKeyValues == 0) lenOfPkWoInKeyValues = keyBytes.Length;
+            var updateResult = cursor.UpdateKeySuffix(keyBytes, (uint)lenOfPkWoInKeyValues);
+            if (valueNeedsRewrite && updateResult is UpdateKeySuffixResult.Updated or UpdateKeySuffixResult.NothingToDo)
+            {
+                RewriteValue(tr, cursor, keyBytes, ref valueWriter, obj);
+            }
+
             keyWriter.Reset();
         }
 
         ItemLoaderInfos.RemoveAt(^1);
         return;
+
+        // Same named field elsewhere in the other version means that content moved, otherwise it is just a rename
+        bool IsMoved(int index)
+        {
+            var newName = pkFields.Span[index].Name;
+            var prevName = prevPkFields.Span[index].Name;
+            return newName != prevName &&
+                   (HasStoredField(pkFields, prevName) || HasStoredField(info.Fields, prevName) ||
+                    HasStoredField(prevPkFields, newName) || HasStoredField(previousInfo.Fields, newName));
+        }
+
+        static bool HasStoredField(ReadOnlyMemory<TableFieldInfo> fields, string name)
+        {
+            foreach (var field in fields.Span)
+            {
+                if (!field.Computed && field.Name == name) return true;
+            }
+
+            return false;
+        }
 
         int CountNonInKeyValues(ReadOnlyMemory<TableFieldInfo> fields)
         {
@@ -1121,6 +1163,31 @@ public class RelationInfo
 
             return res;
         }
+    }
+
+    void RewriteValue(IInternalObjectDBTransaction tr, IKeyValueDBCursor cursor, ReadOnlySpan<byte> keyBytes,
+        ref MemWriter valueWriter, object obj)
+    {
+        valueWriter.WriteVUInt32(ClientTypeVersion);
+        ValueSaver(tr, ref valueWriter, obj);
+        var valueBytes = valueWriter.GetSpan();
+        var buffer = Span<byte>.Empty;
+        var oldValueBytes = cursor.GetValueSpan(ref buffer, true);
+        cursor.CreateOrUpdateKeyValue(keyBytes, valueBytes);
+
+        FreeContentOldDict.Clear();
+        FindUsedObjectsToFree(tr, oldValueBytes, FreeContentOldDict);
+        if (FreeContentOldDict.Count > 0)
+        {
+            FreeContentNewDict.Clear();
+            FindUsedObjectsToFree(tr, valueBytes, FreeContentNewDict);
+            foreach (var dictId in FreeContentOldDict)
+            {
+                if (!FreeContentNewDict.Contains(dictId)) FreeIDictionary(tr, dictId);
+            }
+        }
+
+        valueWriter.Reset();
     }
 
     static bool ArePrimaryKeyFieldsCompatible(IFieldHandler newHandler, IFieldHandler previousHandler)
@@ -1450,7 +1517,7 @@ public class RelationInfo
                             Saver = saver,
                             Getter = propRefGetter,
                             Ctx = ctx,
-                            Writer = writer
+                            Writer = ref writer
                         };
 
                         stackAllocator(ref Unsafe.As<FieldSaverCtx, byte>(ref fieldSaverCtx),

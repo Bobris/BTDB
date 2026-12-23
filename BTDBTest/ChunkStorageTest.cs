@@ -127,16 +127,21 @@ public class ChunkStorageTest : IDisposable
                 Assert.Equal([i, i], (await tr.Get(CalcHash([i]))).ToByteArray());
     }
 
-    [Fact]
-    public async Task OnDiskItKeepsContentStoredInSeveralTransactionsAcrossReopen()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OnDiskItKeepsContentStoredInSeveralTransactionsAcrossReopen(bool memoryMapped)
     {
+        IFileCollection Files(string path) =>
+            memoryMapped ? new OnDiskMemoryMappedFileCollection(path) : new OnDiskFileCollection(path);
+
         var directory = Path.Combine(Path.GetTempPath(), "btdb-chunks-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
         try
         {
             for (var round = 0; round < 2; round++)
             {
-                using var files = new OnDiskFileCollection(directory);
+                using var files = Files(directory);
                 using var db = new BTreeKeyValueDB(files);
                 var storage = db.GetSubDB<IChunkStorage>(1);
                 for (var i = (byte)(round * 3); i < round * 3 + 3; i++)
@@ -147,7 +152,7 @@ public class ChunkStorageTest : IDisposable
                         Assert.Equal([i, i], (await tr.Get(CalcHash([i]))).ToByteArray());
             }
 
-            using (var files = new OnDiskFileCollection(directory))
+            using (var files = Files(directory))
             using (var db = new BTreeKeyValueDB(files))
             using (var tr = db.GetSubDB<IChunkStorage>(1).StartTransaction())
                 for (byte i = 0; i < 6; i++)

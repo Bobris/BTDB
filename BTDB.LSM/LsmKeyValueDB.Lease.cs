@@ -408,13 +408,20 @@ public sealed partial class LsmKeyValueDB
     /// compactions are left to the next writer; a compaction running now is abandoned.
     public async ValueTask ReleaseWriterLeaseAsync(CancellationToken cancellation = default)
     {
+        // Waits for a running takeover; a reader must not wait for the writer slot.
+        await _modeLock.WaitAsync(cancellation);
+        var isWriter = _isWriter;
+        _modeLock.Release();
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (!isWriter) return;
+        // Holding the writer slot keeps commits out while the WAL drains. It is taken before the mode lock, because a
+        // spilled commit holding the slot can finish only after LoseWriterAsync gets the mode lock when the lease is lost.
+        using var slot = await TakeWriterSlotAsync(cancellation);
         await _modeLock.WaitAsync(cancellation);
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (!_isWriter) return;
-            // Holding the writer slot keeps commits out while the WAL drains.
-            using var slot = await TakeWriterSlotAsync(cancellation);
             await _refreshLock.WaitAsync(CancellationToken.None);
             try
             {

@@ -20,6 +20,10 @@ interface IKeyValueDBInternal : IKeyValueDB
 
     long GetGeneration(uint fileId);
 
+    // Compactor sets it when it marks TRL from which the newest KVI can still start, creation of a newer KVI clears it.
+    // Unknown files must not be deleted meanwhile, even by next compaction when the one which marked them did not finish.
+    bool TransactionLogsWaitForKeyIndex { get; set; }
+
     // Returns true if any marked file was TRL
     bool MarkAsUnknown(IEnumerable<uint> fileIds);
     IFileCollectionWithFileInfos FileCollection { get; }

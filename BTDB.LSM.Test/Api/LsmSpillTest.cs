@@ -355,4 +355,127 @@ public class LsmSpillTest
         Assert.Equal(model, Content(before));
         Assert.Equal(changed, Content(db));
     }
+
+    /// Lets a test act before an object is created and take the writer lease away.
+    sealed class LosingLeaseStorage(InMemoryLsmStorage inner) : ILsmStorage
+    {
+        public volatile Func<string, Task>? BeforeCreate;
+        public volatile bool LoseLease;
+
+        public async ValueTask<LsmWriteOutcome> CreateAsync(string key, ReadOnlyMemory<byte> content, CancellationToken cancellation)
+        {
+            if (BeforeCreate is { } hook) await hook(key);
+            return await inner.CreateAsync(key, content, cancellation);
+        }
+
+        public async ValueTask<bool> RenewLeaseAsync(string key, string leaseId, TimeSpan duration, CancellationToken cancellation)
+        {
+            if (!LoseLease) return await inner.RenewLeaseAsync(key, leaseId, duration, cancellation);
+            await inner.ReleaseLeaseAsync(key, leaseId, cancellation);
+            return false;
+        }
+
+        public ValueTask<byte[]?> TryReadAsync(string key, CancellationToken cancellation) => inner.TryReadAsync(key, cancellation);
+        public ValueTask ReadRangeAsync(string key, long offset, Memory<byte> destination, CancellationToken cancellation) => inner.ReadRangeAsync(key, offset, destination, cancellation);
+        public void ReadRange(string key, long offset, Span<byte> destination) => inner.ReadRange(key, offset, destination);
+        public IAsyncEnumerable<LsmObjectInfo> ListAsync(string prefix, CancellationToken cancellation) => inner.ListAsync(prefix, cancellation);
+        public ValueTask DeleteAsync(string key, CancellationToken cancellation) => inner.DeleteAsync(key, cancellation);
+        public ValueTask<bool> TryAcquireLeaseAsync(string key, string leaseId, TimeSpan duration, CancellationToken cancellation) => inner.TryAcquireLeaseAsync(key, leaseId, duration, cancellation);
+        public ValueTask ReleaseLeaseAsync(string key, string leaseId, CancellationToken cancellation) => inner.ReleaseLeaseAsync(key, leaseId, cancellation);
+    }
+
+    static LsmKeyValueDBOptions ShortLease(ILsmStorage storage, InMemoryLsmStorage inner) => Options(inner, true) with
+    {
+        Storage = storage, AcquireWriterLeaseOnOpen = true, TargetFileSize = 16 * 1024,
+        LeaseDuration = TimeSpan.FromSeconds(1.5), LeaseSafetyMargin = TimeSpan.FromMilliseconds(300),
+        LeaseRetryInterval = TimeSpan.FromMilliseconds(50)
+    };
+
+    static async Task UntilAsync(Func<bool> predicate)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        while (!predicate()) await Task.Delay(5, timeout.Token);
+    }
+
+    [Fact]
+    public async Task SpilledCommitFailsWhenItsInstanceLostTheLeaseAndGotItBack()
+    {
+        var inner = new InMemoryLsmStorage();
+        var storage = new LosingLeaseStorage(inner);
+        var random = new Random(4);
+        using var db = await LsmKeyValueDB.OpenAsync(ShortLease(storage, inner));
+        var model = await WriteBase(db, random);
+        await db.FlushAsync();
+        var tr = await db.StartWritingTransaction();
+        WriteLarge(tr, random, new(model, StringComparer.Ordinal));
+        var creates = 0;
+        // The second table the commit creates is one of the last merge
+        storage.BeforeCreate = async key =>
+        {
+            if (!key.StartsWith("tables/", StringComparison.Ordinal) || Interlocked.Increment(ref creates) != 2) return;
+            storage.BeforeCreate = null;
+            storage.LoseLease = true;
+            await UntilAsync(() => !db.HoldsWriterLease);
+            storage.LoseLease = false;
+            using (var other = await LsmKeyValueDB.OpenAsync(ShortLease(inner, inner)))
+            {
+                using var change = await other.StartWritingTransaction();
+                using var cursor = change.CreateCursor();
+                cursor.CreateOrUpdateKeyValue([255, 255], [7]);
+                model["FFFF"] = "07";
+                change.Commit();
+                await other.FlushAsync();
+            }
+
+            await db.AcquireWriterLeaseAsync();
+        };
+        var error = await Record.ExceptionAsync(() => Task.Run(tr.Commit).WaitAsync(TimeSpan.FromSeconds(60)));
+        tr.Dispose();
+        Assert.Null(storage.BeforeCreate);
+        Assert.IsType<LsmWriterFencedException>(error);
+        Assert.Equal(model, Content(db));
+        using (var next = await db.StartWritingTransaction())
+        {
+            using var cursor = next.CreateCursor();
+            cursor.CreateOrUpdateKeyValue([255, 254], [8]);
+            model["FFFE"] = "08";
+            next.Commit();
+        }
+
+        await db.FlushAsync();
+        using var reader = await LsmKeyValueDB.OpenAsync(Options(inner, false));
+        Assert.Equal(model, Content(reader));
+    }
+
+    [Fact]
+    public async Task ReleasingTheLeaseDuringASpilledCommitWhoseLeaseIsLostDoesNotHang()
+    {
+        var inner = new InMemoryLsmStorage();
+        var storage = new LosingLeaseStorage(inner);
+        var random = new Random(5);
+        var db = await LsmKeyValueDB.OpenAsync(ShortLease(storage, inner));
+        var model = await WriteBase(db, random);
+        await db.FlushAsync();
+        var tr = await db.StartWritingTransaction();
+        WriteLarge(tr, random, new(model, StringComparer.Ordinal));
+        await Task.Delay(300);
+        var release = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
+        storage.BeforeCreate = async key =>
+        {
+            if (!key.StartsWith("manifest/", StringComparison.Ordinal)) return;
+            storage.BeforeCreate = null;
+            release.SetResult(Task.Run(async () => await db.ReleaseWriterLeaseAsync()));
+            await Task.Delay(200);
+            storage.LoseLease = true;
+            await Task.Delay(800);
+            using var other = await LsmKeyValueDB.OpenAsync(ShortLease(inner, inner));
+            Assert.True(other.HoldsWriterLease);
+        };
+        var error = await Record.ExceptionAsync(() => Task.Run(tr.Commit).WaitAsync(TimeSpan.FromSeconds(20)));
+        Assert.IsType<LsmWriterFencedException>(error);
+        tr.Dispose();
+        await (await release.Task).WaitAsync(TimeSpan.FromSeconds(20));
+        Assert.False(db.HoldsWriterLease);
+        db.Dispose();
+    }
 }

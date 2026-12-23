@@ -292,10 +292,7 @@ public class ODBDictionaryFieldHandler : IFieldHandler, IFieldHandlerWithNestedF
     public unsafe FieldHandlerInit Init()
     {
         var configuration = ODBDictionaryConfiguration.Get(GetOrCreateConfigurationId());
-        var collectionMetadata = ReflectionMetadata.FindCollectionByType(_type);
-        if (collectionMetadata == null)
-            throw new BTDBException("Cannot find collection metadata for " + _type.ToSimpleName());
-        var creator = collectionMetadata.ODBCreator;
+        var creator = ODBCollectionCreator.Find(_type);
         return (ctx, ref value) =>
         {
             var transaction = ((IDBReaderCtx)ctx!).GetTransaction();
@@ -331,10 +328,7 @@ public class ODBDictionaryFieldHandler : IFieldHandler, IFieldHandlerWithNestedF
             var instanceType = typeof(ODBDictionary<,>).MakeGenericType(genericArguments);
             var configurationId = GetConfigurationId(asType, typeConverterFactory);
             var configuration = ODBDictionaryConfiguration.Get(configurationId);
-            var collectionMetadata = ReflectionMetadata.FindCollectionByType(asType);
-            if (collectionMetadata == null)
-                throw new BTDBException("Cannot find collection metadata for " + asType.ToSimpleName());
-            var creator = collectionMetadata.ODBCreator;
+            var creator = ODBCollectionCreator.Find(asType);
             return (ref reader, ctx, ref value) =>
             {
                 var dictId = reader.ReadVUInt64();
@@ -345,18 +339,23 @@ public class ODBDictionaryFieldHandler : IFieldHandler, IFieldHandlerWithNestedF
 
         if (asType.IsGenericType && asType.GetGenericTypeDefinition() == typeof(Dictionary<,>))
         {
-            var genericArguments = asType.GetGenericArguments();
-            // Nested persistent dictionaries must be read in their stored form before eager conversion.
-            if (_valuesHandler is ODBDictionaryFieldHandler && genericArguments[1].IsGenericType &&
-                genericArguments[1].GetGenericTypeDefinition() == typeof(Dictionary<,>))
-                genericArguments[1] = _valuesHandler.HandledType()!;
-            return this.BuildConvertingLoader(typeof(IDictionary<,>).MakeGenericType(genericArguments), asType,
-                typeConverterFactory);
+            return this.BuildConvertingLoader(PersistentFormOf(asType), asType, typeConverterFactory);
         }
 
         return this.BuildConvertingLoader(
             typeof(IDictionary<,>).MakeGenericType(_keysHandler.HandledType()!, _valuesHandler.HandledType()!), asType,
             typeConverterFactory);
+    }
+
+    // Nested persistent dictionaries must be read as persistent before eager conversion. Their readers convert keys and
+    // values to the wanted types, the eager conversion does not convert keys.
+    Type PersistentFormOf(Type eagerDictionaryType)
+    {
+        var genericArguments = eagerDictionaryType.GetGenericArguments();
+        if (_valuesHandler is ODBDictionaryFieldHandler nested && genericArguments[1].IsGenericType &&
+            genericArguments[1].GetGenericTypeDefinition() == typeof(Dictionary<,>))
+            genericArguments[1] = nested.PersistentFormOf(genericArguments[1]);
+        return typeof(IDictionary<,>).MakeGenericType(genericArguments);
     }
 
     public void Skip(ref MemReader reader, IReaderCtx? ctx)
@@ -371,10 +370,7 @@ public class ODBDictionaryFieldHandler : IFieldHandler, IFieldHandlerWithNestedF
                                     " is not compatible with ODBDictionaryFieldHandler.Save");
         var configurationId = GetConfigurationId(asType, typeConverterFactory);
         var configuration = ODBDictionaryConfiguration.Get(configurationId);
-        var collectionMetadata = ReflectionMetadata.FindCollectionByType(asType);
-        if (collectionMetadata == null)
-            throw new BTDBException("Cannot find collection metadata for " + asType.ToSimpleName());
-        var creator = collectionMetadata.ODBCreator;
+        var creator = ODBCollectionCreator.Find(asType);
         return (ref writer, ctx, ref value) =>
         {
             var writerCtx = (IDBWriterCtx)ctx!;

@@ -741,6 +741,7 @@ public class BTreeKeyValueDB : IHaveSubDB, IKeyValueDBInternal
         try
         {
             var idxFileId = CreateKeyIndexFile((IRootNode)root, cancellation, fullSpeed);
+            _transactionLogsWaitForKeyIndex = false;
             MarkAsUnknown(_fileCollection.FileInfos.Where(p =>
                 p.Value.FileType == KVFileType.KeyIndex && p.Key != idxFileId &&
                 p.Value.Generation != preserveKeyIndexGeneration).Select(p => p.Key));
@@ -1566,6 +1567,12 @@ public class BTreeKeyValueDB : IHaveSubDB, IKeyValueDBInternal
             // Released for good, not replaced by a newer one.
             ObjectDisposedException.ThrowIf(_disposed, this);
         }
+    }
+
+    bool IKeyValueDBInternal.TransactionLogsWaitForKeyIndex
+    {
+        get => _transactionLogsWaitForKeyIndex;
+        set => _transactionLogsWaitForKeyIndex = value;
     }
 
     bool IKeyValueDBInternal.MarkAsUnknown(IEnumerable<uint> fileIds)
@@ -2581,14 +2588,29 @@ public class BTreeKeyValueDB : IHaveSubDB, IKeyValueDBInternal
         _writerWithTransactionLog.WriteBlock(secondKeySuffix);
     }
 
+    volatile bool _transactionLogsWaitForKeyIndex;
+
     uint CreateKeyIndexFile(IRootNode root, CancellationToken cancellation, bool fullSpeed)
     {
         var file = FileCollection.AddFile("kvi");
         if (root.TrLogFileId != 0)
             FileCollection.ConcurentTemporaryTruncate(root.TrLogFileId, root.TrLogOffset);
-        var (keyIndex, originalSize, elapsedMs, _) = WriteKeyIndexFile(root, file.GetExclusiveAppenderWriter(),
-            IsReplication ? 0 : FileCollection.NextGeneration(), cancellation, fullSpeed, null);
-        file.HardFlushTruncateSwitchToDisposedMode();
+        FileKeyIndex keyIndex;
+        ulong originalSize;
+        ulong elapsedMs;
+        try
+        {
+            (keyIndex, originalSize, elapsedMs, _) = WriteKeyIndexFile(root, file.GetExclusiveAppenderWriter(),
+                IsReplication ? 0 : FileCollection.NextGeneration(), cancellation, fullSpeed, null);
+            file.HardFlushTruncateSwitchToDisposedMode();
+        }
+        catch
+        {
+            // Without info nothing else would remove the incomplete file until the next open
+            file.Remove();
+            throw;
+        }
+
         FileCollection.SetInfo(file.Index, keyIndex);
         Logger?.KeyValueIndexCreated(file.Index, keyIndex.KeyValueCount, file.GetSize(),
             TimeSpan.FromMilliseconds(elapsedMs), originalSize);
@@ -2767,7 +2789,8 @@ public class BTreeKeyValueDB : IHaveSubDB, IKeyValueDBInternal
                 if (restartKey != null)
                 {
                     cursor.Find(restartKey);
-                    cursor.MovePrevious();
+                    // Everything before the restart key could be erased in the meantime
+                    if (!cursor.MovePrevious()) cursor.MoveNext();
                 }
                 else
                 {

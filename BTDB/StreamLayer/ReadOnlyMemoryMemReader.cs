@@ -8,6 +8,7 @@ public class ReadOnlyMemoryMemReader : IMemReader, IDisposable
 {
     ReadOnlyMemory<byte> _memory;
     MemoryHandle _pin;
+    bool _disposed;
 
     public ReadOnlyMemoryMemReader(ReadOnlyMemory<byte> memory)
     {
@@ -49,6 +50,7 @@ public class ReadOnlyMemoryMemReader : IMemReader, IDisposable
 
     public void SetCurrentPosition(ref MemReader memReader, long position)
     {
+        if ((ulong)position > (ulong)(memReader.End - memReader.Start)) PackUnpack.ThrowEndOfStreamException();
         memReader.Current = memReader.Start + (nint)position;
     }
 
@@ -79,17 +81,16 @@ public class ReadOnlyMemoryMemReader : IMemReader, IDisposable
         GC.SuppressFinalize(this);
         _pin.Dispose();
         _memory = default;
+        _disposed = true;
     }
 
     public void Reset(ReadOnlyMemory<byte> memory)
     {
-        if (_memory.Length == 0)
+        _pin.Dispose();
+        if (_disposed)
         {
+            _disposed = false;
             GC.ReRegisterForFinalize(this);
-        }
-        else
-        {
-            _pin.Dispose();
         }
 
         _memory = memory;

@@ -179,6 +179,13 @@ public sealed class RawData
             return (metadata3.OffsetNext, metadata3.OffsetKey, metadata3.OffsetValue, metadata3.SizeOfEntry);
         }
 
+        if (RuntimeFeature.IsDynamicCodeSupported)
+        {
+            var offsets = (uint[])typeof(DictionaryEntryLayout<,>).MakeGenericType(keyType, valueType)
+                .GetMethod("Offsets")!.Invoke(null, null)!;
+            return (offsets[0], offsets[1], offsets[2], offsets[3]);
+        }
+
         throw new BTDBException("Cannot find metadata for Dictionary<" + keyType.ToSimpleName() + ", " +
                                 valueType.ToSimpleName() + ">");
     }
@@ -441,6 +448,31 @@ public sealed class RawData
     {
         return !RawData.MethodTableOf(type).ContainsGCPointers &&
                RawData.GetSizeAndAlign(type).Size <= 16;
+    }
+}
+
+static class DictionaryEntryLayout<TKey, TValue>
+{
+#pragma warning disable CS0649 // Only its layout is used
+    // Same fields as Dictionary<TKey, TValue>.Entry, so the runtime lays them out equally
+    struct Entry
+    {
+        public uint HashCode;
+        public int Next;
+        public TKey Key;
+        public TValue Value;
+    }
+#pragma warning restore CS0649
+
+    public static uint[] Offsets()
+    {
+        var v = default(Entry);
+        ref var s = ref Unsafe.As<Entry, byte>(ref v);
+        return
+        [
+            RawData.OffsetOf(ref s, ref v.Next), RawData.OffsetOf(ref s, ref v.Key), RawData.OffsetOf(ref s, ref v.Value),
+            (uint)Unsafe.SizeOf<Entry>()
+        ];
     }
 }
 

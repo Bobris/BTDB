@@ -291,6 +291,11 @@ public class HourlyOrder : ActionInput<OrderResult>;
 [BackendAction(Priority = ActionPriority.Idle)]
 public class IdleOrder : ActionInput<OrderResult>;
 
+public class ThrowingCancellationOrder : ActionInput
+{
+    public bool Timeout { get; set; }
+}
+
 /// <summary>A SlowOrder without a concurrency limit.</summary>
 public class WaitingOrder : SlowOrder;
 

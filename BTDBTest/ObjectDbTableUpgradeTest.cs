@@ -479,7 +479,7 @@ public class ObjectDbTableUpgradeTest : IDisposable
     {
         [PrimaryKey(1)] public ulong Id { get; set; }
 
-        public Dictionary<SimpleEnumV3, int>? E { get; set; }
+        public Dictionary<Guid, int>? E { get; set; }
     }
 
     public interface IOdbEnumsInKeys2Table : IRelation<OdbEnumsInKeys2>
@@ -543,7 +543,7 @@ public class ObjectDbTableUpgradeTest : IDisposable
             var eTable = creator(tr);
             Assert.Single(eTable);
             Assert.Null(eTable.First().E);
-            var e = new OdbEnumsInKeys2 { Id = 1, E = new Dictionary<SimpleEnumV3, int> { { SimpleEnumV3.Four, 1 } } };
+            var e = new OdbEnumsInKeys2 { Id = 1, E = new Dictionary<Guid, int> { { Guid.NewGuid(), 1 } } };
             eTable.Upsert(e);
             tr.Commit();
         }

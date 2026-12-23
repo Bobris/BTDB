@@ -408,6 +408,10 @@ class InMemoryKeyValueDBCursor : IKeyValueDBCursorInternal
 
     public void SetValue(in ReadOnlySpan<byte> value)
     {
+        ObjectDisposedException.ThrowIf(Disposed, this);
+        // The value of the key after the erased one must not be overwritten instead
+        if (_keyIndex == -1 || _modifiedFromLastFind && _removedCurrent)
+            throw new InvalidOperationException("Current key is not valid");
         _transaction!.MakeWritable();
         if (_keyIndex != -1 && _stack.Count == 0)
         {
@@ -486,6 +490,7 @@ class InMemoryKeyValueDBCursor : IKeyValueDBCursorInternal
         _transaction.MakeWritable();
 
         _transaction._btreeRoot!.EraseRange((long)keyIndexToRemove, (long)keyIndexToRemove);
+        _stack.Clear();
         _keyIndex = (long)keyIndexToRemove;
         _modifiedFromLastFind = true;
         _removedCurrent = true;

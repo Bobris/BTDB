@@ -59,6 +59,26 @@ public class SystemReplicationSchedulerTest
     }
 
     [Fact]
+    public async Task BackgroundWorkStartedByACallbackDoesNotDelayOtherCallbacks()
+    {
+        IReplicationScheduler scheduler = new SystemReplicationScheduler();
+        using var release = new ManualResetEventSlim();
+        var background = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
+        scheduler.Schedule(TimeSpan.Zero, () => background.SetResult(scheduler.RunInBackground(() =>
+        {
+            release.Wait();
+            return Task.CompletedTask;
+        })), "background");
+        var running = await background.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var other = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        scheduler.Schedule(TimeSpan.Zero, () => other.SetResult(), "other");
+        await other.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.False(running.IsCompleted);
+        release.Set();
+        await running.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    [Fact]
     public async Task DisposedWorkNeverStarts()
     {
         var scheduler = new SystemReplicationScheduler();

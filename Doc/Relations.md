@@ -939,6 +939,7 @@ of relation rows. UpdateById method in example could be used for modification of
 
 Data in database will be automatically upgraded when only InKeyValue fields are added/removed/modified in primary key
 definition.
+A field can also move between InKeyValue and value under the same name, its content is kept.
 
 ## Computed fields
 

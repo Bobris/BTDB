@@ -324,6 +324,8 @@ sealed class LsmKeyValueDBCursor : IKeyValueDBCursorInternal
 
     public void SetValue(in ReadOnlySpan<byte> value)
     {
+        // The value of the key after the erased one must not be overwritten instead
+        if (_key != null && IsRemovedNow()) throw new InvalidOperationException("Current key is not valid");
         EnsureCurrent();
         var index = _index;
         Tr.Upsert(_key!, value);

@@ -129,7 +129,19 @@ public sealed partial class LsmKeyValueDB
 
             MergeSpilled(runs, snapshot, valueFiles, true);
             request = new(runs.Count == 0 ? [] : runs[0].Tables, valueFiles, metadata);
-            lock (_ingestRequests) _ingestRequests.Add(request);
+            // Merging can take long enough to lose the lease and to get it back. The writer role also ends under the state
+            // lock and fails queued requests afterwards, so the worker of a newer epoch never gets this one.
+            lock (_stateLock)
+            {
+                if (!_isWriter || transaction.WriterEpoch != _epoch)
+                {
+                    request = null;
+                    throw new LsmWriterFencedException("The writer lease was lost; the transaction was not committed.");
+                }
+
+                lock (_ingestRequests) _ingestRequests.Add(request);
+            }
+
             RequestWork();
             while (Task.WaitAny([request.Done.Task], 100) < 0)
             {
@@ -160,9 +172,14 @@ public sealed partial class LsmKeyValueDB
 
             request.Done.Task.GetAwaiter().GetResult();
         }
-        catch
+        catch (Exception ex)
         {
             if (request == null || Withdraw(request)) DiscardSpilled(runs.SelectMany(r => r.Tables), valueFiles);
+            // The next writer deletes tables of this transaction as orphans, so merging them can fail before the check
+            // of the epoch.
+            if (request == null && ex is not LsmWriterFencedException &&
+                (!_isWriter || transaction.WriterEpoch != _epoch))
+                throw new LsmWriterFencedException("The writer lease was lost; the transaction was not committed.", ex);
             throw;
         }
         finally

@@ -676,6 +676,13 @@ public class SourceGenerator : IIncrementalGenerator
                     primaryKeyFields, secondaryKeys, 0, method.Parameters.Length,
                     "BTDB0028", $"Too many constraint parameters for index 'Id' in method '{method.Name}'");
                 if (removeWithSizesError != null) return removeWithSizesError;
+                if (secondaryKeys.Length > 0)
+                {
+                    return GenerationError("BTDB0037",
+                        $"Method '{method.Name}' cannot be used with relation with secondary indexes",
+                        method.Locations[0]);
+                }
+
                 continue;
             }
 
@@ -1774,7 +1781,7 @@ public class SourceGenerator : IIncrementalGenerator
                         // because metadata without ByteOffset and setter is what marks the field as computed.
                         if (getterName != null && backingName == null && !isReadOnly)
                         {
-                            backingName = ExtractPropertyFromGetter(implementationProperty.GetMethod!.DeclaringSyntaxReferences, model);
+                            backingName = ExtractFieldFromSimpleGetter(implementationProperty, model);
                             if (backingName != null) getterName = null;
                         }
 
@@ -2748,9 +2755,12 @@ public class SourceGenerator : IIncrementalGenerator
         return members;
     }
 
-    static string? ExtractPropertyFromGetter(ImmutableArray<SyntaxReference> declaringSyntaxReferences,
-        SemanticModel model)
+    /// Name of the field when the getter is just "get => _field;", so it can be read directly without calling the
+    /// getter. The field is accessed as a field of the property type and of the class declaring the property, so any
+    /// other field needs the getter.
+    static string? ExtractFieldFromSimpleGetter(IPropertySymbol property, SemanticModel model)
     {
+        var declaringSyntaxReferences = property.GetMethod!.DeclaringSyntaxReferences;
         if (declaringSyntaxReferences.IsEmpty) return null;
         if (declaringSyntaxReferences.Length > 1) return null;
         var syntax = declaringSyntaxReferences[0].GetSyntax();
@@ -2760,7 +2770,11 @@ public class SourceGenerator : IIncrementalGenerator
             try
             {
                 if (aecs.Expression is IdentifierNameSyntax ins && ModelExtensions.GetSymbolInfo(model, ins) is
-                        { Symbol: IFieldSymbol })
+                        { Symbol: IFieldSymbol { IsStatic: false } field } &&
+                    SymbolEqualityComparer.Default.Equals(field.OriginalDefinition.Type,
+                        property.OriginalDefinition.Type) &&
+                    SymbolEqualityComparer.Default.Equals(field.ContainingType.OriginalDefinition,
+                        property.ContainingType.OriginalDefinition))
                 {
                     return ins.Identifier.ValueText;
                 }
@@ -4434,14 +4448,14 @@ public class SourceGenerator : IIncrementalGenerator
             declarations.Append($$"""
 
                         [global::System.Runtime.CompilerServices.SkipLocalsInit]
-                        {{method.ResultType ?? "void"}} {{method.DefinedInType}}.{{method.Name}}({{string.Join(", ", method.Parameters.Select(p => $"{p.Type} {p.Identifier}"))}})
+                        {{method.ResultType ?? "void"}} {{method.DefinedInType}}.{{method.Name}}({{string.Join(", ", method.Parameters.Select(p => $"{p.Type} {p.LocalIdentifier}"))}})
                         {
 
                 """);
             if (method is { Name: "Insert", ResultType: null })
             {
                 declarations.Append(
-                    $"            base.InsertUniqueOrThrow({string.Join(", ", method.Parameters.Select(p => p.Identifier))});\n");
+                    $"            base.InsertUniqueOrThrow({string.Join(", ", method.Parameters.Select(p => p.LocalIdentifier))});\n");
             }
             else if (method.Name.StartsWith("UpdateById", StringComparison.Ordinal))
             {
@@ -4600,7 +4614,7 @@ public class SourceGenerator : IIncrementalGenerator
                 }
 
                 declarations.Append(
-                    $"            base.IterateByPrimaryKeyPrefix<{valueType}>(writer.GetSpan(), {prefixParameterCount}, {loaderIndex}, {callbackParameter.Identifier}, {valueParameter.Identifier});\n");
+                    $"            base.IterateByPrimaryKeyPrefix<{valueType}>(writer.GetSpan(), {prefixParameterCount}, {loaderIndex}, {callbackParameter.LocalIdentifier}, {valueParameter.LocalIdentifier});\n");
             }
             else if (method.Name.StartsWith("FindBy", StringComparison.Ordinal))
             {
@@ -4685,7 +4699,7 @@ public class SourceGenerator : IIncrementalGenerator
                         AppendWriteOrderableParameter(declarations, method.Parameters[i]);
                     }
 
-                    var removeExpr = $"base.RemoveByPrimaryKeyPrefixPartial(writer.GetSpan(), {maxCountParam.Identifier})";
+                    var removeExpr = $"base.RemoveByPrimaryKeyPrefixPartial(writer.GetSpan(), {maxCountParam.LocalIdentifier})";
                     declarations.Append($"            return {WrapCountResult(removeExpr, method.ResultType)};\n");
                 }
                 else
@@ -4704,7 +4718,7 @@ public class SourceGenerator : IIncrementalGenerator
                         }
                         else
                         {
-                            var lastParamName = lastParam!.Identifier;
+                            var lastParamName = lastParam!.LocalIdentifier;
                             AppendWriterCtxIfNeeded(declarations, method.Parameters.Take(prefixParamCount),
                                 advParamType);
                             AppendAdvancedKeyPrefix(declarations, false, method.Parameters, prefixParamCount,
@@ -4767,7 +4781,7 @@ public class SourceGenerator : IIncrementalGenerator
                 var paramCount = method.Parameters.Count;
                 var hasAdvancedEnumerator = TryGetAdvancedEnumeratorInfo(method.Parameters, out var lastParam,
                     out var advParamType, out var prefixParamCount);
-                var lastParamName = lastParam?.Identifier ?? "";
+                var lastParamName = lastParam?.LocalIdentifier ?? "";
                 var (indexName, _) = StripVariant(secondaryKeys, method.Name, false);
                 var usesOrderedEnumerator = TryGetOrderedDictionaryEnumeratorTypes(method.ResultType, out var keyType,
                     out var valueType);
@@ -4854,7 +4868,7 @@ public class SourceGenerator : IIncrementalGenerator
                 var paramCount = method.Parameters.Count;
                 var hasAdvancedEnumerator = TryGetAdvancedEnumeratorInfo(method.Parameters, out var lastParam,
                     out var advParamType, out var prefixParamCount);
-                var lastParamName = lastParam?.Identifier ?? "";
+                var lastParamName = lastParam?.LocalIdentifier ?? "";
                 var (indexName, _) = StripVariant(secondaryKeys, method.Name, false);
 
                 AppendWriterCtxIfNeeded(declarations, method.Parameters.Take(prefixParamCount), advParamType);
@@ -4921,17 +4935,17 @@ public class SourceGenerator : IIncrementalGenerator
 
                 AppendConstraintArray(declarations, method.Parameters, 3, constraintCount);
 
-                var orderersArg = hasOrderers ? method.Parameters[paramCount - 1].Identifier : "null";
+                var orderersArg = hasOrderers ? method.Parameters[paramCount - 1].LocalIdentifier : "null";
                 if (indexName == "Id")
                 {
                     declarations.Append(
-                        $"            return GatherByPrimaryKey({loaderIndex}, c_c, {method.Parameters[0].Identifier}, {method.Parameters[1].Identifier}, {method.Parameters[2].Identifier}, {orderersArg});\n");
+                        $"            return GatherByPrimaryKey({loaderIndex}, c_c, {method.Parameters[0].LocalIdentifier}, {method.Parameters[1].LocalIdentifier}, {method.Parameters[2].LocalIdentifier}, {orderersArg});\n");
                 }
                 else
                 {
                     var secondaryKeyIndex = FindSecondaryKeyIndex(secondaryKeys, indexName);
                     declarations.Append(
-                        $"            return GatherBySecondaryKey({loaderIndex}, c_c, {method.Parameters[0].Identifier}, {method.Parameters[1].Identifier}, {method.Parameters[2].Identifier}, {secondaryKeyIndex}u, {orderersArg});\n");
+                        $"            return GatherBySecondaryKey({loaderIndex}, c_c, {method.Parameters[0].LocalIdentifier}, {method.Parameters[1].LocalIdentifier}, {method.Parameters[2].LocalIdentifier}, {secondaryKeyIndex}u, {orderersArg});\n");
                 }
             }
             else if (method.Name.StartsWith("ScanBy", StringComparison.Ordinal))
@@ -4968,7 +4982,7 @@ public class SourceGenerator : IIncrementalGenerator
 
                 AppendConstraintArray(declarations, method.Parameters, 0, constraintCount);
 
-                var orderersArg = hasOrderers ? method.Parameters[paramCount - 1].Identifier : "null";
+                var orderersArg = hasOrderers ? method.Parameters[paramCount - 1].LocalIdentifier : "null";
                 var hasOrDefaultLiteral = hasOrDefault ? "true" : "false";
                 if (indexName == "Id")
                 {
@@ -4998,7 +5012,7 @@ public class SourceGenerator : IIncrementalGenerator
             {
                 // Remaining methods passed validation by matching public method of RelationDBManipulator<T>.
                 declarations.Append(
-                    $"            {(method.ResultType != null ? "return " : "")}base.{method.Name}({string.Join(", ", method.Parameters.Select(p => p.Identifier))});\n");
+                    $"            {(method.ResultType != null ? "return " : "")}base.{method.Name}({string.Join(", ", method.Parameters.Select(p => p.LocalIdentifier))});\n");
             }
 
             // language=C#
@@ -5329,7 +5343,7 @@ public class SourceGenerator : IIncrementalGenerator
     static void AppendWriteValueParameter(StringBuilder declarations, ParameterInfo parameter,
         string indent = "            ")
     {
-        AppendWriteValue(declarations, parameter.Identifier, parameter.Type, parameter.EnumUnderlyingType,
+        AppendWriteValue(declarations, parameter.LocalIdentifier, parameter.Type, parameter.EnumUnderlyingType,
             indent, parameter.IsReference, ParseNestedEnums(parameter.NestedEnums));
     }
 
@@ -5470,7 +5484,7 @@ public class SourceGenerator : IIncrementalGenerator
 
     static void AppendWriteOrderableParameter(StringBuilder declarations, ParameterInfo parameter)
     {
-        AppendWriteOrderableValue(declarations, parameter.Identifier, parameter.Type, parameter.EnumUnderlyingType,
+        AppendWriteOrderableValue(declarations, parameter.LocalIdentifier, parameter.Type, parameter.EnumUnderlyingType,
             "            ", parameter.IsReference, ParseNestedEnums(parameter.NestedEnums));
     }
 
@@ -5833,7 +5847,7 @@ public class SourceGenerator : IIncrementalGenerator
         declarations.Append($"            var c_c = new ConstraintInfo[{count}];\n");
         for (var i = 0; i < count; i++)
         {
-            declarations.Append($"            c_c[{i}].Constraint = {parameters[startIndex + i].Identifier};\n");
+            declarations.Append($"            c_c[{i}].Constraint = {parameters[startIndex + i].LocalIdentifier};\n");
         }
     }
 
@@ -6100,6 +6114,19 @@ record ParameterInfo(
 {
     /// The name written as code, with the verbatim prefix a keyword needs.
     public string Identifier => CSharpSyntaxUtilities.EscapeIdentifier(Name);
+
+    /// The name of the parameter in the generated relation methods, which must differ from everything their bodies
+    /// declare or use. Callers do not see it, because the methods are explicit interface implementations.
+    public string LocalIdentifier => IsUsedByRelationMethods(Name) ? "param_" + Name : Identifier;
+
+    static bool IsUsedByRelationMethods(string name) => name switch
+    {
+        "_" or "writer" or "reader" or "updated" or "removed" or "keyBytes" or "oldValueBytes" or "memoPos"
+            or "lenOfPkWoInKeyValues" or "c_c" or "ctx_ctx" or "ctx_reader" or "remappedSecondaryKeyIndex"
+            or "prefixLen" or "startKeyBytes" or "endKeyBytes" or "Transaction" or "RelationInfo" => true,
+        // Loops over key collections declare item and item with number
+        _ => name.StartsWith("item", StringComparison.Ordinal) && name.Skip(4).All(char.IsDigit)
+    };
 }
 
 record PropertyInfo(

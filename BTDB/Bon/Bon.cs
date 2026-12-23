@@ -1652,13 +1652,15 @@ public struct KeyedBon
     public bool TryGet(string key, out Bon bon)
     {
         var l = Encoding.UTF8.GetByteCount(key);
-        _reader.SetCurrentPositionWithoutController(_ofsKeys);
+        // Position of _reader belongs to NextKey
+        var keysReader = _reader;
+        keysReader.SetCurrentPositionWithoutController(_ofsKeys);
         var keyBuf = l > 256 ? GC.AllocateUninitializedArray<byte>(l) : stackalloc byte[l];
         var first = true;
         for (var i = 0; i < _items; i++)
         {
-            var kOfs = _reader.ReadVUInt64();
-            var reader = _reader;
+            var kOfs = keysReader.ReadVUInt64();
+            var reader = keysReader;
             reader.SetCurrentPositionWithoutController(kOfs);
             var kLen = reader.ReadVUInt32();
             if (kLen != l) continue;

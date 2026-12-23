@@ -222,7 +222,7 @@ public class ObjectDbTableInKeyValueTest : ObjectDbTestBase
         {
             using var tr = _db.StartTransaction();
             var t = tr.GetRelation<IDataV1Table>();
-            Assert.Equal(11, t.First().Age);
+            Assert.Equal(111, t.First().Age);
         }
     }
 

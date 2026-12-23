@@ -367,7 +367,14 @@ public class DiskChunkCache : IChunkCache, IDisposable
                         trueWriter.Flush();
                     }
 
-                    _cache.TryUpdate(itemPair.Key, cacheValue, itemPair.Value);
+                    // Get can change access rate at any time, only entry moved elsewhere must not be updated
+                    var current = itemPair.Value;
+                    while (!_cache.TryUpdate(itemPair.Key, cacheValue, current))
+                    {
+                        if (!_cache.TryGetValue(itemPair.Key, out current) || current.FileId != fileId) break;
+                        cacheValue.AccessRate = current.AccessRate;
+                    }
+
                     continue;
                 }
 

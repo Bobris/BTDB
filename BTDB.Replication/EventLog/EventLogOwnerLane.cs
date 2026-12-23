@@ -37,6 +37,8 @@ internal sealed class EventLogOwnerLane
     {
         public ulong Committed = committed;
         public ulong Accepted = committed;
+        // Lowest sequence the publisher can still ask for, so its offset must be kept
+        public ulong OldestUnresolved = committed + 1;
         public readonly Dictionary<ulong, ulong> Offsets = new();
         public readonly Queue<ulong> OffsetOrder = new();
         public readonly Dictionary<ulong, Pending> Pending = new();
@@ -49,7 +51,8 @@ internal sealed class EventLogOwnerLane
             if (Offsets.TryAdd(sequence, offset))
             {
                 OffsetOrder.Enqueue(sequence);
-                if (OffsetOrder.Count > RecentOffsets) Offsets.Remove(OffsetOrder.Dequeue());
+                while (OffsetOrder.Count > RecentOffsets && OffsetOrder.Peek() < OldestUnresolved)
+                    Offsets.Remove(OffsetOrder.Dequeue());
             }
         }
     }
@@ -255,6 +258,7 @@ internal sealed class EventLogOwnerLane
                 }
                 if (state != null && (sequence > state.Committed || state.Offsets.ContainsKey(sequence)))
                 {
+                    state.OldestUnresolved = Math.Max(state.OldestUnresolved, oldestUnresolved);
                     task = AcceptLocked(state, session, sequence, record);
                     break;
                 }
@@ -335,7 +339,7 @@ internal sealed class EventLogOwnerLane
         {
             if (!_sessions.TryGetValue(session, out var state))
             {
-                state = new(committed);
+                state = new(committed) { OldestUnresolved = oldestUnresolved };
                 _sessions.Add(session, state);
             }
             foreach (var (q, offset) in offsets) state.Commit(q, offset);

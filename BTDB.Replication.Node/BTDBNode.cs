@@ -337,16 +337,12 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
         while (!linked.IsCancellationRequested && !publisher.Completion.IsCompleted)
         {
             bool changed;
-            CancellationTokenSource? ping = null;
-            ITimer? timer = null;
-            if (heartbeatInterval is { } heartbeat)
-            {
-                ping = CancellationTokenSource.CreateLinkedTokenSource(linked.Token);
-                timer = _time.CreateTimer(static state => ((CancellationTokenSource)state!).Cancel(), ping,
-                    heartbeat, Timeout.InfiniteTimeSpan);
-            }
-            using (ping)
-            using (timer)
+            // The source owns its timer: a callback of a separate one could still run after the source was disposed and
+            // its exception would end the process.
+            using var limit = heartbeatInterval is { } heartbeat ? new CancellationTokenSource(heartbeat, _time) : null;
+            using (var ping = limit == null
+                       ? null
+                       : CancellationTokenSource.CreateLinkedTokenSource(linked.Token, limit.Token))
             {
                 try
                 {

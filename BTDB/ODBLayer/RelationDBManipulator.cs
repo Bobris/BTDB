@@ -1375,7 +1375,7 @@ public class RelationDBManipulator<T> : IRelation<T>, IRelationDbManipulator whe
                     case IConstraint.MatchType.NoPrefix:
                         throw new NotSupportedException("Only prefix constraints allowed");
                     case IConstraint.MatchType.Prefix:
-                        if (completedPrefix)
+                        if (completedPrefix || !constraint.Constraint.IsPrefixSufficient())
                             goto case IConstraint.MatchType.NoPrefix;
                         completedPrefix = true;
                         constraint.Constraint.WritePrefix(ref writer, helperBuffer);
@@ -1476,7 +1476,7 @@ public class RelationDBManipulator<T> : IRelation<T>, IRelationDbManipulator whe
         for (var i = 0; i < primaryKeyFields.Length; i++)
         {
             if (!primaryKeyFields[i].InKeyValue) continue;
-            firstInKeyValue = i;
+            firstInKeyValue = Math.Min(i, constraints.Length);
             break;
         }
 

@@ -511,6 +511,70 @@ public class StreamLayerCoverageTest
     static byte[] ReadBlock(MemReader r, int len) => r.ReadByteArrayRaw(len);
 
     [Fact]
+    public void ReadOnlyMemoryReaderRefusesPositionBehindItsEnd()
+    {
+        // The memory continues after the slice, so a position behind the end would read bytes not given to the reader.
+        var r = MemReader.CreateFromReadOnlyMemory(new byte[] { 1, 2, 3, 4, 5, 6 }.AsMemory(0, 3));
+        r.SetCurrentPosition(3);
+        Assert.True(r.Eof);
+        r.SetCurrentPosition(1);
+        Assert.Throws<EndOfStreamException>(() => SetPosition(r, 4));
+        Assert.Equal(2, r.ReadUInt8());
+        r.Dispose();
+    }
+
+    sealed class PinCountingMemory(int length) : System.Buffers.MemoryManager<byte>
+    {
+        readonly byte[] _data = GC.AllocateArray<byte>(length, pinned: true);
+        public int Pins;
+
+        public override Span<byte> GetSpan() => _data;
+
+        public override unsafe System.Buffers.MemoryHandle Pin(int elementIndex = 0)
+        {
+            Pins++;
+            return new(System.Runtime.CompilerServices.Unsafe.AsPointer(
+                ref MemoryMarshal.GetArrayDataReference(_data)), default, this);
+        }
+
+        public override void Unpin() => Pins--;
+        protected override void Dispose(bool disposing) { }
+    }
+
+    [Fact]
+    public void ReusedReadOnlyMemoryReaderUnpinsAlsoEmptyMemory()
+    {
+        var empty = new PinCountingMemory(4);
+        var full = new PinCountingMemory(4);
+        var reader = MemReader.CreateFromReadOnlyMemory(empty.Memory[..0]);
+        Assert.True(reader.Eof);
+        MemReader.InitFromReadOnlyMemory(ref reader, full.Memory);
+        Assert.Equal(0, empty.Pins);
+        Assert.Equal(1, full.Pins);
+        MemReader.InitFromReadOnlyMemory(ref reader, empty.Memory[..0]);
+        Assert.Equal(0, full.Pins);
+        reader.Dispose();
+        Assert.Equal(0, empty.Pins);
+    }
+
+    [Fact]
+    public void InitFromLenKeepsOffsetOfReaderInPinnedArray()
+    {
+        var pinned = GC.AllocateArray<byte>(10, pinned: true);
+        "0123456789"u8.CopyTo(pinned);
+        var reader = MemReader.CreateFromPinnedArray(pinned, 4, 6);
+        MemReader.InitFromSpan(ref reader, "abc"u8);
+        Assert.Equal("abc"u8.ToArray(), reader.ReadByteArrayRawTillEof());
+        // Bytes before the reader's part of the array are not its to change
+        Assert.Equal("0123abc789"u8.ToArray(), pinned);
+
+        // It fits into the array, but not after the offset
+        MemReader.InitFromSpan(ref reader, "ABCDEFGH"u8);
+        Assert.Equal("ABCDEFGH"u8.ToArray(), reader.ReadByteArrayRawTillEof());
+        Assert.Equal("0123abc789"u8.ToArray(), pinned);
+    }
+
+    [Fact]
     public void PositionLessStreamReaderEdgeCases()
     {
         var stream = new MemoryPositionLessStream();
@@ -838,6 +902,35 @@ public class StreamLayerCoverageTest
             Assert.Equal("hello World"u8.ToArray(), content[..11]);
             Assert.Equal((byte)'B', content[30]);
             Assert.Equal((byte)'y', content[40101]);
+        }
+        finally
+        {
+            File.Delete(fileName);
+        }
+    }
+
+    [Fact]
+    public void PositionLessStreamProxyWritesBufferedDataWhenDisposed()
+    {
+        var fileName = Path.GetTempFileName();
+        try
+        {
+            using (var proxy = new PositionLessStreamProxy(fileName))
+            {
+                proxy.Write("hello"u8, 0);
+            }
+
+            Assert.Equal("hello"u8.ToArray(), File.ReadAllBytes(fileName));
+
+            // The writer disposes its stream by default
+            using (var controller = new PositionLessStreamWriter(new PositionLessStreamProxy(fileName)))
+            {
+                var writer = new MemWriter(controller);
+                writer.WriteBlock("written"u8);
+                writer.Flush();
+            }
+
+            Assert.Equal("written"u8.ToArray(), File.ReadAllBytes(fileName));
         }
         finally
         {

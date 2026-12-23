@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using BTDB;
 using BTDB.KVDBLayer;
 using BTDB.Serialization;
@@ -79,8 +80,30 @@ public class RawDataCoverageTest
     public void EntriesLayoutForUnregisteredValueTypesThrows()
     {
         Assert.Throws<BTDBException>(() => RawData.GetHashSetEntriesLayout(typeof(UnregisteredStruct)));
-        Assert.Throws<BTDBException>(() =>
-            RawData.GetDictionaryEntriesLayout(typeof(UnregisteredStruct), typeof(UnregisteredStruct)));
+    }
+
+    [Fact]
+    public void DictionaryEntriesLayoutOfUnregisteredTypesMatchesRuntime()
+    {
+        AssertDictionaryLayout(new UnregisteredStruct { B = Guid.NewGuid() }, new UnregisteredStruct { B = Guid.NewGuid() });
+        AssertDictionaryLayout((byte)1, new UnregisteredStruct { B = Guid.NewGuid() });
+        AssertDictionaryLayout(new UnregisteredStruct { B = Guid.NewGuid() }, (byte)2);
+        AssertDictionaryLayout(new UnregisteredStruct { B = Guid.NewGuid() }, "value");
+        AssertDictionaryLayout("key", new UnregisteredStruct { B = Guid.NewGuid() });
+    }
+
+    static void AssertDictionaryLayout<TKey, TValue>(TKey key, TValue value) where TKey : notnull
+    {
+        Assert.Null(ReflectionMetadata.FindCollectionByType(typeof(Dictionary<TKey, TValue>)));
+        var layout = RawData.GetDictionaryEntriesLayout(typeof(TKey), typeof(TValue));
+        object dictionary = new Dictionary<TKey, TValue> { [key] = value };
+        object entries = RawData.HashSetEntries(Unsafe.As<HashSet<object>>(dictionary));
+        ref readonly var mt = ref RawData.MethodTableRef(entries);
+        Assert.Equal((uint)mt.ComponentSize, layout.Size);
+        var offset = mt.BaseSize - (uint)Unsafe.SizeOf<nint>();
+        Assert.Equal(-1, Unsafe.As<byte, int>(ref RawData.Ref(entries, offset + layout.OffsetNext)));
+        Assert.Equal(key, Unsafe.As<byte, TKey>(ref RawData.Ref(entries, offset + layout.OffsetKey)));
+        Assert.Equal(value, Unsafe.As<byte, TValue>(ref RawData.Ref(entries, offset + layout.OffsetValue)));
     }
 
     public struct StructWithReference

@@ -2,6 +2,36 @@
 
 ## [unreleased]
 
+### Fixed
+
+- `BTreeKeyValueDB`: two interrupted compactions in a row no longer leave a database that cannot be opened. The first one marked transaction logs for removal, and the second one deleted them before a new key index existed. When it was interrupted as well, opening failed with "No valid Kvi and lowest Trl in chain is not first".
+- `BTreeKeyValueDB`: a cancelled or failed key index write removes its incomplete file at once. Previously the file stayed until the next open.
+- `BTreeKeyValueDB`: compaction no longer fails with "Cursor must be valid for this operation" when another transaction erased all keys before the place where compaction paused.
+- `InMemoryKeyValueDB`: `EraseUpTo` right after `EraseCurrent` starts at the key after the erased one, as in other implementations. Previously it erased also the key before it. Second `EraseCurrent` after erasing the last key throws `InvalidOperationException` instead of `IndexOutOfRangeException`.
+- `InMemoryKeyValueDB`, `LsmKeyValueDB`: `SetValue` on a cursor whose key was erased throws `InvalidOperationException` as in `BTreeKeyValueDB`. Previously it overwrote the value of the next key.
+- `LsmKeyValueDB`: a transaction larger than `MaxTransactionMemory` no longer commits when its instance lost the writer lease during the commit and got it back meanwhile. Such commit could undo changes of the other writer or reference tables which it already deleted, and then the database was not readable. It now throws `LsmWriterFencedException`.
+- `LsmKeyValueDB`: `ReleaseWriterLeaseAsync` called during a commit of such large transaction no longer deadlocks with it when the lease is lost.
+- `DiskChunkCache`: content read while compaction moves it stays cached. Previously its entry could point to the deleted file, and then the content could not be cached again until restart.
+- Chunk storage: the second transaction no longer crashes the process with `OnDiskMemoryMappedFileCollection`.
+- ObjectDB relations: moving a field from `InKeyValue` to a value field, or swapping which field is `InKeyValue`, keeps its content and makes rows findable. Previously rows kept the old key suffix and the moved field was lost or read from another field. Pure rename of an `InKeyValue` field still works.
+- ObjectDB relations: moving a value field to `InKeyValue` no longer damages fields stored after it when reading rows not updated since then.
+- ObjectDB: changing `IDictionary<K, V>` to `Dictionary<K, V>`, or `IOrderedSet<T>` to `HashSet<T>`, keeps its content also when no class declares the original interface type anymore, and with nested dictionaries whose keys are not `long`, `ulong` or `string`. Previously it was loaded as null and reported as incompatible.
+- ObjectDB relations: a dictionary which replaced a field of incompatible type is initialized to an empty one. Previously it was null.
+- ObjectDB: values larger than 16 bytes behind properties with hand written accessors are stored and loaded correctly. Previously their reader or writer position was lost and following fields were damaged.
+- ObjectDB relations: `RemoveWithSizesById` throws `NotSupportedException` for constraints which cannot be decided just by key prefix, for example `Constraint.NullableDateTime.UpTo`. Previously it removed also not matching rows. A custom `IConstraint` with `MatchType.Prefix` has to return true from the new `IsPrefixSufficient` to be usable there.
+- ObjectDB relations: `GatherById` constraining only part of the primary key before `InKeyValue` fields no longer throws `IndexOutOfRangeException`.
+- `BTDB.SourceGenerator`: `RemoveWithSizesById` in a relation with secondary keys is reported as BTDB0037. Previously it compiled and left secondary keys of removed rows behind.
+- `BTDB.SourceGenerator`: parameters of relation methods can have the same names as variables in the generated code, for example `writer`, `reader` or `updated`. Previously the generated code did not compile.
+- `BTDB.SourceGenerator`: getter which just returns a field (`get => _field;`) is replaced by direct access to that field only when the field has the type of the property, is not static and is declared in the same class. Previously one such property stopped metadata of its whole assembly from loading with `MissingFieldException`.
+- `KeyedBon`: `TryGet` no longer changes which key `NextKey` returns next.
+- `ReadOnlyMemoryMemReader`: setting position behind the end throws `EndOfStreamException`, and `Reset` always unpins the previous memory.
+- `MemReader.InitFromLen`: a reader starting inside of a pinned array no longer returns memory from the start of that array.
+- `PositionLessStreamProxy`: `Dispose` writes buffered data. Previously data written since the last `Flush` was lost.
+- `BTDB.Replication` event log: a publication whose answer was lost no longer fails with "was committed before" when more than 4096 later records of the same publisher committed meanwhile.
+- `BTDB.Replication`: periodic local compaction no longer blocks timers of the node, including lease maintenance. `IReplicationScheduler` has a new method `RunInBackground`, which by default runs the work inline; `SystemReplicationScheduler` runs it on the thread pool.
+- `BTDB.Replication.Node`: a heartbeat of `BTDBNode.WatchChangesAsync` which comes at the same time as a change can no longer crash the process.
+- `BTDB.BackendActions`: an exception from a callback which a handler registered on `IActionContext.Cancellation` no longer stops the worker, or the process in case of `CancelAfter`. The callbacks now run on the thread pool.
+
 ## 36.18.0
 
 ### Added

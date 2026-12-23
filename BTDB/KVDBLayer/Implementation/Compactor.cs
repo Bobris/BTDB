@@ -85,8 +85,7 @@ class Compactor
         }
     }
 
-    // returns true if there was TRL marked as unknown
-    bool MarkTotallyUselessFilesAsUnknown()
+    void MarkTotallyUselessFilesAsUnknown()
     {
         var toRemoveFileIds = new StructList<uint>();
         foreach (var fileStat in _fileStats.Index)
@@ -97,8 +96,8 @@ class Compactor
             }
         }
 
-        if (toRemoveFileIds.Count > 0) return _keyValueDB.MarkAsUnknown(toRemoveFileIds);
-        return false;
+        if (toRemoveFileIds.Count > 0 && _keyValueDB.MarkAsUnknown(toRemoveFileIds))
+            _keyValueDB.TransactionLogsWaitForKeyIndex = true;
     }
 
     internal async ValueTask<bool> Run()
@@ -158,7 +157,9 @@ class Compactor
             }
 
             await _keyValueDB.FlushTransactionLog();
-            var anyTrl = MarkTotallyUselessFilesAsUnknown();
+            MarkTotallyUselessFilesAsUnknown();
+            // Includes TRLs marked by previous compaction which was interrupted before it created KVI
+            var anyTrl = _keyValueDB.TransactionLogsWaitForKeyIndex;
             if (!anyTrl)
                 _keyValueDB.FileCollection.DeleteAllUnknownFiles();
             var (totalWaste, maxInOneFile) = CalcTotalWaste();

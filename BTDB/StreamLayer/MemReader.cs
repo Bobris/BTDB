@@ -1478,9 +1478,13 @@ public struct MemReader
     {
         if (reader.Controller is byte[] pinnedArray)
         {
-            if (pinnedArray.Length < size)
+            // The reader can start inside the array
+            var offset = (int)(reader.Start -
+                               (nint)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(pinnedArray)));
+            if (pinnedArray.Length - offset < size)
             {
                 reader.Dispose();
+                offset = 0;
                 pinnedArray = GC.AllocateUninitializedArray<byte>(size, pinned: true);
                 reader = CreateFromPinnedArray(pinnedArray, 0, size);
             }
@@ -1490,7 +1494,7 @@ public struct MemReader
                 reader.End = reader.Start + size;
             }
 
-            return new(pinnedArray, 0, size);
+            return new(pinnedArray, offset, size);
         }
 
         if (reader.Controller == null)

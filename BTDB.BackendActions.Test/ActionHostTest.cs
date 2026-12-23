@@ -82,6 +82,39 @@ public class ActionHostTest : IAsyncLifetime
         Assert.Equal(1, _node.Recorder.MaxRunning);
     }
 
+    /// Its cancellation callback throws, as Process.Kill of a process which already ended does.
+    [ManualActionHandler]
+    sealed class ThrowingCancellationHandler : IActionHandler<ThrowingCancellationOrder>
+    {
+        internal int Started;
+
+        public async Task ExecuteAsync(ThrowingCancellationOrder input, IActionContext context)
+        {
+            using var _ = context.Cancellation.Register(() => throw new InvalidOperationException("Already ended."));
+            if (input.Timeout) context.CancelAfter(TimeSpan.FromMilliseconds(50));
+            Interlocked.Increment(ref Started);
+            await Task.Delay(Timeout.Infinite, context.Cancellation);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ACancellationCallbackWhichThrowsDoesNotStopTheWorker(bool timeout)
+    {
+        await _node.DisposeAsync();
+        var handler = new ThrowingCancellationHandler();
+        _node = await Node.StartAsync(_data, _metadata, _time, register: (actions, _) => actions.Register(handler));
+        StartHost();
+        var cancelled = await Enqueue(new ThrowingCancellationOrder { Timeout = timeout });
+        await UntilAsync(() => Volatile.Read(ref handler.Started) == 1);
+        // An exception thrown from the timer of the timeout would end the process
+        if (!timeout) Assert.True(await _node.Query(a => a.CancelAsync(cancelled)));
+        await UntilAsync(() => _node.Queued.Length == 0);
+        await Enqueue(new ProcessOrder { Amount = 5 });
+        await UntilAsync(() => Outcomes.Any(o => o.Name == "ProcessOrder"));
+    }
+
     [Fact]
     public async Task ACoordinatorReplacedByALateActivationStartsAgain()
     {

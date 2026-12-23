@@ -192,12 +192,15 @@ class ChunkStorageInKV : IChunkStorage
         {
             _pureValueFileWriter.Flush();
             _pureValueFile!.HardFlushTruncateSwitchToDisposedMode();
+            // Next transaction continues in the same file, but the flushed writer could write into its already released memory
+            _pureValueFileWriter = new(_pureValueFile.GetAppenderWriter());
         }
 
         if (_hashIndexWriter.Controller != null)
         {
             _hashIndexWriter.Flush();
             _hashIndexFile!.HardFlushTruncateSwitchToDisposedMode();
+            _hashIndexWriter = new(_hashIndexFile.GetAppenderWriter());
         }
     }
 

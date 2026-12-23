@@ -335,4 +335,13 @@ public sealed partial class LsmKeyValueDB
 }
 
 /// The writer session was fenced by another writer or lost its lease; it must not write again.
-public sealed class LsmWriterFencedException(string message) : BTDBException(message);
+public sealed class LsmWriterFencedException : BTDBException
+{
+    public LsmWriterFencedException(string message) : base(message)
+    {
+    }
+
+    public LsmWriterFencedException(string message, Exception innerException) : base(message, innerException)
+    {
+    }
+}

@@ -394,6 +394,49 @@ public class RelationCodeGenCoverageTests : GeneratorTestsBase
         Assert.DoesNotContain("NotImplementedException", code);
     }
 
+    /// Parameters must be named by fields, so they can have the name of anything the generated bodies declare.
+    [Fact]
+    public void ParametersNamedAsGeneratedLocalsCompile()
+    {
+        var sources = GenerateAndCompile("""
+            using System;
+            using System.Collections.Generic;
+            using BTDB.ODBLayer;
+
+            namespace TestNamespace;
+
+            public class Item
+            {
+                [PrimaryKey(1)] public ulong Writer { get; set; }
+                [PrimaryKey(2)] public List<string> Item5 { get; set; } = null!;
+                [InKeyValue(3)] public int KeyBytes { get; set; }
+                public DateTime Updated { get; set; }
+                public int Reader { get; set; }
+                public string MemoPos { get; set; } = "";
+                [SecondaryKey("Removed")] public string Removed { get; set; } = "";
+            }
+
+            public interface IItemTable : IRelation<Item>
+            {
+                bool UpdateById(ulong writer, List<string> item5, int keyBytes);
+                bool UpdateByIdValues(ulong writer, List<string> item5, int keyBytes, DateTime updated, int reader, string memoPos);
+                Item? FindByIdOrDefault(ulong writer, List<string> item5);
+                bool RemoveById(ulong writer, List<string> item5);
+                int RemoveById(ulong writer);
+                bool Contains(ulong writer, List<string> item5);
+                IEnumerable<Item> FindByRemoved(string removed);
+                IEnumerable<Item> ListByRemoved(AdvancedEnumeratorParam<string> writer);
+                IEnumerable<Item> ListById(AdvancedEnumeratorParam<ulong> prefixLen);
+                IEnumerable<Item> ScanById(Constraint<ulong> writer);
+                ulong GatherById(ICollection<Item> c_c, long skip, long take, Constraint<ulong> writer);
+                bool AnyById(ulong writer);
+            }
+            """);
+        var code = GetSource(sources, "TestNamespace.IItemTable.g.cs");
+        Assert.Contains("writer.WriteVUInt64(param_writer);", code);
+        Assert.Contains("var updated = ", code);
+    }
+
     [Fact]
     public void UpdateByIdVariants()
     {

@@ -667,7 +667,9 @@ internal sealed class ReplicationNodeCoordinator(ReplicationNodeOptions options,
             foreach (var database in databases)
             {
                 cancellation.ThrowIfCancellationRequested();
-                await database.Database.Compact(cancellation).ConfigureAwait(false);
+                // This continues inside of the timer callback and compaction mostly runs synchronously
+                await scheduler.RunInBackground(() => database.Database.Compact(cancellation).AsTask())
+                    .ConfigureAwait(false);
             }
         }
     }

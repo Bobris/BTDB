@@ -574,6 +574,23 @@ public class EventLogOwnerLaneTest
     }
 
     [Fact]
+    public async Task ReceiptOfAnUnresolvedSequenceIsKeptHoweverManyRecordsFollow()
+    {
+        const int count = 4200;
+        var storage = new FaultyEventLogStorage();
+        var options = Small(1024 * 1024, 4096);
+        var lane = await Lane(storage, A, options);
+        // The answer of the first one gets lost, so the publisher keeps it as the oldest unresolved one.
+        var offsets = await Task.WhenAll(Enumerable.Range(0, count).Select(i => Submit(lane, 7, (ulong)i + 1, Bytes(i)).AsTask()));
+        Assert.Equal((ulong)count - 1, offsets[^1]);
+        Assert.Equal(0ul, await Submit(lane, 7, 1, Bytes(0), dispatched: true));
+        var successor = await Lane(storage, B, options);
+        Assert.Equal(0ul, await Submit(successor, 7, 1, Bytes(0), dispatched: true));
+        Assert.Equal((ulong)count, await Submit(successor, 7, count + 1, Bytes(count), oldest: 2, dispatched: true));
+        await AssertHistory(storage, count + 1);
+    }
+
+    [Fact]
     public async Task TooLargeRecordIsRejectedBeforeAcceptance()
     {
         var storage = new FaultyEventLogStorage();

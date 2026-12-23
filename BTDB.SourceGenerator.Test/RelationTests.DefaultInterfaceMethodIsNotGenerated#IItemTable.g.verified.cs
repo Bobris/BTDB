@@ -21,9 +21,9 @@ file class IItemTableRegistration
         }
 
         [global::System.Runtime.CompilerServices.SkipLocalsInit]
-        void global::IItemTable.Update(global::Item item)
+        void global::IItemTable.Update(global::Item param_item)
         {
-            base.Update(item);
+            base.Update(param_item);
         }
     }
     [global::System.Runtime.CompilerServices.ModuleInitializer]

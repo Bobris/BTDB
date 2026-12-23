@@ -13,6 +13,7 @@ public class PositionLessStreamProxy : IPositionLessStream
     ulong _writeBufStart;
     int _writeBufUsed;
     byte[]? _writeBuf;
+    bool _disposed;
 
     public PositionLessStreamProxy(string fileName)
     {
@@ -194,9 +195,21 @@ public class PositionLessStreamProxy : IPositionLessStream
 
     public void Dispose()
     {
-        if (_dispose)
+        lock (_lock)
         {
-            _stream.Dispose();
+            if (_disposed) return;
+            _disposed = true;
+            try
+            {
+                FlushWriteBuf();
+            }
+            finally
+            {
+                if (_dispose)
+                {
+                    _stream.Dispose();
+                }
+            }
         }
     }
 }

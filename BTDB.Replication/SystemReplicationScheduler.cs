@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace BTDB.Replication;
 
@@ -34,6 +35,8 @@ public sealed class SystemReplicationScheduler : IReplicationScheduler
         ArgumentOutOfRangeException.ThrowIfNegative(delay.Ticks);
         lock (_lock) return new Work(this, delay, callback);
     }
+
+    public Task RunInBackground(Func<Task> work) => Task.Run(work);
 
     const int ClockMonotonicRaw = 4; // Same value on Linux and macOS.
 

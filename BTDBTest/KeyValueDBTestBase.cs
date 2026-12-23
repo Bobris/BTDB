@@ -30,6 +30,82 @@ public abstract class KeyValueDBTestBase
 
     protected abstract IKeyValueDB NewKeyValueDB();
 
+    static IKeyValueDBCursor CursorAt(IKeyValueDBTransaction tr, byte key)
+    {
+        var cursor = tr.CreateCursor();
+        Assert.True(cursor.FindExactKey([key]));
+        return cursor;
+    }
+
+    static void FillKeys(IKeyValueDBTransaction tr, int count)
+    {
+        using var cursor = tr.CreateCursor();
+        for (var i = 1; i <= count; i++) cursor.CreateOrUpdateKeyValue([(byte)i], [(byte)(i * 10)]);
+    }
+
+    static byte[] KeysAndValues(IKeyValueDBTransaction tr)
+    {
+        using var cursor = tr.CreateCursor();
+        var result = new List<byte>();
+        while (cursor.FindNextKey([]))
+        {
+            result.AddRange(cursor.SlowGetKey());
+            result.AddRange(cursor.SlowGetValue());
+        }
+
+        return result.ToArray();
+    }
+
+    [Theory]
+    [InlineData(3, 4, new byte[] { 1, 10, 2, 20, 5, 50 })]
+    [InlineData(1, 2, new byte[] { 3, 30, 4, 40, 5, 50 })]
+    public void EraseUpToAfterEraseCurrentStartsAtTheNextKey(byte from, byte to, byte[] expected)
+    {
+        using var db = NewKeyValueDB();
+        using var tr = db.StartTransaction();
+        FillKeys(tr, 5);
+        using var fromCursor = CursorAt(tr, from);
+        using var toCursor = CursorAt(tr, to);
+        fromCursor.EraseCurrent();
+        Assert.Equal(1, fromCursor.EraseUpTo(toCursor));
+        Assert.Equal(expected, KeysAndValues(tr));
+    }
+
+    [Fact]
+    public void EraseCurrentAfterErasingTheLastKeyThrows()
+    {
+        using var db = NewKeyValueDB();
+        using var tr = db.StartTransaction();
+        FillKeys(tr, 2);
+        using var cursor = CursorAt(tr, 2);
+        cursor.EraseCurrent();
+        Assert.Throws<InvalidOperationException>(() => cursor.EraseCurrent());
+        Assert.Equal([1, 10], KeysAndValues(tr));
+    }
+
+    [Theory]
+    [InlineData(3, false)]
+    [InlineData(3, true)]
+    [InlineData(5, false)]
+    [InlineData(5, true)]
+    public void SetValueOfErasedKeyDoesNotOverwriteAnotherKey(byte key, bool erasedByOther)
+    {
+        using var db = NewKeyValueDB();
+        using var tr = db.StartTransaction();
+        FillKeys(tr, 5);
+        using var cursor = CursorAt(tr, key);
+        using var other = CursorAt(tr, key);
+        (erasedByOther ? other : cursor).EraseCurrent();
+        var expected = KeysAndValues(tr);
+        Assert.Throws<InvalidOperationException>(() => cursor.SetValue([99]));
+        Assert.Equal(expected, KeysAndValues(tr));
+        // Creating the key again makes it possible again
+        other.CreateOrUpdateKeyValue([key], [1]);
+        Assert.True(cursor.FindExactKey([key]));
+        cursor.SetValue([99]);
+        Assert.Equal([99], other.SlowGetValue());
+    }
+
     [Fact]
     public async Task EmptyWritingTransaction()
     {

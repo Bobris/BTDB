@@ -163,10 +163,7 @@ public class ODBSetFieldHandler : IFieldHandler, IFieldHandlerWithNestedFieldHan
     public unsafe FieldHandlerInit Init()
     {
         var configuration = ODBDictionaryConfiguration.Get(GetOrCreateConfigurationId());
-        var collectionMetadata = ReflectionMetadata.FindCollectionByType(_type);
-        if (collectionMetadata == null)
-            throw new BTDBException("Cannot find collection metadata for " + _type.ToSimpleName());
-        var creator = collectionMetadata.ODBCreator;
+        var creator = ODBCollectionCreator.Find(_type);
         return (IReaderCtx? ctx, ref byte value) =>
         {
             var transaction = ((IDBReaderCtx)ctx!).GetTransaction();
@@ -202,10 +199,7 @@ public class ODBSetFieldHandler : IFieldHandler, IFieldHandlerWithNestedFieldHan
             var instanceType = typeof(ODBSet<>).MakeGenericType(genericArguments);
             var configurationId = GetConfigurationId(asType, typeConverterFactory);
             var configuration = ODBDictionaryConfiguration.Get(configurationId);
-            var collectionMetadata = ReflectionMetadata.FindCollectionByType(asType);
-            if (collectionMetadata == null)
-                throw new BTDBException("Cannot find collection metadata for " + asType.ToSimpleName());
-            var creator = collectionMetadata.ODBCreator;
+            var creator = ODBCollectionCreator.Find(asType);
             return (ref MemReader reader, IReaderCtx? ctx, ref byte value) =>
             {
                 var dictId = reader.ReadVUInt64();
@@ -238,10 +232,7 @@ public class ODBSetFieldHandler : IFieldHandler, IFieldHandlerWithNestedFieldHan
                                     " is not compatible with ODBSetFieldHandler.Save");
         var configurationId = GetConfigurationId(asType, typeConverterFactory);
         var configuration = ODBDictionaryConfiguration.Get(configurationId);
-        var collectionMetadata = ReflectionMetadata.FindCollectionByType(asType);
-        if (collectionMetadata == null)
-            throw new BTDBException("Cannot find collection metadata for " + asType.ToSimpleName());
-        var creator = collectionMetadata.ODBCreator;
+        var creator = ODBCollectionCreator.Find(asType);
         return (ref MemWriter writer, IWriterCtx? ctx, ref byte value) =>
         {
             var writerCtx = (IDBWriterCtx)ctx!;

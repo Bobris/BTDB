@@ -367,7 +367,7 @@ public class TableInfo
                         Saver = saver,
                         Getter = getter,
                         Ctx = ctx,
-                        Writer = writer
+                        Writer = ref writer
                     };
 
                     stackAllocator(ref Unsafe.As<FieldSaverCtx, byte>(ref fieldSaverCtx),
@@ -675,7 +675,7 @@ public class TableInfo
                                 Loader = handlerLoad,
                                 Setter = propRefSetter,
                                 Ctx = ctx,
-                                Reader = reader
+                                Reader = ref reader
                             };
 
                             stackAllocator(ref Unsafe.As<FieldLoaderCtx, byte>(ref fieldLoaderCtx),

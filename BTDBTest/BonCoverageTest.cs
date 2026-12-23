@@ -536,4 +536,31 @@ public class BonCoverageTest
         Assert.True(item.TryGetString(out var s));
         Assert.Equal("utf8 duplicated", s);
     }
+
+    [Fact]
+    public void FindingValueByKeyDoesNotMoveKeyIteration()
+    {
+        var builder = new BonBuilder();
+        builder.StartObject();
+        foreach (var key in new[] { "a", "b", "c" })
+        {
+            builder.WriteKey(key);
+            builder.Write(key + "!");
+        }
+
+        builder.FinishObject();
+        var bon = new Bon(builder.FinishAsMemory());
+        Assert.True(bon.TryGetObject(out var obj));
+        var keys = new List<string>();
+        while (keys.Count < 10 && obj.NextKey() is { } key)
+        {
+            keys.Add(key);
+            Assert.True(obj.TryGet("a", out var value));
+            Assert.True(value.TryGetString(out var text));
+            Assert.Equal("a!", text);
+            Assert.False(obj.TryGet("missing", out _));
+        }
+
+        Assert.Equal(["a", "b", "c"], keys);
+    }
 }
