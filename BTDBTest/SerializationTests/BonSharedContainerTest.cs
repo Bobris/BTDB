@@ -140,6 +140,28 @@ public class BonSharedContainerTest
     }
 
     [Fact]
+    public void LimitingItemsDoesNotAllocate()
+    {
+        var builder = new BonBuilder();
+        builder.WriteNull();
+        var original = new Bon(builder.FinishAsMemory());
+        using var json = new System.Text.Json.Utf8JsonWriter(Stream.Null);
+        for (var round = 0; round < 2; round++)
+        {
+            json.Reset();
+            var toDeserialize = original;
+            var toDump = original;
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            var value = BonSerializerFactory.Deserialize(ref toDeserialize);
+            toDump.DumpToJson(json);
+            var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+            Assert.Null(value);
+            // The first round can allocate in static constructors and the buffer of the JSON writer
+            if (round > 0) Assert.Equal(0, allocated);
+        }
+    }
+
+    [Fact]
     public void ContainerCanBeReadRepeatedly()
     {
         var builder = new BonBuilder();
