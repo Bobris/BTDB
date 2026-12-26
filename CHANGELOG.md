@@ -2,6 +2,10 @@
 
 ## [unreleased]
 
+### Fixed
+
+- `BonSerializerFactory.Deserialize`, `Bon.DumpToJson`: crafted Bon pointing to the same or overlapping containers from many places throws `InvalidDataException`. Previously its content was read again for every pointer, so 115 bytes allocated 400 MB and every 5 more bytes doubled it. `BonBuilder` never writes such Bon. Code navigating `Bon` by itself is not limited and can still read a container repeatedly.
+
 ## 36.18.1
 
 ### Fixed

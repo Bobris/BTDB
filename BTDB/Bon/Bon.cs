@@ -998,12 +998,30 @@ public struct BonBuilder
     }
 }
 
+/// Damaged or hostile Bon can point to one container, or to overlapping ones, from many places. Reading such containers
+/// again for every pointer would make a few bytes expand exponentially with their nesting. In valid Bon every item takes
+/// its own byte of the buffer, so reading everything once reads at most as many items as the buffer has bytes.
+sealed class BonReadBudget(long items)
+{
+    long _items = items;
+
+    internal void Consume(ulong items)
+    {
+        if (items > (ulong)_items)
+            throw new InvalidDataException("Bon containers hold more items than their buffer has bytes.");
+        _items -= (long)items;
+    }
+}
+
 public struct Bon
 {
     MemReader _reader;
     uint _items;
     // Containers read through this Bon lie before this position: the pointer to the container holding its values.
     readonly ulong _limit;
+    // Shared with all containers read through this Bon. Set only while the whole content is read once, by
+    // deserialization or DumpToJson; a caller navigating by itself can read the same container repeatedly.
+    BonReadBudget? _budget;
 
     public Bon(ReadOnlyMemory<byte> buf) : this(new ReadOnlyMemoryMemReader(buf))
     {
@@ -1035,13 +1053,26 @@ public struct Bon
     {
     }
 
-    internal Bon(in MemReader reader, ulong ofs, uint items, ulong limit)
+    internal Bon(in MemReader reader, ulong ofs, uint items, ulong limit, BonReadBudget? budget = null)
     {
         _reader = reader;
         _reader.SetCurrentPositionWithoutController(ofs);
         _items = items;
         _limit = limit;
+        _budget = budget;
     }
+
+    internal readonly BonReadBudget? Budget => _budget;
+
+    /// Returns the previous budget, which the caller has to give back to RestoreBudget when it finishes reading.
+    internal BonReadBudget? StartBudget()
+    {
+        var previous = _budget;
+        _budget = new(_reader.End - _reader.Start);
+        return previous;
+    }
+
+    internal void RestoreBudget(BonReadBudget? previous) => _budget = previous;
 
     public BonType BonType
     {
@@ -1186,11 +1217,12 @@ public struct Bon
     /// Each item, or each key and value pair, takes at least a byte of the buffer, so a container holds at most as many
     /// items as the buffer has bytes: a larger count is damage, which would otherwise size the collections it is read
     /// into, or wrap when a dictionary's pairs are doubled into items.
-    static uint ReadItemCount(ref MemReader reader, ulong ofs)
+    readonly uint ReadItemCount(ref MemReader reader, ulong ofs, uint valuesPerItem = 1)
     {
         var items = reader.ReadVUInt32();
         if (items > (ulong)(reader.End - reader.Start))
             throw new InvalidDataException($"Bon container at {ofs} declares {items} items.");
+        _budget?.Consume((ulong)items * valuesPerItem);
         return items;
     }
 
@@ -1212,7 +1244,7 @@ public struct Bon
                 var reader2 = _reader;
                 reader2.SetCurrentPositionWithoutController(ofs);
                 var items = ReadItemCount(ref reader2, ofs);
-                bon = new(_reader, reader2.GetCurrentPositionWithoutController(), items, false, code);
+                bon = new(_reader, reader2.GetCurrentPositionWithoutController(), items, false, code, _budget);
                 return true;
             }
             case Helpers.CodeArraySplitBy32Ptr:
@@ -1223,7 +1255,7 @@ public struct Bon
                 var reader2 = _reader;
                 reader2.SetCurrentPositionWithoutController(ofs);
                 var items = ReadItemCount(ref reader2, ofs);
-                bon = new(_reader, reader2.GetCurrentPositionWithoutController(), items, true, code);
+                bon = new(_reader, reader2.GetCurrentPositionWithoutController(), items, true, code, _budget);
                 return true;
             }
             default:
@@ -1245,7 +1277,7 @@ public struct Bon
                 var reader2 = _reader;
                 reader2.SetCurrentPositionWithoutController(ofs);
                 var items = ReadItemCount(ref reader2, ofs);
-                bon = new(_reader, reader2.GetCurrentPositionWithoutController(), items, false, code);
+                bon = new(_reader, reader2.GetCurrentPositionWithoutController(), items, false, code, _budget);
                 return true;
             }
             default:
@@ -1275,7 +1307,7 @@ public struct Bon
                 ofs = reader2.GetCurrentPositionWithoutController();
                 reader2.SetCurrentPositionWithoutController(ofsKeys);
                 var items = ReadItemCount(ref reader2, ofs);
-                bon = new(_reader, ofs, reader2.GetCurrentPositionWithoutController(), items, code);
+                bon = new(_reader, ofs, reader2.GetCurrentPositionWithoutController(), items, code, _budget);
                 return true;
             }
             default:
@@ -1305,7 +1337,7 @@ public struct Bon
                 reader3.SetCurrentPositionWithoutController(nameOfs);
                 var len = reader3.ReadVUInt32();
                 name = reader3.ReadBlockAsSpan(len);
-                bon = new(_reader, ofs, reader2.GetCurrentPositionWithoutController(), items, code);
+                bon = new(_reader, ofs, reader2.GetCurrentPositionWithoutController(), items, code, _budget);
                 return true;
             }
             default:
@@ -1359,8 +1391,8 @@ public struct Bon
                 var ofs = ReadContainerOffset(out var code);
                 var reader2 = _reader;
                 reader2.SetCurrentPositionWithoutController(ofs);
-                var items = ReadItemCount(ref reader2, ofs);
-                bon = new(_reader, reader2.GetCurrentPositionWithoutController(), items * 2, code);
+                var items = ReadItemCount(ref reader2, ofs, 2);
+                bon = new(_reader, reader2.GetCurrentPositionWithoutController(), items * 2, code, _budget);
                 return true;
             }
             default:
@@ -1370,6 +1402,19 @@ public struct Bon
     }
 
     public void DumpToJson(Utf8JsonWriter writer)
+    {
+        var previousBudget = StartBudget();
+        try
+        {
+            DumpItemToJson(writer);
+        }
+        finally
+        {
+            RestoreBudget(previousBudget);
+        }
+    }
+
+    void DumpItemToJson(Utf8JsonWriter writer)
     {
         switch (BonType)
         {
@@ -1447,7 +1492,7 @@ public struct Bon
                     pos += bon.Items;
                     while (!bon.Eof)
                     {
-                        bon.DumpToJson(writer);
+                        bon.DumpItemToJson(writer);
                     }
                 }
 
@@ -1462,7 +1507,7 @@ public struct Bon
                 {
                     while (!bon.Eof)
                     {
-                        bon.DumpToJson(writer);
+                        bon.DumpItemToJson(writer);
                     }
                 }
 
@@ -1476,7 +1521,7 @@ public struct Bon
                 while (o.NextKey() is { } k)
                 {
                     writer.WritePropertyName(k);
-                    ov.DumpToJson(writer);
+                    ov.DumpItemToJson(writer);
                 }
 
                 writer.WriteEndObject();
@@ -1490,7 +1535,7 @@ public struct Bon
                 while (c.NextKey() is { } k)
                 {
                     writer.WritePropertyName(k);
-                    cv.DumpToJson(writer);
+                    cv.DumpItemToJson(writer);
                 }
 
                 writer.WriteEndObject();
@@ -1501,8 +1546,8 @@ public struct Bon
                 while (!db.Eof)
                 {
                     writer.WriteStartArray();
-                    db.DumpToJson(writer);
-                    db.DumpToJson(writer);
+                    db.DumpItemToJson(writer);
+                    db.DumpItemToJson(writer);
                     writer.WriteEndArray();
                 }
 
@@ -1541,19 +1586,22 @@ public struct ArrayBon
     readonly uint _items;
     readonly bool _splitBy32;
     readonly ulong _limit;
+    readonly BonReadBudget? _budget;
 
     public ArrayBon(in MemReader reader, ulong ofs, uint items, bool splitBy32) : this(reader, ofs, items, splitBy32,
         ulong.MaxValue)
     {
     }
 
-    internal ArrayBon(in MemReader reader, ulong ofs, uint items, bool splitBy32, ulong limit)
+    internal ArrayBon(in MemReader reader, ulong ofs, uint items, bool splitBy32, ulong limit,
+        BonReadBudget? budget = null)
     {
         _reader = reader;
         _ofs = ofs;
         _items = items;
         _splitBy32 = splitBy32;
         _limit = limit;
+        _budget = budget;
     }
 
     public uint Items => _items;
@@ -1570,7 +1618,7 @@ public struct ArrayBon
         {
             _reader.SetCurrentPositionWithoutController(_ofs + index / 32 * 8);
             var ofs = _reader.ReadUInt64LE();
-            bon = new(_reader, ofs, Math.Min(_items - index / 32 * 32, 32), _limit);
+            bon = new(_reader, ofs, Math.Min(_items - index / 32 * 32, 32), _limit, _budget);
             var skipCount = index % 32;
             for (var i = 0u; i < skipCount; i++)
             {
@@ -1579,7 +1627,7 @@ public struct ArrayBon
         }
         else
         {
-            bon = new(_reader, _ofs, _items, _limit);
+            bon = new(_reader, _ofs, _items, _limit, _budget);
             for (var i = 0u; i < index; i++)
             {
                 bon.Skip();
@@ -1597,6 +1645,7 @@ public struct KeyedBon
     readonly ulong _ofsKeys;
     readonly uint _items;
     readonly ulong _limit;
+    readonly BonReadBudget? _budget;
     uint _keysItemsIter;
 
     public KeyedBon(in MemReader reader, ulong ofs, ulong ofsKeys, uint items) : this(reader, ofs, ofsKeys, items,
@@ -1604,13 +1653,15 @@ public struct KeyedBon
     {
     }
 
-    internal KeyedBon(in MemReader reader, ulong ofs, ulong ofsKeys, uint items, ulong limit)
+    internal KeyedBon(in MemReader reader, ulong ofs, ulong ofsKeys, uint items, ulong limit,
+        BonReadBudget? budget = null)
     {
         _reader = reader;
         _ofs = ofs;
         _ofsKeys = ofsKeys;
         _items = items;
         _limit = limit;
+        _budget = budget;
         _keysItemsIter = items;
         _reader.SetCurrentPositionWithoutController(ofsKeys);
     }
@@ -1619,7 +1670,7 @@ public struct KeyedBon
 
     public Bon Values()
     {
-        return new(_reader, _ofs, _items, _limit);
+        return new(_reader, _ofs, _items, _limit, _budget);
     }
 
     public void Reset()
@@ -1671,7 +1722,7 @@ public struct KeyedBon
             }
 
             if (!reader.ReadBlockAsSpan((uint)l).SequenceEqual(keyBuf)) continue;
-            bon = new(_reader, _ofs, (uint)i + 1, _limit);
+            bon = new(_reader, _ofs, (uint)i + 1, _limit, _budget);
             while (i-- > 0)
             {
                 bon.Skip();
