@@ -50,7 +50,8 @@ public class ReadOnlyKeyValueDBFuzzTest
             {
                 var key = Span<byte>.Empty;
                 var value = Span<byte>.Empty;
-                cursor.GetKeySpan(ref key);
+                if (cursor.GetKeySpan(ref key).Length > bytes.Length)
+                    throw new InvalidOperationException("Key is longer than the data");
                 cursor.GetValueSpan(ref value);
                 cursor.GetKeyIndex();
                 if (++count > 100_000) throw new InvalidOperationException("Iteration does not end");

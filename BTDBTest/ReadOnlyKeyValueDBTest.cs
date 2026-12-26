@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using BTDB.Buffer;
 using BTDB.KVDBLayer;
 using BTDB.KVDBLayer.ReadOnly;
 using BTDB.ODBLayer;
@@ -421,6 +422,54 @@ public class ReadOnlyKeyValueDBTest
         Assert.Throws<InvalidDataException>(() => ReadOnlyKeyValueDB.Create(data.AsMemory(0, data.Length - 1)));
         Assert.Throws<InvalidDataException>(() => ReadOnlyKeyValueDB.Create(data.AsMemory(1)));
         Assert.Throws<InvalidDataException>(() => ReadOnlyKeyValueDB.Create(new byte[3]));
+    }
+
+    // Only the end of the last suffix was checked, so another one read up to 64 KB of memory behind the data, even with
+    // a valid checksum, which anybody can calculate.
+    [Theory]
+    [InlineData(3)]
+    [InlineData(200)]
+    [InlineData(ushort.MaxValue)]
+    public void SuffixEndBehindItsNodeIsRejected(int damagedEnd)
+    {
+        var data = new List<byte>();
+        data.AddRange("roBTDB"u8);
+        data.AddRange([0, 2]); // version
+        data.AddRange([2, 0, 0]); // key count, commit ulong, count of ulongs
+        var root = data.Count;
+        data.AddRange([2, 0]); // leaf with two keys and no common prefix
+        data.AddRange(BitConverter.GetBytes((ushort)damagedEnd));
+        data.AddRange(BitConverter.GetBytes((ushort)2));
+        data.AddRange("ab"u8);
+        data.AddRange(new byte[8]); // both values are empty
+        data.AddRange(BitConverter.GetBytes((uint)root));
+        data.AddRange(BitConverter.GetBytes(XxHash64.Hash(data.ToArray())));
+        // The data are followed by foreign memory, long enough for the test itself to be safe
+        var memory = new byte[data.Count + 2 * ushort.MaxValue];
+        data.CopyTo(memory);
+
+        using var db = ReadOnlyKeyValueDB.Create(memory.AsMemory(0, data.Count), verifyChecksum: true);
+        using var tr = db.StartReadOnlyTransaction();
+        using var cursor = tr.CreateCursor();
+        Assert.True(cursor.FindKeyIndex(0));
+        Assert.Throws<InvalidDataException>(() =>
+        {
+            var buffer = Span<byte>.Empty;
+            cursor.GetKeySpan(ref buffer);
+        });
+        Assert.Throws<InvalidDataException>(() =>
+        {
+            var buffer = Memory<byte>.Empty;
+            cursor.GetKeyMemory(ref buffer, true);
+        });
+        Assert.Throws<InvalidDataException>(() => cursor.GetStorageSizeOfCurrentKey());
+        Assert.Throws<InvalidDataException>(() => cursor.KeyHasPrefix("a"u8));
+        Assert.Throws<InvalidDataException>(() =>
+        {
+            var buffer = Span<byte>.Empty;
+            cursor.FastIterate(ref buffer, (_, _) => false);
+        });
+        Assert.Throws<InvalidDataException>(() => cursor.Find("a"u8, 0));
     }
 
     public class Person
