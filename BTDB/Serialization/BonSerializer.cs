@@ -797,6 +797,7 @@ public class BonSerializerFactory : ISerializerFactory
     {
         // Damaged or hostile data can nest, or loop, deeper than the stack: fail with an exception instead of crashing.
         RuntimeHelpers.EnsureSufficientExecutionStack();
+        if (!AsCtx(ref ctx).Bon.HasBudget) return DeserializeRootObject(ref ctx);
         switch (AsCtx(ref ctx).Bon.BonType)
         {
             case BonType.Null:
@@ -912,6 +913,22 @@ public class BonSerializerFactory : ISerializerFactory
             }
             default:
                 throw new InvalidDataException("Cannot deserialize BonType " + AsCtx(ref ctx).Bon.BonType);
+        }
+    }
+
+    // Everything nested in the root shares its budget, so containers damaged to be shared cannot multiply its content.
+    unsafe object? DeserializeRootObject(ref DeserializerCtx ctx)
+    {
+        ref var bon = ref AsCtx(ref ctx).Bon;
+        var budget = bon.BufferLength;
+        var previousBudget = bon.ExchangeBudget((nint)(&budget));
+        try
+        {
+            return DeserializeObject(ref ctx);
+        }
+        finally
+        {
+            bon.ExchangeBudget(previousBudget);
         }
     }
 
