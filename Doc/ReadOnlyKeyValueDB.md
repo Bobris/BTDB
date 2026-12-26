@@ -44,9 +44,10 @@ Opening reads only the header and footer, so a memory mapped file is read as it 
 * `StartTransaction` and `StartReadOnlyTransaction` return the same kind of read only transaction. Every modification,
   `StartWritingTransaction` and `CreateKvi` throw `BTDBException`. `SetCommitUlong` and `SetUlong` are allowed only
   with the stored value. `Compact` does nothing.
-* Truncated data and node or value offsets outside the data throw `InvalidDataException` when the database is opened
-  or the node is read. Other damage is detected only by checking the checksum; without it a damaged key or value reads
-  as other content.
+* Truncated data, node or value offsets outside the data and keys ending outside their node throw
+  `InvalidDataException` when the database is opened or the node or key is read. Other damage is detected only by
+  checking the checksum; without it a damaged key or value reads as other content. The checksum finds accidental damage
+  only: whoever crafts the data can calculate it too.
 
 ## Format
 

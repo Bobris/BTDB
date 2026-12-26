@@ -66,11 +66,13 @@ sealed class ReadOnlyKeyValueDBCursor : IKeyValueDBCursor
 
         internal ReadOnlySpan<byte> Prefix(nuint begin) => ReadOnlyFormat.Span(begin + _prefixOffset, _prefixLength);
 
+        /// Read checks only the end of the last suffix against the data, so any other end past it is refused here:
+        /// it would read behind the node and even behind the data.
         internal ReadOnlySpan<byte> Suffix(nuint begin, int index)
         {
             var start = index == 0 ? 0 : SuffixEnd(begin, index - 1);
             var end = SuffixEnd(begin, index);
-            if (end < start) throw Corrupted();
+            if (end < start || (ulong)_suffixesOffset + end > _pointersOffset) throw Corrupted();
             return ReadOnlyFormat.Span(begin + _suffixesOffset + start, end - start);
         }
 

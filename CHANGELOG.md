@@ -2,6 +2,10 @@
 
 ## [unreleased]
 
+### Fixed
+
+- `ReadOnlyKeyValueDB`: damaged or crafted data can no longer make reading a key return up to 64 KB of memory behind the data, or crash the process when the file is memory mapped. Only the end of the last key suffix in a node was checked. Now any suffix ending behind its node throws `InvalidDataException`. Verifying the checksum did not help against crafted data, because anybody can calculate it.
+
 ## 36.18.1
 
 ### Fixed
