@@ -196,6 +196,33 @@ and reuse the cached plan. Queries passed to code which reads `Expression` still
 Interceptors need the `InterceptsLocation` support of the .NET 9 SDK compiler (Roslyn 4.12) or newer; with an older
 compiler, or without the opt-in, nothing is generated.
 
+## Warning of a useless copy of relation rows
+
+The package contains an analyzer which reports the warning BTDB0060 for a loop such as:
+
+```csharp
+foreach (var show in shows.ToList()) // BTDB0060: 'ToList()' is not needed
+{
+    show.Capacity = Math.Max(show.SeatsLeft, 100);
+    shows.Update(show);
+}
+```
+
+Rows can be updated or removed while they are enumerated, and the copy loads all of them into memory; see
+[Relations](Relations.md#modification-check-during-enumeration). It looks at `ToList()` and `ToArray()` of the relation,
+of `FindBy…` and `ListBy…` methods returning more rows, and of `Query<T>()` with or without `Where`, directly in `foreach`.
+
+It reports only what it can see to be safe, so it misses some useless copies. It keeps quiet when the loop:
+
+- inserts or upserts into the same relation, or calls anything of it but a read, `Update` of the current row or
+  `RemoveById` of the current row's primary key,
+- changes a primary key field, or a field of the secondary index it lists by (for `Query`, of any secondary index),
+- calls a method, delegate or constructor with arguments which is not from .NET, as it could reach the relation,
+- contains `await` or `yield return`.
+
+Change its severity like that of any analyzer, for example with `dotnet_diagnostic.BTDB0060.severity = none` in
+`.editorconfig`, or silence one loop with `#pragma warning disable BTDB0060`. There is no automatic fix.
+
 ## Backend action handlers
 
 In a project referencing `BTDB.BackendActions`, every concrete, non-generic public or internal class implementing

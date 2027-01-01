@@ -6,6 +6,7 @@
 
 - `BTDB.Replication.EventSourcing`: `EventPublisher.ConsumptionStopped` is set as soon as the publisher, with `Detachment` configured, meets an event its build cannot read. A host that does not use `BTDB.Replication.Node` should send the node no new requests from then on.
 - `TransactionLogCapture.Stop` keeps `Completed` where it is, for a process which cannot go on with the shared history and will restart.
+- Source generator package: the new warning BTDB0060 reports `foreach (var row in relation.ToList())`, also with `ToArray()`, when the loop visibly does not need the copy: rows can be updated or removed while they are enumerated. See [SourceGenerator.md](Doc/SourceGenerator.md#warning-of-a-useless-copy-of-relation-rows).
 
 ### Fixed
 

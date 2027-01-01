@@ -772,6 +772,9 @@ secondary indexes may change, and items stored by an older version of the class 
 index, an update of that index's own fields moves the item, and one moved ahead of the enumerator can be listed again.
 Enumerate by primary key for such a change. An item inserted ahead of the enumerator can be listed too.
 
+The source generator package [warns](SourceGenerator.md#warning-of-a-useless-copy-of-relation-rows) of a `ToList()` which
+the loop visibly does not need (BTDB0060).
+
 Removing each listed item while enumerating lists every item once, also for ranges of `ListBy…` with an
 `AdvancedEnumeratorParam` in both orders, which stop at their key bounds (`RemovingEachListedItemListsEveryItemOnce`
 and `RemovingListedItemsKeepsEnumerationInRange` in
