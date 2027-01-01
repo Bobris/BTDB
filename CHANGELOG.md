@@ -2,6 +2,8 @@
 
 ## [unreleased]
 
+## 36.19.0
+
 ### Added
 
 - `BTDB.Replication.EventSourcing`: `EventPublisher.ConsumptionStopped` is set as soon as the publisher, with `Detachment` configured, meets an event its build cannot read. A host that does not use `BTDB.Replication.Node` should send the node no new requests from then on.
