@@ -575,11 +575,15 @@ public static class BTDBNodeHosting
                 await next(http);
     }
 
-    // False when the request was aborted while catching up: its handler must not run.
+    // False when the request was aborted while catching up, or the node met an event its build cannot read and answered
+    // 503: its handler must not run.
     static async ValueTask<bool> CatchUpIfMarkedAsync(HttpContext http, BTDBNode node)
     {
         if (CatchUpTimeout(http) is not { } timeout || !http.Items.TryAdd(CaughtUpKey, null)) return true;
-        return await node.CatchUpBeforeRequestAsync(http.Request.Path.Value, timeout, http.RequestAborted);
+        if (!await node.CatchUpBeforeRequestAsync(http.Request.Path.Value, timeout, http.RequestAborted)) return false;
+        if (!node.HasStoppedConsuming) return true;
+        WriteNotReady(http);
+        return false;
     }
 
     static TimeSpan? CatchUpTimeout(HttpContext http)
@@ -755,7 +759,7 @@ public static class BTDBNodeHosting
 
     /// <summary>Maps common BTDB event-publishing exceptions on Minimal API endpoints or route groups to HTTP status
     /// codes: <see cref="ArgumentException"/> to <c>400 Bad Request</c>, <see cref="EventTooLargeException"/> to
-    /// <c>413 Payload Too Large</c>, and detached <see cref="TimeoutException"/> (wrapping
+    /// <c>413 Payload Too Large</c>, and the <see cref="TimeoutException"/> of a node that stopped consuming (wrapping
     /// <see cref="EventConsumptionStoppedException"/>) to <c>503 Service Unavailable</c> with
     /// <c>Cache-Control: no-store</c> and <c>Retry-After: 1</c>.</summary>
     public static TBuilder WithBTDBExceptionMapping<TBuilder>(this TBuilder builder)
@@ -776,7 +780,7 @@ public static class BTDBNodeHosting
             {
                 return Results.Problem(tooLarge.Message, statusCode: StatusCodes.Status413PayloadTooLarge);
             }
-            catch (TimeoutException detached) when (detached.InnerException is EventConsumptionStoppedException)
+            catch (TimeoutException stopped) when (stopped.InnerException is EventConsumptionStoppedException)
             {
                 WriteNotReady(context.HttpContext);
                 return Results.Empty;

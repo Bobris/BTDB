@@ -127,8 +127,15 @@ sealed class BackendActionsEventHandler(BackendActions actions) :
     public ActionEnqueuedResult Consume(ActionEnqueued ev)
     {
         UnreadableEventDataException.ThrowIfUnknownType(ev.Input, "The action input");
+        actions.EnsureRegistered((IActionInput)ev.Input!);
         var id = actions.Enqueue((IActionInput)ev.Input!, ev.Priority, ev.StartAt);
         return new() { TenantId = id.TenantId, ActionId = id.ActionId };
+    }
+
+    public ActionCancelResult? Validate(ActionCancelRequested ev)
+    {
+        BackendActions.CheckCancel(ev);
+        return null;
     }
 
     public ActionCancelResult Consume(ActionCancelRequested ev) =>

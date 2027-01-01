@@ -359,8 +359,8 @@ A skipped event commits only its cursor. A local publication waiting for it fail
 ### Detached nodes of an older build
 
 During a rolling upgrade a node of the older build detaches when the newer generation publishes its schema, and then
-reads events of types its build does not have. Configure `EventPublisherOptions.Detachment` so it stops consuming
-gracefully instead of failing at once:
+reads events of types its build does not have. It meets them without detaching when the newer build kept the same
+generation. Configure `EventPublisherOptions.Detachment` so it stops consuming gracefully instead of failing at once:
 
 ```csharp
 new EventPublisherOptions
@@ -370,19 +370,20 @@ new EventPublisherOptions
 };
 ```
 
-When an event cannot be deserialized and the database is detached, or detaches within `DrainTimeout`, the publisher
-consumes nothing more. Queries keep reading the local database, which is no longer canonical. Every wait for a local
+When an event cannot be deserialized, the publisher consumes nothing more and sets `ConsumptionStopped` at once,
+whether or not the database is detached. Queries keep reading the local database, which only falls behind, so the host
+must send the node no new requests from then on; `BTDB.Replication.Node` answers them 503. Every wait for a local
 consume ends with a `TimeoutException` whose inner exception is `EventConsumptionStoppedException`: the pending ones,
 `WaitForAppliedAsync`, `CatchUpAsync` (at once, without asking for the topic's end) and later publications, which still
-reach the data topic and are consumed by the leader, so their outcome is unknown here. Replication readiness already
-reports a detached node as not ready, so it receives no new requests. After `DrainTimeout`, `Completion` faults with
-`EventConsumptionStoppedException`; restart or replace the node then. An unreadable event on a database that does not
-detach in time still stops the publisher with its deserialization error.
+reach the data topic and are consumed by nodes that can read the event, so their outcome is unknown here. Requests
+already running may finish. On a database that is detached, or detaches within `DrainTimeout`, `Completion` faults after
+another `DrainTimeout` with `EventConsumptionStoppedException`; on one that does not detach, it faults after
+`DrainTimeout` with the deserialization error. Restart or replace the node then.
 
 A newer build's type in a field declared as `object` does not fail deserialization: it loads as a dynamic stand-in.
 A handler that reads such a field calls `UnreadableEventDataException.ThrowIfUnknownType(value, "...")` in `Consume`.
-The publisher then rolls the event back and treats it as unreadable, with the same graceful stop on a detached node;
-otherwise the publisher stops with the exception instead of rejecting only that event. BackendActions does this for
+The publisher then rolls the event back and treats it as unreadable, with the same graceful stop; without `Detachment`
+it stops with the exception instead of rejecting only that event. BackendActions does this for
 action inputs, results and progress. An older build reads new fields of known types without them, so keep event, action input and
 action result classes for at least one generation after the last build that uses them.
 

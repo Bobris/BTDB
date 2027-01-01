@@ -90,7 +90,10 @@ internal sealed class ActionWorker(BackendActions actions, EventPublisher publis
         lock (_lock)
             return new()
             {
-                WorkerSession = Session, NodeId = nodeId, Cpu = _options.WorkerCpu, Generation = generation,
+                WorkerSession = Session, NodeId = nodeId, Cpu = _options.WorkerCpu,
+                // A node that stopped consuming never sees the start of a new action, which would only lose an attempt.
+                // As a worker of an older generation it gets none, while its running attempts go on.
+                Generation = _publisher.ConsumptionStopped == null ? generation : 0,
                 Draining = draining,
                 Running = draining ? [] : _running.Values.Select(e => AttemptMessage.From(e.Id, e.Attempt, e.CpuDelta,
                     e.CancellationReason != ActionCancellationReason.None)).ToList(),

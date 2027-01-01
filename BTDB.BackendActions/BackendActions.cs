@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using BTDB.KVDBLayer;
 using BTDB.ODBLayer;
 using BTDB.Replication.EventSourcing;
 
@@ -199,6 +200,41 @@ public sealed partial class BackendActions
 
     internal ActionType? TypeOf(string name) => _byName.GetValueOrDefault(name);
 
+    // Only a build which registers a type publishes its enqueues and scheduled starts. This one cannot make the same
+    // change, and passing the event without it would leave a different history.
+    static UnreadableEventDataException NotRegistered(string name) =>
+        new($"The action type '{name}' is not registered in this build.");
+
+    internal void EnsureRegistered(IActionInput input)
+    {
+        if (!_byInput.ContainsKey(input.GetType())) throw NotRegistered(input.GetType().FullName!);
+    }
+
+    // The database cannot load an input whose class this build does not register. Inside a consume the event then is
+    // unreadable, as one which carries such an input: rejecting it would leave a different history than on the nodes
+    // which can apply it. An input that loads without its handler is fine; its action calls nothing.
+    static T? FindRow<T>(Func<ulong, ulong, T?> find, ulong tenantId, ulong actionId) where T : class
+    {
+        try
+        {
+            return find(tenantId, actionId);
+        }
+        catch (BTDBException error) when (!Ambient.IsQuery)
+        {
+            throw new UnreadableEventDataException($"This build cannot load action {tenantId}/{actionId}: {error.Message}");
+        }
+    }
+
+    static QueuedAction? FindQueued(ulong tenantId, ulong actionId) =>
+        FindRow(Ambient.Relation<IQueuedActions>().FindByIdOrDefault, tenantId, actionId);
+
+    static DelayedAction? FindDelayed(ulong tenantId, ulong actionId) =>
+        FindRow(Ambient.Relation<IDelayedActions>().FindByIdOrDefault, tenantId, actionId);
+
+    /// <summary>Throws in the publisher's query when this node cannot load the action to cancel, so the request fails
+    /// for its caller rather than stopping every node that cannot load it either.</summary>
+    internal static void CheckCancel(ActionCancelRequested ev) => FindQueued(ev.TenantId, ev.ActionId);
+
     /// <summary>Enqueues as <see cref="Enqueue"/> does and returns the action it queued into. Inside a query scope it
     /// publishes <see cref="ActionEnqueued"/> with the scope's publisher and waits for its consume; inside a consume it
     /// queues in the consume's transaction; outside an ambient scope it publishes with <see cref="DefaultPublisher"/>
@@ -262,7 +298,7 @@ public sealed partial class BackendActions
         CurrentConsume();
         if (Ambient.Relation<IDelayedActions>().RemoveById(id.TenantId, id.ActionId)) return true;
         var queued = Ambient.Relation<IQueuedActions>();
-        if (queued.FindByIdOrDefault(id.TenantId, id.ActionId) is not { } row) return false;
+        if (FindQueued(id.TenantId, id.ActionId) is not { } row) return false;
         if (row.IsStarted)
         {
             if (!row.IsCancelled)
@@ -398,7 +434,7 @@ public sealed partial class BackendActions
         {
             // Also a rejected start: the coordinator then releases the attempt's worker.
             Changed(new(started.TenantId, started.ActionId));
-            if (queued.FindByIdOrDefault(started.TenantId, started.ActionId) is not { } row || row.IsCancelled ||
+            if (FindQueued(started.TenantId, started.ActionId) is not { } row || row.IsCancelled ||
                 started.Attempt != row.RunAttempts + 1)
                 continue;
             if (!row.IsStarted) RemoveIndex(row);
@@ -435,9 +471,7 @@ public sealed partial class BackendActions
     internal void Finish(ActionFinished ev)
     {
         CheckKind(ev);
-        var queued = Ambient.Relation<IQueuedActions>();
-        if (queued.FindByIdOrDefault(ev.TenantId, ev.ActionId) is not { IsStarted: true } row ||
-            row.RunAttempts != ev.Attempt)
+        if (FindQueued(ev.TenantId, ev.ActionId) is not { IsStarted: true } row || row.RunAttempts != ev.Attempt)
             return; // a superseded attempt or an action that already finished
         Complete(row, ev.Kind, ev.Attempt, Reported(row.Name, ev.Result, "The action result"), ev.Error);
     }
@@ -445,8 +479,7 @@ public sealed partial class BackendActions
     internal void Interrupt(ActionInterrupted ev)
     {
         var queued = Ambient.Relation<IQueuedActions>();
-        if (queued.FindByIdOrDefault(ev.TenantId, ev.ActionId) is not { IsStarted: true } row ||
-            row.RunAttempts != ev.Attempt)
+        if (FindQueued(ev.TenantId, ev.ActionId) is not { IsStarted: true } row || row.RunAttempts != ev.Attempt)
             return; // a superseded attempt, a repeated report or an action that already finished
         if (Reported(row.Name, ev.Progress, "The action progress") is { } progress)
         {
@@ -485,7 +518,7 @@ public sealed partial class BackendActions
         var delayed = Ambient.Relation<IDelayedActions>();
         foreach (var key in ev.Actions)
         {
-            if (delayed.FindByIdOrDefault(key.TenantId, key.ActionId) is not { } row || row.StartAt > ev.When) continue;
+            if (FindDelayed(key.TenantId, key.ActionId) is not { } row || row.StartAt > ev.When) continue;
             delayed.RemoveById(row.TenantId, row.ActionId);
             try
             {
@@ -508,6 +541,7 @@ public sealed partial class BackendActions
         var run = runs.FindByIdOrDefault(ev.Name);
         if ((run?.LastRun ?? default) != ev.ExpectedLastRun) return; // another start already moved it
         runs.Upsert(new() { Name = ev.Name, LastRun = ev.NewLastRun });
+        if (ev.Start && TypeOf(ev.Name) == null) throw NotRegistered(ev.Name);
         if (ev.Start && TypeOf(ev.Name) is { Create: { } create } type)
         {
             try

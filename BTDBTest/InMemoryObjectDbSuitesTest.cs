@@ -50,3 +50,9 @@ public class InMemoryRelationSecondaryKeyUpgradeTest(ITestOutputHelper output) :
 {
     protected override IKeyValueDB CreateKeyValueDB() => new InMemoryKeyValueDB();
 }
+
+public class InMemoryObjectDbUpdateDuringEnumerationTest(ITestOutputHelper output)
+    : ObjectDbUpdateDuringEnumerationTest(output)
+{
+    protected override IKeyValueDB CreateKeyValueDB() => new InMemoryKeyValueDB();
+}

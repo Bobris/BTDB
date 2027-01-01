@@ -2,6 +2,8 @@ using System.Diagnostics;
 using System.Net;
 using BTDB.Replication.Azure.Test;
 using BTDB.Replication.EventLog;
+using BTDB.Replication.EventSourcing;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -104,6 +106,98 @@ public class ClusterTest(BlobStorageFixture azure) : IClassFixture<BlobStorageFi
         {
             await Task.WhenAll(upgraded.Select(node => node.DisposeAsync().AsTask()));
         }
+    }
+
+    /// <summary>A newer build of the same generation publishes an event or action type the older one lacks. Nothing
+    /// detaches the older node, here even the leader, but it will never apply that event, so it must not serve requests.
+    /// The newer one goes on and takes over once the older one stops.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnOlderNodeAnswers503AtOnceAtAnEventItCannotRead(bool action)
+    {
+        using var root = new TempDirectory();
+        static void Map(WebApplication app)
+        {
+            app.MapBTDBHealthChecks();
+            app.MapGet("/api/notes", () => Ambient.Relation<INoteTable>().Count).WithBTDBQuery();
+            app.MapGet("/api/plain", () => "served");
+        }
+        await using var older = await TestNode.StartAsync(Path.Combine(root.Path, "node-1"),
+            TestDomain.Options(cluster: Node("node-1")) with { TypeNameMapper = new OlderBuildMapper() }, configureApp: Map);
+        await older.ReadyAsync();
+        await using var newer = await TestNode.StartAsync(Path.Combine(root.Path, "node-2"),
+            TestDomain.Options(cluster: Node("node-2")), configureApp: Map);
+        await newer.ReadyAsync();
+        var id = await newer.AddNoteAsync("both builds know this");
+        Assert.NotNull(await TestNode.EventuallyAsync(() => older.FindNoteAsync(id), "the note on the older node"));
+        Assert.Equal(ReplicationNodeRole.Leader, older.Node.Role);
+        using var client = new HttpClient { BaseAddress = older.Address };
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/notes")).StatusCode);
+
+        if (action)
+            using (await newer.Node.StartQueryAsync())
+                await newer.Services.GetRequiredService<BackendActions.BackendActions>().EnqueueAsync(new PingAction { Message = "new" });
+        else await newer.Node.PublishAsync(new NoteRemoved { Id = id });
+        var started = Stopwatch.GetTimestamp();
+        await TestNode.EventuallyAsync(() => Task.FromResult(older.Node.IsReady ? null : older), "the older node not to be ready");
+        // Far below the drain timeout of 30 s, after which the process restarts.
+        Assert.True(Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(5));
+        Assert.False(older.RestartRequested);
+        foreach (var path in new[] { "/api/notes", "/api/plain", "/health/ready" })
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, (await client.GetAsync(path)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health/live")).StatusCode);
+        Assert.False(older.Node.TryStartQuery(out _));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => older.Node.WaitUntilReadyAsync().WaitAsync(TestNode.Timeout));
+
+        // The newer node goes on.
+        using var other = new HttpClient { BaseAddress = newer.Address };
+        Assert.Equal(action ? "1" : "0", await other.GetStringAsync("/api/notes"));
+        Assert.NotEqual(0ul, await newer.AddNoteAsync("after the older node stopped consuming"));
+        await Task.Delay(1000); // many comparisons with the leader's history
+        Assert.False(newer.RestartRequested);
+        Assert.True(newer.Node.IsReady);
+        await older.Host.StopAsync();
+        await TestNode.EventuallyAsync(() => Task.FromResult(newer.Node.Role == ReplicationNodeRole.Leader ? newer : null),
+            "the newer node to lead");
+        Assert.False(newer.RestartRequested);
+        if (action)
+            Assert.Equal("new", await newer.Services.GetRequiredService<PingActionHandler>().Ran.Task.WaitAsync(TestNode.Timeout));
+    }
+
+    /// <summary>An older node that starts after an action of a type it lacks was enqueued restores past that event, so it
+    /// serves until the next event of the action.</summary>
+    [Fact]
+    public async Task ARestartedOlderNodeAnswers503AtAnEventOfAnActionTypeItDoesNotRegister()
+    {
+        using var root = new TempDirectory();
+        await using var newer = await TestNode.StartAsync(Path.Combine(root.Path, "node-1"),
+            TestDomain.Options(cluster: Node("node-1")));
+        await newer.ReadyAsync();
+        var actions = newer.Services.GetRequiredService<BackendActions.BackendActions>();
+        string[] ping = [typeof(PingAction).FullName!];
+        using (await newer.Node.StartQueryAsync())
+        {
+            await actions.SuspendAsync(ping);
+            await actions.EnqueueAsync(new PingAction { Message = "new" });
+        }
+        await using var older = await TestNode.StartAsync(Path.Combine(root.Path, "node-2"),
+            TestDomain.Options(cluster: Node("node-2")) with
+            {
+                TypeNameMapper = new OlderBuildMapper(), HandlerFilter = type => type != typeof(PingActionHandler)
+            }, configureApp: app => app.MapGet("/api/plain", () => "served"));
+        await older.ReadyAsync();
+        using var client = new HttpClient { BaseAddress = older.Address };
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/api/plain")).StatusCode);
+
+        using (await newer.Node.StartQueryAsync()) await actions.SuspendAsync(ping, suspended: false);
+        await TestNode.EventuallyAsync(() => Task.FromResult(older.Node.IsReady ? null : older), "the older node not to be ready");
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, (await client.GetAsync("/api/plain")).StatusCode);
+        Assert.Equal("new", await newer.Services.GetRequiredService<PingActionHandler>().Ran.Task.WaitAsync(TestNode.Timeout));
+        await Task.Delay(1000); // many comparisons with the leader's history
+        Assert.False(older.RestartRequested); // it drains: its history did not diverge
+        Assert.True(newer.Node.IsReady);
+        Assert.False(newer.RestartRequested);
     }
 
     /// <summary>A running peer keeps a subscription to the stopping node's event log and a backend action exchange open.

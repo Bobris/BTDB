@@ -2,16 +2,17 @@ using BTDB.EventStoreLayer;
 
 namespace BTDB.Replication.EventSourcing;
 
-/// <summary>Stops consumption gracefully on a node whose database replication detached, typically a node of an older
-/// application generation after the newer one published its schema. Its local database is no longer canonical, and
-/// the newer build publishes events this build may not be able to read. When an event cannot be deserialized (or its
-/// handler throws <see cref="UnreadableEventDataException"/>) and the database is detached (or detaches within <see cref="DrainTimeout"/>), the publisher consumes nothing more instead of
-/// stopping at once: queries keep working on the local database, every wait for a local consume (pending and later
-/// publications, <see cref="EventPublisher.WaitForAppliedAsync"/>) ends with a <see cref="TimeoutException"/>, and
-/// after <see cref="DrainTimeout"/> <see cref="EventPublisher.Completion"/> faults with
-/// <see cref="EventConsumptionStoppedException"/> so the host restarts or is replaced. Replication readiness already
-/// reports a detached node as not ready, so it gets no new requests meanwhile. Without detachment an unreadable event
-/// stops the publisher with its deserialization error, as without these options.</summary>
+/// <summary>Stops consumption gracefully at an event this build cannot read: one that cannot be deserialized, or whose
+/// handler throws <see cref="UnreadableEventDataException"/>. A newer build published it, typically after its generation
+/// detached this node's database. The publisher then consumes nothing more: queries keep working on the local database
+/// for requests already running, <see cref="EventPublisher.ConsumptionStopped"/> is set, so the host sends the node no
+/// new ones, and every wait for a local consume (pending and later publications,
+/// <see cref="EventPublisher.WaitForAppliedAsync"/>) ends at once with a <see cref="TimeoutException"/>. On a database
+/// that is detached, or detaches within <see cref="DrainTimeout"/>, <see cref="EventPublisher.Completion"/> faults after
+/// another <see cref="DrainTimeout"/> with <see cref="EventConsumptionStoppedException"/>. On one that does not, as when
+/// the newer build has the same generation, it faults after <see cref="DrainTimeout"/> with the deserialization error.
+/// Either way the host restarts or is replaced. Without these options an unreadable event stops the publisher with that
+/// error at once.</summary>
 public sealed class EventDetachmentOptions
 {
     /// <param name="status">This node's replication status.</param>
@@ -38,10 +39,10 @@ public sealed class EventDetachmentOptions
     }
 }
 
-/// <summary>A detached node stopped consuming at an event this build cannot read (see
+/// <summary>This node stopped consuming at an event its build cannot read (see
 /// <see cref="EventDetachmentOptions"/>). Restart the node: its database restores the canonical history.</summary>
 public sealed class EventConsumptionStoppedException(ulong eventId, Exception error)
-    : Exception($"The database detached and this node stopped consuming at event {eventId}, which it cannot read.", error)
+    : Exception($"This node stopped consuming at event {eventId}, which it cannot read.", error)
 {
     public ulong EventId { get; } = eventId;
 }

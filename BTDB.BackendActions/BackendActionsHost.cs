@@ -123,6 +123,9 @@ public sealed class BackendActionsHost
 
     async Task CoordinateAsync(CancellationToken leader)
     {
+        // This build cannot read an event, so it would never see what its coordinator publishes, such as its own
+        // activation. Another node coordinates once it leads.
+        if (_publisher.ConsumptionStopped != null) await Task.Delay(Timeout.Infinite, leader).ConfigureAwait(false);
         var coordinator = new ActionCoordinator(_actions, _publisher, _options, _generation, Metrics);
         Volatile.Write(ref _coordinator, coordinator);
         try

@@ -27,6 +27,7 @@ public sealed class TransactionLogCapture
     TransactionLogPosition _completed;
     TransactionLogPosition _acknowledged;
     TransactionLogPosition _nonApplicationCommitted;
+    bool _stopped;
 
     public TransactionLogPosition Completed { get { lock (_lock) return _completed; } }
     public TransactionLogPosition Acknowledged { get { lock (_lock) return _acknowledged; } }
@@ -53,14 +54,23 @@ public sealed class TransactionLogCapture
 
     internal void Complete(uint fileId, uint offset)
     {
-        lock (_lock) _completed = new(fileId, offset);
+        lock (_lock)
+            if (!_stopped) _completed = new(fileId, offset);
+    }
+
+    /// <summary>Keeps <see cref="Completed"/> where it is: what the database writes from now on, including the end of a
+    /// transaction still open, stays local as an unfinished transaction does. Call it when this process cannot go on
+    /// with the shared history and will restart.</summary>
+    public void Stop()
+    {
+        lock (_lock) _stopped = true;
     }
 
     // Replaying a virtual batch observes the same commits again; keep the latest position.
     internal void CommitNonApplication(uint fileId, uint offset)
     {
         lock (_lock)
-            if (new TransactionLogPosition(fileId, offset) > _nonApplicationCommitted)
+            if (!_stopped && new TransactionLogPosition(fileId, offset) > _nonApplicationCommitted)
                 _nonApplicationCommitted = new(fileId, offset);
     }
 

@@ -192,6 +192,43 @@ public class CatchUpTest
         }
     }
 
+    /// <summary>The request passed the readiness gate, but the node then met an event its build cannot read: it answers
+    /// 503 instead of running the handler on data that only falls behind.</summary>
+    [Fact]
+    public async Task ACatchUpThatEndsAtAnUnreadableEventAnswers503()
+    {
+        using var root = new TempDirectory();
+        var gate = new GatedNoteHandler();
+        var served = 0;
+        await using var newer = await StartAsync(root, "node-1");
+        await using var older = await StartAsync(root, "node-2",
+            Gated("node-2", gate) with { TypeNameMapper = new OlderBuildMapper() }, configureApp: app =>
+                app.MapGet("/count", () =>
+                {
+                    Interlocked.Increment(ref served);
+                    return Ambient.Relation<INoteTable>().Count;
+                }).WithBTDBCatchUp());
+        try
+        {
+            gate.Close();
+            var id = await newer.AddNoteAsync("held on the older node");
+            await gate.Reached.WaitAsync(TestNode.Timeout);
+            await newer.Node.PublishAsync(new NoteRemoved { Id = id });
+            using var client = new HttpClient { BaseAddress = older.Address };
+            var request = client.GetAsync("/count"); // waits for both events
+            await Task.Delay(300);
+            Assert.False(request.IsCompleted);
+            Assert.True(older.Node.IsReady);
+            gate.Open.Set();
+            Assert.Equal(System.Net.HttpStatusCode.ServiceUnavailable, (await request.WaitAsync(TestNode.Timeout)).StatusCode);
+            Assert.Equal(0, served);
+        }
+        finally
+        {
+            gate.Open.Set();
+        }
+    }
+
     [Fact]
     public async Task CatchUpsGoOnWhileTheTopicOwnerStops()
     {

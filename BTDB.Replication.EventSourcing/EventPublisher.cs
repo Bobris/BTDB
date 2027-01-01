@@ -44,7 +44,7 @@ public sealed record EventPublisherOptions
     /// <summary>Detects events whose consumption never completes and skips them on every node.</summary>
     public EventPoisonOptions? Poison { get; init; }
 
-    /// <summary>Stops consumption gracefully on a detached node meeting an event it cannot read.</summary>
+    /// <summary>Stops consumption gracefully on a node meeting an event it cannot read.</summary>
     public EventDetachmentOptions? Detachment { get; init; }
 
     /// <summary>True when this publisher is the data topic's only writer, as on a single node that holds its
@@ -115,7 +115,8 @@ public sealed class EventPublisher : IEventPublisher, IAsyncDisposable
     /// <summary>Completed and replaced each time a batch becomes visible; see <see cref="WaitForAppliedAsync"/>.</summary>
     TaskCompletionSource _applied = new(TaskCreationOptions.RunContinuationsAsynchronously);
     volatile bool _stopped;
-    // Set once a detached node stopped consuming; waits for a local consume then end with a TimeoutException.
+    // Set once this node stopped consuming at an unreadable event; waits for a local consume then end with a
+    // TimeoutException.
     EventConsumptionStoppedException? _consumptionStopped;
     ulong _replayEnd;
     int _started, _disposed;
@@ -252,6 +253,11 @@ public sealed class EventPublisher : IEventPublisher, IAsyncDisposable
     public LeaderTrlProgress? Progress { get { lock (_progressLock) return _progress; } }
     /// <summary>Faults when replay, consumption or input fails. Hosts must observe it and arrange restart.</summary>
     public Task Completion => _run;
+    /// <summary>Why this node consumes nothing more: set as soon as it meets an event it cannot read while
+    /// <see cref="EventPublisherOptions.Detachment"/> is configured, null before. Its database then only falls behind,
+    /// so a host must send it no new requests; <see cref="Completion"/> faults once the running ones had
+    /// <see cref="EventDetachmentOptions.DrainTimeout"/> to finish.</summary>
+    public EventConsumptionStoppedException? ConsumptionStopped => Volatile.Read(ref _consumptionStopped);
     public Ambient.Scope StartQuery() => Ambient.StartQuery(this);
     /// <summary>The node ID of the configured <see cref="EventPublisherOptions.Cluster"/>, the replication node's
     /// <c>LeaderCandidate.NodeId</c>; null without one.</summary>
@@ -422,7 +428,13 @@ public sealed class EventPublisher : IEventPublisher, IAsyncDisposable
                                 {
                                     using var scope = Ambient.StartConsume(this, transaction, ev, offset < _replayEnd);
                                     try { result = _dispatcher.Consume(ev); }
-                                    catch (UnreadableEventDataException error) { unreadable = error; }
+                                    catch (UnreadableEventDataException error)
+                                    {
+                                        unreadable = error;
+                                        // Nodes that can read the event commit it here, so a leader must not publish
+                                        // this rollback: they would diverge from it and restart.
+                                        _capture?.Stop();
+                                    }
                                     catch (Exception error) when (!_options.IsFatalConsumeException(error)) { rejected = error; }
                                     if (rejected == null && unreadable == null)
                                     {
@@ -483,9 +495,7 @@ public sealed class EventPublisher : IEventPublisher, IAsyncDisposable
                                                                !_lifetime.IsCancellationRequested)
             {
                 // The events before it were consumed: the reader fails only after the records it delivered.
-                ReportUnreadable(unreadable);
-                await StopDetachedAsync(detachment, checked(unreadable.Offset + 1), unreadable.InnerException!)
-                    .ConfigureAwait(false);
+                await StopConsumingAsync(detachment, unreadable).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (_lifetime.IsCancellationRequested && Volatile.Read(ref _fault) == null)
@@ -525,11 +535,18 @@ public sealed class EventPublisher : IEventPublisher, IAsyncDisposable
         }
     }
 
-    // Ends only by throwing: the deserialization error when the database does not detach in time (unreadable data
-    // stops the publisher as before), EventConsumptionStoppedException once running requests had the drain timeout
-    // to finish, or OperationCanceledException when disposed.
-    async Task StopDetachedAsync(EventDetachmentOptions detachment, ulong eventId, Exception error)
+    // Waits for a local consume end at once, detached or not: this build never gets past the event. Ends only by
+    // throwing: the deserialization error when the database does not detach in time, EventConsumptionStoppedException
+    // once a detached node's running requests had the drain timeout to finish, or OperationCanceledException when
+    // disposed.
+    async Task StopConsumingAsync(EventDetachmentOptions detachment, UnreadableEventException unreadable)
     {
+        var error = unreadable.InnerException!;
+        var stopped = new EventConsumptionStoppedException(checked(unreadable.Offset + 1), error);
+        Volatile.Write(ref _consumptionStopped, stopped);
+        ReportUnreadable(unreadable);
+        Applied(); // WaitForAppliedAsync waiters see the stop
+        foreach (var completion in _pending.Values) completion.TrySetException(StoppedWait(stopped));
         using (var timeout = new CancellationTokenSource(detachment.DrainTimeout, _options.TimeProvider))
         using (var linked = CancellationTokenSource.CreateLinkedTokenSource(_lifetime, timeout.Token))
         {
@@ -539,10 +556,6 @@ public sealed class EventPublisher : IEventPublisher, IAsyncDisposable
                 ExceptionDispatchInfo.Throw(error);
             }
         }
-        var stopped = new EventConsumptionStoppedException(eventId, error);
-        Volatile.Write(ref _consumptionStopped, stopped);
-        Applied(); // WaitForAppliedAsync waiters see the stop
-        foreach (var completion in _pending.Values) completion.TrySetException(StoppedWait(stopped));
         await Task.Delay(detachment.DrainTimeout, _options.TimeProvider, _lifetime).ConfigureAwait(false);
         throw stopped;
     }
@@ -554,8 +567,8 @@ public sealed class EventPublisher : IEventPublisher, IAsyncDisposable
     }
 
     static TimeoutException StoppedWait(EventConsumptionStoppedException stopped) =>
-        new($"This node stopped consuming events at event {stopped.EventId} after its database detached; the leader " +
-            "consumes the event, and its outcome is not known here.", stopped);
+        new($"This node stopped consuming at event {stopped.EventId}, which its build cannot read. A publication made " +
+            "here is stored for nodes that can, and its outcome is not known here.", stopped);
 
     // The first fault wins; later failures are usually consequences of the cancellation it triggers.
     void Fail(Exception error)

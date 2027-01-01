@@ -1,4 +1,5 @@
 using BTDB.BackendActions;
+using BTDB.EventStoreLayer;
 using BTDB.ODBLayer;
 using BTDB.Replication.EventSourcing;
 
@@ -37,6 +38,25 @@ public sealed class NoteAddedHandler : IEventHandler<NoteAdded, NoteResult>
         Ambient.Relation<INoteTable>().Insert(note);
         return new() { Id = note.Id };
     }
+}
+
+/// <summary>An event type the tests hide from an older build.</summary>
+public class NoteRemoved : PureEvent
+{
+    public ulong Id { get; set; }
+}
+
+public sealed class NoteRemovedHandler : IEventHandler<NoteRemoved>
+{
+    public void Consume(NoteRemoved ev) => Ambient.Relation<INoteTable>().RemoveById(ev.Id);
+}
+
+/// <summary>A build that lacks <see cref="NoteRemoved"/> and <see cref="PingAction"/>.</summary>
+sealed class OlderBuildMapper : ITypeNameMapper
+{
+    readonly FullNameTypeMapper _inner = new();
+    public string ToName(Type type) => _inner.ToName(type);
+    public Type? ToType(string name) => name.Contains(nameof(NoteRemoved)) || name.Contains(nameof(PingAction)) ? null : _inner.ToType(name);
 }
 
 public class Shout : ActionInput<ShoutResult>

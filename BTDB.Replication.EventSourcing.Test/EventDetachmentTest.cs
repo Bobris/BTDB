@@ -129,6 +129,36 @@ public class EventDetachmentTest
         await DisposeFaulted(old);
     }
 
+    /// <summary>A newer build of the same generation published a type this build lacks, so no detachment comes.</summary>
+    [Fact]
+    public async Task WaitsEndAtOnceAtAnUnreadableEventWithoutDetachment()
+    {
+        using var newer = await TestDatabase.OpenAsync();
+        using var canonical = newer.CopyCanonicalBase();
+        using var older = await TestDatabase.OpenAsync(canonical);
+        var fixture = new Topics(new MemoryTopic("data"), new InMemoryVersionedBlob());
+        await using var leader = newer.Publisher(fixture.Data, fixture.Metadata, new Handler());
+        var old = OlderBuild(older, fixture, new TaskCompletionSource().Task, TimeSpan.FromMinutes(5));
+        await Task.WhenAll(leader.StartAsync(), old.StartAsync());
+        await leader.PublishAndWaitAsync(new Add { Amount = 1 });
+        await old.WaitForAppliedAsync(1).WaitAsync(Wait);
+        var pending = old.WaitForAppliedAsync(2);
+
+        await leader.PublishAsync(new AddPure { Amount = 2 });
+        foreach (var wait in new Func<Task>[]
+                 {
+                     () => pending, () => old.WaitForAppliedAsync(2), () => old.CatchUpAsync().AsTask(),
+                     () => old.PublishAndWaitAsync(new Add { Amount = 3 })
+                 })
+        {
+            var ended = await Assert.ThrowsAsync<TimeoutException>(() => wait().WaitAsync(Wait));
+            Assert.Equal(2ul, Assert.IsType<EventConsumptionStoppedException>(ended.InnerException).EventId);
+        }
+        await leader.WaitForAppliedAsync(3).WaitAsync(Wait); // the publication still reached the topic
+        Assert.False(old.Completion.IsCompleted); // running requests may finish
+        await old.DisposeAsync().AsTask().WaitAsync(Wait);
+    }
+
     // A handler meets data it cannot load, such as a newer build's type in a field declared as object.
     static EventPublisher UnknownDataAt(int amount, TestDatabase db, Topics fixture, EventDetachmentOptions? detachment,
         Reports? reports = null) =>
@@ -174,6 +204,29 @@ public class EventDetachmentTest
         Assert.Single(older.Read());
         Assert.Same(stopped, await Assert.ThrowsAsync<EventConsumptionStoppedException>(() => old.Completion).WaitAsync(Wait));
         await DisposeFaulted(old);
+    }
+
+    /// <summary>The older build may lead. Newer nodes committed the event, so a leader that published its rollback
+    /// would make every one of them diverge and restart, while it serves nobody itself.</summary>
+    [Fact]
+    public async Task TheRollbackOfUnknownDataIsNotPartOfThePublishedHistory()
+    {
+        using var newer = await TestDatabase.OpenAsync();
+        using var canonical = newer.CopyCanonicalBase();
+        using var older = await TestDatabase.OpenAsync(canonical);
+        var fixture = new Topics(new MemoryTopic("data"), new InMemoryVersionedBlob());
+        await using var other = newer.Publisher(fixture.Data, fixture.Metadata, new Handler());
+        var old = UnknownDataAt(2, older, fixture,
+            new EventDetachmentOptions(cancellation => Task.Delay(Timeout.Infinite, cancellation)) { DrainTimeout = TimeSpan.FromMinutes(5) });
+        await Task.WhenAll(other.StartAsync(), old.StartAsync());
+        await other.PublishAsync(new AddPure { Amount = 1 });
+        var common = newer.Capture.Completed;
+        await other.PublishAsync(new AddPure { Amount = 2 });
+        await Assert.ThrowsAsync<TimeoutException>(() => old.WaitForAppliedAsync(2)).WaitAsync(Wait);
+        Assert.Equal(common, older.Capture.Completed);
+        Assert.Equal(new LeaderTrlProgress(1, common.FileId, common.Offset), old.Progress);
+        await old.DisposeAsync().AsTask().WaitAsync(Wait);
+        Assert.Equal(common, older.Capture.Completed);
     }
 
     [Fact]

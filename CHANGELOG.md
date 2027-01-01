@@ -2,6 +2,20 @@
 
 ## [unreleased]
 
+### Added
+
+- `BTDB.Replication.EventSourcing`: `EventPublisher.ConsumptionStopped` is set as soon as the publisher, with `Detachment` configured, meets an event its build cannot read. A host that does not use `BTDB.Replication.Node` should send the node no new requests from then on.
+- `TransactionLogCapture.Stop` keeps `Completed` where it is, for a process which cannot go on with the shared history and will restart.
+
+### Fixed
+
+- `BTDB.Replication.EventSourcing`: a leader which cannot read a new backend action type (or other data reported by `UnreadableEventDataException`) no longer publishes the rollback of that event. Previously nodes of the newer build, which did apply it, restarted with "Follower native history diverged from its selected leader".
+- `BTDB.Replication.Node`: a node that meets an event its build cannot read, such as a new event type published by a newer build of the same `ApplicationGeneration`, is not ready and answers 503 at once. Previously it stayed ready for the `DrainTimeout` of 30 seconds when its database was not detached: reads were stale and publications got no answer. A request which was just catching up gets 503 as well.
+- `BTDB.Replication.EventSourcing`: waits for a local consume (pending and later publications, `WaitForAppliedAsync`, `CatchUpAsync`) end with a `TimeoutException` wrapping `EventConsumptionStoppedException` as soon as the publisher meets such an event, also when the database is not detached. Previously they waited for the detachment, up to `DrainTimeout`.
+- `BTDB.BackendActions`: a node which stopped consuming gets no new actions, while its running ones go on, and it does not coordinate. Previously an action started on it lost an attempt.
+- `BTDB.BackendActions`: an event of an action whose type a build does not register (an enqueue, start, outcome, interruption, cancellation, due delayed action or scheduled start) is unreadable for that build, so its node answers 503. Previously a restarted node of an older build rejected such events, its history diverged from the newer nodes, and its worker could use up the action's attempts. Keep the handler of a removed action type until none of its actions remain.
+- `BTDB.BackendActions`: cancelling a queued action whose type the node does not register fails before `ActionCancelRequested` is published.
+
 ## 36.18.1
 
 ### Fixed

@@ -102,10 +102,17 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
     public EventPublisher? Publisher => Volatile.Read(ref _publisher);
 
     /// <summary>True once startup replay, replication readiness and all <see cref="IBTDBNodeInitializer"/>s have
-    /// completed and the node is currently ready (not restoring, activating, detached, restarting or stopping). HTTP
-    /// requests that need the database answer 503 while false.</summary>
+    /// completed and the node is currently ready (not restoring, activating, detached, restarting, stopping, or stuck
+    /// at an event this build cannot read). HTTP requests that need the database answer 503 while false.</summary>
     public bool IsReady => !_stopped && Volatile.Read(ref _initialized) != 0 &&
-                           Publisher is { Completion.IsCompleted: false } && _status.Current.Ready;
+                           Publisher is { } publisher && !HasEnded(publisher) && _status.Current.Ready;
+
+    // It applies no more events: it completed, or met one this build cannot read and only lets running requests finish.
+    static bool HasEnded(EventPublisher publisher) =>
+        publisher.Completion.IsCompleted || publisher.ConsumptionStopped != null;
+
+    /// <summary>This node met an event its build cannot read, so its data only falls behind until it restarts.</summary>
+    internal bool HasStoppedConsuming => Publisher?.ConsumptionStopped != null;
 
     /// <summary>Live cluster nodes mapped from <c>NodeId</c> to their peer URL, from presence. Empty in single-node
     /// mode or before the publisher starts.</summary>
@@ -145,6 +152,7 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
             if (publisher.Completion.IsFaulted) await publisher.Completion.ConfigureAwait(false);
             throw new InvalidOperationException("The BTDB node is no longer running.");
         }
+        ThrowIfStoppedConsuming(publisher);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation, _stopping.Token);
         var waitReady = _status.WaitForReadyAsync(linked.Token);
         if (!waitReady.IsCompleted)
@@ -164,7 +172,14 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
         }
         if (_stopped || publisher.Completion.IsCompleted)
             throw new InvalidOperationException("The BTDB node is no longer running.");
+        ThrowIfStoppedConsuming(publisher);
         return publisher;
+    }
+
+    static void ThrowIfStoppedConsuming(EventPublisher publisher)
+    {
+        if (publisher.ConsumptionStopped is { } stopped)
+            throw new InvalidOperationException("The BTDB node stopped consuming events and will restart.", stopped);
     }
 
     /// <summary>Opens a query scope immediately once <see cref="Ready"/> completed (or inside an
@@ -399,6 +414,8 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
         var current = _status.Current;
         if (current.Databases.Any(d => d.Detached))
             return "The database detached during a rolling upgrade.";
+        if (Publisher?.ConsumptionStopped is { } stopped)
+            return $"Event {stopped.EventId} cannot be read by this build; the process will restart.";
         if (current.Role == ReplicationNodeRole.Restoring)
             return "Restoring the database from canonical storage.";
         if (current.Role == ReplicationNodeRole.Activating)
@@ -588,8 +605,8 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
                 TimeProvider = _time,
                 TypeNameMapper = _settings.TypeNameMapper,
                 MaximumEventSize = _settings.MaximumEventSize,
-                // An older build stops consuming at the newer generation's first unreadable event, lets
-                // running requests finish and restarts; waits for later consumes end with a timeout.
+                // An older build stops consuming at a newer one's first unreadable event, is not ready from then on,
+                // lets running requests finish and restarts; waits for later consumes end with a timeout.
                 Detachment = new EventDetachmentOptions(_services.GetRequiredService<ReplicationStatus>(), Database),
                 Poison = _settings.EnablePoisonEventSkipping
                     ? new EventPoisonOptions(
@@ -657,7 +674,7 @@ public sealed class BTDBNode : IReplicationNodeHost, IHostedService, IEventPubli
                 _inInitializer.Value = false;
                 _runningInitializers = false;
             }
-            if (publisher.Completion.IsCompleted)
+            if (HasEnded(publisher))
             {
                 await publisher.Completion;
                 _ready.TrySetCanceled();

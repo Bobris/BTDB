@@ -438,7 +438,8 @@ Last by primary key also support variants like `LastByIdVariantName` and `LastBy
 
     IEnumerator<Person> GetEnumerator();
 
-Enumerates all items sorted by primary key. Must be Disposed.
+Enumerates all items sorted by primary key. Must be Disposed. Each item is loaded when the enumeration reaches it, and
+the relation can be [modified meanwhile](#modification-check-during-enumeration).
 
 ### IReadOnlyCollection
 
@@ -751,13 +752,30 @@ in [ObjectDbTableFreeContentTest](../BTDBTest/ObjectDbTableFreeContentTest.cs).
 ## Modification check during enumeration
 
 Relations can be modified while they are enumerated; enumerators are not invalidated (see
-`CheckModificationDuringEnumerate` in [ObjectDbTableTest](../BTDBTest/ObjectDbTableTest.cs)). Removing each listed item
-while enumerating lists every item once, also for ranges of `ListBy…` with an `AdvancedEnumeratorParam` in both orders,
-which stop at their key bounds (`RemovingEachListedItemListsEveryItemOnce` and
-`RemovingListedItemsKeepsEnumerationInRange` in
-[ObjectDbAdvancedEnumeratorBoundaryTest](../BTDBTest/ObjectDbAdvancedEnumeratorBoundaryTest.cs)). An item inserted, or
-moved by an update of the key being enumerated, ahead of the enumerator can be listed, so code that moves items along
-the order it enumerates may meet them again.
+`CheckModificationDuringEnumerate` in [ObjectDbTableTest](../BTDBTest/ObjectDbTableTest.cs)).
+
+To change many items, update each one as it is listed. No `ToList()` is needed first: only the current item is
+deserialized, so the relation does not have to fit in memory.
+
+```C#
+    foreach (var show in shows)
+    {
+        show.Capacity = Math.Max(show.SeatsLeft, 100);
+        shows.Update(show);
+    }
+```
+
+Every item is listed once as long as its primary key stays. Plain values, `InKeyValue` fields and fields of other
+secondary indexes may change, and items stored by an older version of the class are upgraded the same way. It holds for
+`foreach` over the relation, `FindBy…`, `ListBy…` in both orders and `Query` (see
+[ObjectDbUpdateDuringEnumerationTest](../BTDBTest/ObjectDbUpdateDuringEnumerationTest.cs)). When listing by a secondary
+index, an update of that index's own fields moves the item, and one moved ahead of the enumerator can be listed again.
+Enumerate by primary key for such a change. An item inserted ahead of the enumerator can be listed too.
+
+Removing each listed item while enumerating lists every item once, also for ranges of `ListBy…` with an
+`AdvancedEnumeratorParam` in both orders, which stop at their key bounds (`RemovingEachListedItemListsEveryItemOnce`
+and `RemovingListedItemsKeepsEnumerationInRange` in
+[ObjectDbAdvancedEnumeratorBoundaryTest](../BTDBTest/ObjectDbAdvancedEnumeratorBoundaryTest.cs)).
 
 ## OnCreate
 

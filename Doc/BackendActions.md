@@ -169,9 +169,14 @@ action. A worker of an older `ApplicationGeneration` than the coordinator gets n
 
 A node of an older build may consume an action whose input, result or progress is of a type it cannot load. It treats
 that event as unreadable, as it does an event of an unknown type: with `EventPublisherOptions.Detachment` it stops
-consuming gracefully once its database detaches, otherwise its publisher stops (see
+consuming gracefully, otherwise its publisher stops (see
 [ReplicationEventSourcing](ReplicationEventSourcing.md#detached-nodes-of-an-older-build)). It never calls `OnFinished`
-with a stand-in for the result.
+with a stand-in for the result. An event of an action whose type the build does not register is unreadable as well: an
+enqueue, a scheduled start, and every later event which reads the action's input. Only when the application registers the
+input class with the database by itself does a later event apply, without calling a handler. So keep the handler of a
+type you remove until none of its actions remain; see
+[ReplicationNode](ReplicationNode.md#changes-that-need-a-new-generation). Once a node stopped consuming, its worker
+gets no new actions while the running ones go on, and if it leads, it coordinates no more until another node leads.
 
 A large action could starve while smaller ones keep taking every room a worker frees. When actions of the same or a
 less urgent priority start in place of one that fits no worker, it is bypassed; after `Planner.ReserveAfter` (30 s)

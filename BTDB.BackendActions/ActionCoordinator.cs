@@ -83,6 +83,8 @@ internal sealed class ActionCoordinator(BackendActions actions, EventPublisher p
             while (true)
             {
                 cancellation.ThrowIfCancellationRequested();
+                if (publisher.ConsumptionStopped is { } stopped)
+                    throw new InvalidOperationException("The coordinator's node stopped consuming events.", stopped);
                 Task wake;
                 lock (_lock) wake = _loopWake.Task;
                 var changed = actions.Changes.Next;
@@ -248,7 +250,7 @@ internal sealed class ActionCoordinator(BackendActions actions, EventPublisher p
 
     // A consume that fails the same way on every replica rejects only its own event. The coordinator goes on, and the
     // next interval tries again, instead of ending the session and starting over with a new load and protections.
-    // Fatal failures, cancellation and a stopped publisher still end the session.
+    // Fatal failures, cancellation and a publisher that stopped or consumes nothing more still end the session.
     async Task<bool> TryPublishAsync(PureEvent ev, CancellationToken cancellation)
     {
         try
@@ -256,7 +258,7 @@ internal sealed class ActionCoordinator(BackendActions actions, EventPublisher p
             await publisher.PublishAsync(ev, cancellation).ConfigureAwait(false);
             return true;
         }
-        catch (Exception error) when (!cancellation.IsCancellationRequested &&
+        catch (Exception error) when (!cancellation.IsCancellationRequested && publisher.ConsumptionStopped == null &&
                                       !EventPublisherOptions.DefaultIsFatalConsumeException(error))
         {
             metrics?.CoordinatorEventRejected();

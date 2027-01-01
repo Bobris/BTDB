@@ -1,4 +1,5 @@
 using BTDB.Replication;
+using BTDB.Replication.EventSourcing;
 using Xunit;
 
 namespace BTDB.BackendActions.Test;
@@ -167,5 +168,72 @@ public class ActionFailoverTest : IAsyncLifetime
         _nodes["c"].Recorder.Release.SetResult();
         var outcome = Assert.Single(await OutcomesAsync(1));
         Assert.Equal((ActionOutcomeKind.Completed, 2ul), (outcome.Kind, outcome.Attempt));
+    }
+
+    // Node b runs an older build of the same generation: it lacks an action input type and nothing detaches it.
+    async Task StopConsumingOnAsync(string name)
+    {
+        await _nodes[name].DisposeAsync();
+        _nodes[name] = await Node.StartAsync(_data, _metadata, _time, files: _nodes["a"].CopyFiles(),
+            typeNames: new ActionDetachmentTest.BuildWithout(nameof(RefreshCache)),
+            detachment: new EventDetachmentOptions(new ReplicationStatus(), "main") { DrainTimeout = TimeSpan.FromMinutes(5) });
+    }
+
+    async Task ReachUnreadableAsync(string name)
+    {
+        await Enqueue(new RefreshCache { Key = "new" });
+        var stopped = await Assert.ThrowsAsync<TimeoutException>(() =>
+            _nodes[name].Publisher.WaitForAppliedAsync(_nodes["a"].Publisher.LastAppliedEventId)
+                .WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.IsType<EventConsumptionStoppedException>(stopped.InnerException);
+    }
+
+    /// <summary>Its worker cannot see the starts of new actions: each would only cost the action an attempt.</summary>
+    [Fact]
+    public async Task AWorkerThatStoppedConsumingFinishesItsActionsAndStartsNoNewOnes()
+    {
+        await StopConsumingOnAsync("b");
+        var lease = TimeSpan.FromSeconds(30);
+        Host("a", lease, worker: false);
+        Host("b", lease);
+        var running = await Enqueue(new WaitingOrder { Mode = "wait" });
+        await UntilAsync(() => _nodes["b"].Recorder.Started.Count == 1);
+        await ReachUnreadableAsync("b");
+        var ids = new List<QualifiedActionId>();
+        for (var i = 0; i < 3; i++) ids.Add(await Enqueue(new WaitingOrder { Mode = "fast" }));
+        await Task.Delay(1000); // many exchanges: an eligible worker would use up all five attempts
+        Assert.All(_nodes["a"].Queued.Where(q => q.ActionId != running.ActionId), q => Assert.True(q.RunAttempts <= 1));
+        Assert.Equal((running, 1ul), _nodes["b"].Recorder.Started.Single());
+
+        Host("c", lease);
+        _nodes["b"].Recorder.Release.SetResult();
+        await UntilAsync(() => _nodes["a"].Recorder.Outcomes.Count >= 5);
+        Assert.All(_nodes["a"].Recorder.Outcomes, o => Assert.Equal(ActionOutcomeKind.Completed, o.Kind));
+        Assert.Equal(1ul, _nodes["a"].Recorder.Outcomes.Single(o => o.Id == running).Attempt); // not run again elsewhere
+        Assert.Equal(3, _nodes["a"].Recorder.Outcomes.Count(o => ids.Contains(o.Id)));
+    }
+
+    /// <summary>A leader that stopped consuming never sees its own events, so it must not publish them repeatedly.</summary>
+    [Fact]
+    public async Task ACoordinatorThatStoppedConsumingEndsUntilAnotherNodeLeads()
+    {
+        await StopConsumingOnAsync("b");
+        _cluster.Leader = "b";
+        var lease = TimeSpan.FromSeconds(1);
+        Host("a", lease);
+        Host("b", lease, worker: false);
+        var due = new List<QualifiedActionId>();
+        for (var i = 0; i < 3; i++)
+            due.Add(await _nodes["a"].Query(a => a.EnqueueAsync(new WaitingOrder { Mode = "fast" },
+                startAt: _time.Now.UtcDateTime.AddMinutes(1))));
+        await ReachUnreadableAsync("b");
+        var before = _nodes["a"].Publisher.LastAppliedEventId;
+        _time.Now += TimeSpan.FromMinutes(2); // the delayed actions are due
+        await Task.Delay(1000);
+        var published = _nodes["a"].Publisher.LastAppliedEventId - before;
+        Assert.True(published <= 5, $"The coordinator published {published} events.");
+
+        _cluster.Leader = "a";
+        await UntilAsync(() => due.All(id => _nodes["a"].Recorder.Outcomes.Any(o => o.Id == id)));
     }
 }

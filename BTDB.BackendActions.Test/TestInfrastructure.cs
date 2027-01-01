@@ -83,7 +83,8 @@ internal sealed class Node : IAsyncDisposable
 
     internal static async Task<Node> StartAsync(MemoryTopic data, IVersionedBlob metadata, TimeProvider time,
         int batch = 32, InMemoryReplicationFileStorage? files = null, int? maximumEventSize = null,
-        Action<BackendActions, Recorder>? register = null, BTDB.EventStoreLayer.ITypeNameMapper? typeNames = null)
+        Action<BackendActions, Recorder>? register = null, BTDB.EventStoreLayer.ITypeNameMapper? typeNames = null,
+        EventDetachmentOptions? detachment = null, bool testActions = true)
     {
         files ??= new();
         var capture = new TransactionLogCapture();
@@ -94,7 +95,7 @@ internal sealed class Node : IAsyncDisposable
         });
         var node = new Node(files, keyValues);
         node.Objects.Open(keyValues, false, new DBOptions().WithoutAutoRegistrationOfRelations());
-        node.Recorder.Register(node.Actions);
+        if (testActions) node.Recorder.Register(node.Actions);
         register?.Invoke(node.Actions, node.Recorder);
         node.Actions.OnFinishedFailed = (id, kind, _) => node.Recorder.FinishFailures.Enqueue((id, kind));
         node.Actions.RegisterTypes(node.Objects);
@@ -108,6 +109,7 @@ internal sealed class Node : IAsyncDisposable
             new()
             {
                 TimeProvider = time, MaximumBatchSize = batch, TypeNameMapper = typeNames,
+                Detachment = detachment,
                 MaximumEventSize = maximumEventSize ?? new EventPublisherOptions().MaximumEventSize
             }, capture);
         await node.Publisher.StartAsync();

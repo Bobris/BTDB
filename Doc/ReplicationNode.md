@@ -80,7 +80,8 @@ custom `BackendActions` singleton before `AddBTDBNode` overrides action handler 
 
 `BTDBNode.IsReady` is true once the startup replay is visible, replication is ready and all registered
 `IBTDBNodeInitializer`s (`AddBTDBNodeInitializer<T>()` or delegate overload) have finished (and false while restoring,
-activating, detached during a rolling upgrade, restarting or stopping). `UseBTDBNode()` automatically answers
+activating, detached during a rolling upgrade, restarting or stopping, and from the moment the node meets an event its
+build cannot read). `UseBTDBNode()` automatically answers
 `503 Service Unavailable` (with `Cache-Control: no-store` and `Retry-After: 1`) while `IsReady` is false so a reverse
 proxy configured to retry on 503 immediately forwards the request to a ready node. Peer routes, health checks
 (`MapBTDBHealthChecks()`) and endpoints marked with `.AllowWhenNotReady()` stay reachable while not ready.
@@ -100,7 +101,7 @@ handler that prefers an error to a possibly stale read calls `Ambient.CatchUpAsy
 catch-up costs nothing; in a cluster at most one request to the data topic's owner, shared by concurrent requests.
 Call `Ambient.TemporaryCloseTransaction()` before slow external I/O or streaming blob reads so a read snapshot is not
 held open across long waits. Add `.WithBTDBExceptionMapping()` to map `ArgumentException` to `400 Bad Request`,
-`EventTooLargeException` to `413 Payload Too Large`, and detached `TimeoutException` (wrapping
+`EventTooLargeException` to `413 Payload Too Large`, and the `TimeoutException` of a node that stopped consuming (wrapping
 `EventConsumptionStoppedException`) to `503 Service Unavailable`.
 
 For background services or manual control:
@@ -235,13 +236,38 @@ authorization reads from the database).
 
 ## Upgrades, resilience and restarts
 
-Raise `ApplicationGeneration` with every change to persisted relations. Only a leader writes the schema: it calls
+Raise `ApplicationGeneration` with every change to persisted relations, and only then
+([details](#changes-that-need-a-new-generation)). Only a leader writes the schema: it calls
 `InitializeRelations` with `Relations`, the generation and `Upgrade`, which moves data from an older generation when
 adding relations, fields and indexes is not enough. Any other node starts the application once its restored history
 holds the schema. A node of a newer generation therefore waits, not ready, takes over from the older leader by itself
 and publishes the schema. Other nodes of that generation that restored before the schema was published restart once to
 restore it, so any number of nodes may be replaced at the same time. Older builds stop consuming at the first event
 they cannot read, let running requests finish and restart, and can never lead again.
+
+### Changes that need a new generation
+
+Only a change of relations needs one: a relation added or removed, or a stored relation whose primary key, `InKeyValue`
+fields, secondary indexes or value fields changed. A node of the same generation cannot write such a schema, so it waits,
+not ready, for as long as an older build leads.
+
+Other changes keep the generation: endpoints, queries, `Validate`, `ExecuteAsync`, and new event or backend action
+types. An older build cannot read an event of a new type, or one that carries a new action input or result type. Every
+older node, the leader included, stops consuming at that event, is not ready from then on and answers 503, so only
+nodes of the newer build serve. Its process restarts after `EventDetachmentOptions.DrainTimeout` (30 s), and it gets
+past the event only once a node of the newer build leads and has published history beyond it. Publish a new type only
+once enough nodes of the newer build run to carry the traffic. After a new backend action type, a restarted older node
+serves until the next event of such an action, where it stops again. Replace it soon.
+
+Removing a type is the same in reverse: nodes without the handler of a backend action type, or without an event type,
+stop at its next event. If no node with it is left, none gets past that event. First release a build that no longer
+publishes the event, enqueues the action or has its schedule, and remove the type once none of its actions remain and
+every node runs that build.
+
+The behaviour of an existing event must stay logically the same, in `Consume`, `OnFinished` and consume-only actions,
+even when a new generation changes how the relations store its result. Publish a new event type for different behaviour.
+Within one generation the builds must also make the same writes in the same order: the comparison with the leader finds
+any difference and restarts the follower, again after each such event, until every node runs the same build.
 
 For long-lived production clusters:
 
